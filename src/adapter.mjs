@@ -160,6 +160,17 @@ function mayBeEnvelope(text) {
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
 const THREADED_TOOLS_REMINDER = 'To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.'
 
+/**
+ * Concise host-environment alignment sent once at the tail of `head` for non-auxiliary turns.
+ *
+ * Overrides Gemini-Web's built-in web-app assumptions (cloud sandbox, Canvas/web UI)
+ * while preserving native image/video/audio generation.
+ */
+const HOST_ENVIRONMENT_NOTE = 'The user is interacting through this client and cannot see Gemini\'s web UI or Canvas, so never refer to them. Any offered tools execute locally on the user\'s machine under session permissions (separate from any cloud sandbox); call them directly for local files, shell tasks, and deliverables. Attachments and deliverables go through the client, where your native generated images, video, and audio are automatically saved and shown locally.'
+
+/** Independent Markdown link formatting rule for Gemini-Web's backslash stripping, aligned with DSH `<...>` link syntax. */
+const MARKDOWN_LINK_NOTE = 'In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., [file](<C:/Users/name/.dir/file>)) so backslashes before punctuation like \\. are not stripped.'
+
 /** One-shot corrective prompt when the model emits an unparseable or truncated tool_calls envelope. */
 const MALFORMED_ENVELOPE_RETRY_PROMPT = 'Your previous tool_calls JSON was malformed or truncated and could not be parsed. Reply again with ONLY a valid, complete {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n; if a command has complex nested quotes, simplify it or write a script file first.'
 
@@ -275,8 +286,6 @@ function toolsPreamble(tools) {
     '{"tool_calls":[{"name":"<tool name>","arguments":{...}}]}',
     'You may batch multiple independent calls in one tool_calls array. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n inside JSON string values.',
     'If no tool is needed, answer normally in prose. Never mix prose with the JSON envelope.',
-    'These tools are executed locally on the user\'s host under the session\'s permissions (separate from any cloud sandbox), so call them directly for local file and shell operations.',
-    'In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., C:/Users/name/.dir/file) so backslashes before punctuation like \\. are not stripped.',
   ].join('\n')
 }
 
@@ -1620,7 +1629,12 @@ export class GeminiWebAdapter {
     const offeredTools = internalTools.length > 0 ? [...callerTools, ...internalTools] : callerTools
     const hasTools = offeredTools.length > 0
     const systemText = systemPromptOf(options)
-    const head = [toolsPreamble(offeredTools), systemText].filter(Boolean).join('\n\n')
+    const head = [
+      toolsPreamble(offeredTools),
+      systemText,
+      isAuxiliary ? '' : HOST_ENVIRONMENT_NOTE,
+      isAuxiliary ? '' : MARKDOWN_LINK_NOTE,
+    ].filter(Boolean).join('\n\n')
     const key = this.threadKey(options.messages, options.sessionId)
     const fresh = freshOf(options.messages)
     if (

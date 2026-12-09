@@ -3908,7 +3908,7 @@ await check('getPlanInfo caches plan, reuses login cookies, and retries on AUTH'
   assert.equal(profileCalls, 2)
 })
 
-await check('tool preamble instructs forward slashes in Markdown file links while threaded reminder stays protocol-only', async () => {
+await check('host environment and markdown link notes inject on non-auxiliary heads only while threaded reminder stays protocol-only', async () => {
   const prompts = []
   const site = {
     streamTurn: async (_session, payload) => {
@@ -3929,19 +3929,36 @@ await check('tool preamble instructs forward slashes in Markdown file links whil
     readImage: async () => undefined,
   })
   const tools = [{ name: 'read' }]
+  const system = 'DSH-SYSTEM-MARKER'
   const m1 = [{ role: 'user', content: [{ type: 'text', text: 'first' }] }]
-  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m1, tools })) {}
+  for await (const _ of adapter.generate({ model: 'gemini-neon', system, messages: m1, tools })) {}
   const m2 = [
     ...m1,
     { role: 'assistant', content: [{ type: 'text', text: 'reply long enough to settle cleanly without holding back' }] },
     { role: 'user', content: [{ type: 'text', text: 'second' }] },
   ]
-  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m2, tools })) {}
-  assert.equal(prompts.length, 2)
-  assert.ok(prompts[0].includes('forward slashes (/) even for Windows paths'), 'turn 1 preamble includes forward-slash link rule')
-  assert.ok(prompts[0].includes('executed locally on the user\'s host'), 'turn 1 preamble clarifies local host tool execution')
+  for await (const _ of adapter.generate({ model: 'gemini-neon', system, messages: m2, tools })) {}
+  for await (const _ of adapter.generate({ model: 'gemini-neon', system, messages: [{ role: 'user', content: [{ type: 'text', text: 'no-tools' }] }] })) {}
+  for await (const _ of adapter.generate({ model: 'gemini-neon', system, purpose: 'compaction', tools, messages: [{ role: 'user', content: [{ type: 'text', text: 'compact' }] }] })) {}
+  assert.equal(prompts.length, 4)
+  assert.ok(prompts[0].includes('The user is interacting through this client and cannot see Gemini\'s web UI or Canvas, so never refer to them.'), 'turn 1 head includes portable host environment note')
+  assert.ok(prompts[0].includes('execute locally on the user\'s machine'), 'turn 1 head clarifies local machine tool execution')
+  assert.ok(prompts[0].includes('automatically saved and shown locally'), 'turn 1 head clarifies auto-save and local display for generated media')
+  assert.ok(prompts[0].includes('[file](<C:/Users/name/.dir/file>)'), 'turn 1 head aligns forward-slash link example with DSH angle-bracket syntax')
+  assert.ok(
+    prompts[0].indexOf(system) < prompts[0].indexOf('The user is interacting through this client')
+      && prompts[0].indexOf('The user is interacting through this client') < prompts[0].indexOf('In Markdown file links,'),
+    'host environment and markdown notes follow system prompt at tail of head',
+  )
   assert.ok(prompts[1].startsWith('To call a tool, reply with ONLY'), 'turn 2 keeps compact protocol reminder')
+  assert.ok(!prompts[1].includes('cannot see Gemini\'s web UI or Canvas'), 'turn 2 omits host environment note')
   assert.ok(!prompts[1].includes('forward slashes'), 'turn 2 omits forward-slash link rule')
+  assert.ok(prompts[2].includes('The user is interacting through this client and cannot see Gemini\'s web UI or Canvas'), 'non-auxiliary turn without tools still gets host environment note')
+  assert.ok(prompts[2].includes('forward slashes (/) even for Windows paths'), 'non-auxiliary turn without tools still gets forward-slash link rule')
+  assert.ok(!prompts[2].includes('You can call these tools:'), 'turn without tools omits tool preamble')
+  assert.ok(prompts[3].includes('You can call these tools:'), 'auxiliary turn with tools keeps pure tool preamble')
+  assert.ok(!prompts[3].includes('cannot see Gemini\'s web UI or Canvas'), 'auxiliary turn omits host environment note')
+  assert.ok(!prompts[3].includes('forward slashes'), 'auxiliary turn omits forward-slash link rule')
 })
 
 console.log(`\n${checks} checks passed`)

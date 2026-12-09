@@ -196,3 +196,20 @@ func TestAdapterEndToEndAndFailover(t *testing.T) {
 		t.Fatalf("warm snapshot adoption failed: snap=%+v err=%v", snap, err)
 	}
 }
+
+func TestBuildHeadAppendsEnvironmentAndMarkdownNotes(t *testing.T) {
+	head := buildHead([]ToolDef{{Name: "read"}}, "CALLER-SYSTEM")
+	sysIdx := strings.Index(head, "CALLER-SYSTEM")
+	envIdx := strings.Index(head, HostEnvironmentNote)
+	mdIdx := strings.Index(head, MarkdownLinkNote)
+	if sysIdx < 0 || envIdx < 0 || mdIdx < 0 {
+		t.Fatalf("buildHead missing expected sections: %q", head)
+	}
+	if !(sysIdx < envIdx && envIdx < mdIdx) {
+		t.Fatalf("unexpected section order: sys=%d env=%d md=%d", sysIdx, envIdx, mdIdx)
+	}
+	noTools := buildHead(nil, "")
+	if !strings.Contains(noTools, HostEnvironmentNote) || !strings.Contains(noTools, MarkdownLinkNote) {
+		t.Fatalf("buildHead without tools missing notes: %q", noTools)
+	}
+}

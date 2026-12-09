@@ -531,6 +531,7 @@ func buildHead(tools []ToolDef, sysPrompt string) string {
 	if strings.TrimSpace(sysPrompt) != "" {
 		parts = append(parts, strings.TrimSpace(sysPrompt))
 	}
+	parts = append(parts, HostEnvironmentNote, MarkdownLinkNote)
 	return strings.Join(parts, "\n\n")
 }
 

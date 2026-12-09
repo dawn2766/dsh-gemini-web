@@ -14,6 +14,10 @@ const (
 
 	ThreadedToolsReminder = `To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.`
 
+	HostEnvironmentNote = `The user is interacting through this client and cannot see Gemini's web UI or Canvas, so never refer to them. Any offered tools execute locally on the user's machine under session permissions (separate from any cloud sandbox); call them directly for local files, shell tasks, and deliverables. Attachments and deliverables go through the client.`
+
+	MarkdownLinkNote = `In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., [file](<C:/Users/name/.dir/file>)) so backslashes before punctuation like \. are not stripped.`
+
 	MalformedEnvelopeRetryPrompt = `Your previous response attempted a tool call but was not valid JSON. Reply with ONLY a valid JSON object matching {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} with properly escaped backslashes (\\), quotes (\"), and newlines (\n), or answer in plain prose.`
 
 	InvalidURLRetryPrompt = `Your previous tool call contained a redacted "[invalid URL]" placeholder. Re-emit ONLY the valid {"tool_calls":[...]} JSON object, escaping dots in URLs/hostnames as \u002e and colons as \u003a if needed so the site does not redact them.`
