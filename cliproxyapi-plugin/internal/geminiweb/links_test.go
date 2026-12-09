@@ -1,0 +1,76 @@
+package geminiweb
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestRestoreLocalLinks(t *testing.T) {
+	cases := []struct {
+		name, in, want string
+	}{
+		{
+			name: "proxy search wrapping a windows path",
+			in:   "see [fft_demo.py](https://gs.example.com/gemini/official/search?q=C:%5CUsers%5Cme%5Cfft_demo.py)",
+			want: "see [fft_demo.py](C:\\Users\\me\\fft_demo.py)",
+		},
+		{
+			name: "proxy search wrapping a relative path with line anchor",
+			in:   "[main](https://gs.example.com/gemini/x/search?q=./src/main.go#L10)",
+			want: "[main](./src/main.go#L10)",
+		},
+		{
+			name: "google search wrapping an http url",
+			in:   "[docs](https://www.google.com/search?q=https://go.dev/doc)",
+			want: "[docs](https://go.dev/doc)",
+		},
+		{
+			name: "path with spaces gets angle brackets",
+			in:   "[a](https://h.example/gemini/o/search?q=C:%5Cmy%20dir%5Ca.py)",
+			want: "[a](<C:\\my dir\\a.py>)",
+		},
+		{
+			name: "real web query is left alone",
+			in:   "[q](https://gs.example.com/gemini/official/search?q=what+is+fft)",
+			want: "[q](https://gs.example.com/gemini/official/search?q=what+is+fft)",
+		},
+		{
+			name: "non-proxy search path is left alone",
+			in:   "[x](https://example.com/search?q=C:%5Ca.py)",
+			want: "[x](https://example.com/search?q=C:%5Ca.py)",
+		},
+		{
+			name: "web host is not mistaken for a path",
+			in:   "[x](https://gs.example.com/gemini/o/search?q=github.com/a/b.go)",
+			want: "[x](https://gs.example.com/gemini/o/search?q=github.com/a/b.go)",
+		},
+	}
+	for _, c := range cases {
+		if got := RestoreLocalLinks(c.in); got != c.want {
+			t.Errorf("%s:\n got  %q\n want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestSanitizeToolArgLocalPath(t *testing.T) {
+	got := sanitizeString("https://gs.example.com/gemini/official/search?q=C:%5Cwork%5Cnotes.txt")
+	if got != `C:\work\notes.txt` {
+		t.Fatalf("got %q", got)
+	}
+	if got := sanitizeString("https://gs.example.com/gemini/official/search?q=plain+words"); !strings.Contains(got, "/search?") {
+		t.Fatalf("web query should be kept, got %q", got)
+	}
+}
+
+func TestStreamSafeLength(t *testing.T) {
+	cases := map[string]int{
+		"plain text":                     len("plain text"),
+		"see [a](https://x/gemini/o/sea": len("see "),
+		"see [a](https://x) done":        len("see [a](https://x) done"),
+	}
+	for in, want := range cases {
+		if got := StreamSafeLength(in); got != want {
+			t.Errorf("StreamSafeLength(%q) = %d, want %d", in, got, want)
+		}
+	}
+}

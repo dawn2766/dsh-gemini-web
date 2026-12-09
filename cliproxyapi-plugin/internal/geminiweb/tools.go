@@ -2,7 +2,6 @@ package geminiweb
 
 import (
 	"encoding/json"
-	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -377,16 +376,15 @@ func sanitizeString(s string) string {
 	if unwrapped, ok := unwrapSearchURL(s); ok {
 		return unwrapped
 	}
+	// A whole argument that is a single search URL may also wrap a local path.
+	if q := extractSearchQuery(s); q != "" && looksLikeLocalPath(q) {
+		return q
+	}
 	return s
 }
 
 func unwrapSearchURL(raw string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Path != "/search" {
-		return "", false
-	}
-	q := u.Query().Get("q")
-	if strings.HasPrefix(q, "http:"+"//") || strings.HasPrefix(q, "https:"+"//") {
+	if q := extractSearchQuery(raw); isHTTPURL(q) {
 		return q, true
 	}
 	return "", false

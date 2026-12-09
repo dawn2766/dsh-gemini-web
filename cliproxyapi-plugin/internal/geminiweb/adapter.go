@@ -216,9 +216,23 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		var (
 			emittedSteps string
 			emittedText  string
+			emittedOut   string // restored text actually sent through OnContent
 			holding      = true
 			hasTools     = len(tools) > 0
 		)
+
+		// emitRestored streams the link-restored form of text, holding back an
+		// unfinished Markdown link so its target can still be rewritten.
+		emitRestored := func(text string, final bool) {
+			out := RestoreLocalLinks(text)
+			if !final {
+				out = out[:StreamSafeLength(out)]
+			}
+			if cb.OnContent != nil && len(out) > len(emittedOut) && strings.HasPrefix(out, emittedOut) {
+				cb.OnContent(out[len(emittedOut):])
+				emittedOut = out
+			}
+		}
 
 		onGrow := func(upd StreamUpdate) {
 			if len(upd.Steps) > len(emittedSteps) && strings.HasPrefix(upd.Steps, emittedSteps) {
@@ -241,11 +255,8 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				holding = false
 			}
 			if len(upd.Text) > len(emittedText) && strings.HasPrefix(upd.Text, emittedText) {
-				delta := upd.Text[len(emittedText):]
 				emittedText = upd.Text
-				if cb.OnContent != nil && delta != "" {
-					cb.OnContent(delta)
-				}
+				emitRestored(upd.Text, false)
 			}
 		}
 
@@ -418,11 +429,9 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				})
 			}
 		} else {
-			result.Content = streamRes.Text
-			if len(streamRes.Text) > len(emittedText) && strings.HasPrefix(streamRes.Text, emittedText) {
-				if cb.OnContent != nil {
-					cb.OnContent(streamRes.Text[len(emittedText):])
-				}
+			result.Content = RestoreLocalLinks(streamRes.Text)
+			if strings.HasPrefix(streamRes.Text, emittedText) {
+				emitRestored(streamRes.Text, true)
 			}
 		}
 
