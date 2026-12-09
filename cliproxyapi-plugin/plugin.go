@@ -441,6 +441,7 @@ func (r *Runtime) handleExecuteStream(request []byte) []byte {
 	} else {
 		chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: sseChunk(streamID, res.Model, created, !roleSent, "", "", nil, "stop")})
 	}
+	chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: sseUsageChunk(streamID, res.Model, created, res.Usage)})
 	chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: []byte("data: [DONE]\n\n")})
 	return okEnvelope(rpcExecutorStreamResponse{
 		Headers: http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}},
@@ -502,6 +503,7 @@ func (r *Runtime) runAsyncStream(streamID string, adapter *geminiweb.Adapter, ch
 	} else {
 		emit(sseChunk(completionID, res.Model, created, !roleSent, "", "", nil, "stop"))
 	}
+	emit(sseUsageChunk(completionID, res.Model, created, res.Usage))
 	emit([]byte("data: [DONE]\n\n"))
 	closeStream(nil)
 }
@@ -533,13 +535,37 @@ func marshalChatCompletion(res *geminiweb.ChatResult) ([]byte, error) {
 				"finish_reason": finishReason,
 			},
 		},
-		"usage": map[string]int{
-			"prompt_tokens":     0,
-			"completion_tokens": 0,
-			"total_tokens":      0,
-		},
+		"usage": usageMap(res.Usage),
 	}
 	return json.Marshal(resp)
+}
+
+func usageMap(u geminiweb.ChatUsage) map[string]any {
+	m := map[string]any{
+		"prompt_tokens":     u.PromptTokens,
+		"completion_tokens": u.CompletionTokens,
+		"total_tokens":      u.TotalTokens,
+	}
+	if u.CachedTokens > 0 {
+		m["prompt_tokens_details"] = map[string]int{"cached_tokens": u.CachedTokens}
+	}
+	if u.ReasoningTokens > 0 {
+		m["completion_tokens_details"] = map[string]int{"reasoning_tokens": u.ReasoningTokens}
+	}
+	return m
+}
+
+func sseUsageChunk(id, model string, created int64, u geminiweb.ChatUsage) []byte {
+	chunk := map[string]any{
+		"id":      id,
+		"object":  "chat.completion.chunk",
+		"created": created,
+		"model":   model,
+		"choices": []map[string]any{},
+		"usage":   usageMap(u),
+	}
+	raw, _ := json.Marshal(chunk)
+	return []byte("data: " + string(raw) + "\n\n")
 }
 
 func sseChunk(id, model string, created int64, includeRole bool, reasoning, content string, toolCalls []geminiweb.ChatToolCall, finishReason string) []byte {

@@ -97,6 +97,19 @@ func TestPluginLifecycleAndExecute(t *testing.T) {
 	if !strings.Contains(string(execResp.Payload), "Hello from Gemini-Web plugin!") {
 		t.Fatalf("unexpected execute payload: %s", string(execResp.Payload))
 	}
+	var parsed struct {
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+			TotalTokens      int `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(execResp.Payload, &parsed); err != nil {
+		t.Fatalf("unmarshal execute payload: %v", err)
+	}
+	if parsed.Usage.PromptTokens <= 0 || parsed.Usage.CompletionTokens <= 0 || parsed.Usage.TotalTokens != parsed.Usage.PromptTokens+parsed.Usage.CompletionTokens {
+		t.Fatalf("unexpected estimated usage: %+v", parsed.Usage)
+	}
 
 	streamReq, _ := json.Marshal(map[string]any{
 		"Model":     "gemini-auto",
@@ -116,7 +129,7 @@ func TestPluginLifecycleAndExecute(t *testing.T) {
 	mu.Lock()
 	joined := strings.Join(emitted, "")
 	mu.Unlock()
-	if !strings.Contains(joined, "Hello from Gemini-Web plugin!") || !strings.Contains(joined, "data: [DONE]") {
+	if !strings.Contains(joined, "Hello from Gemini-Web plugin!") || !strings.Contains(joined, "\"usage\":{") || !strings.Contains(joined, "data: [DONE]") {
 		t.Fatalf("unexpected stream output: %s", joined)
 	}
 

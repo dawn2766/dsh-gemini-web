@@ -77,6 +77,16 @@ type RawAttachment struct {
 	Filename  string
 }
 
+// ChatUsage holds approximate token counts (UTF-8 bytes / 4, rounded up)
+// because Gemini-Web does not return upstream token metrics.
+type ChatUsage struct {
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+	CachedTokens     int
+	ReasoningTokens  int
+}
+
 // ChatResult is the completed result of one Gemini-Web turn.
 type ChatResult struct {
 	ID        string
@@ -84,6 +94,7 @@ type ChatResult struct {
 	Reasoning string
 	Content   string
 	ToolCalls []ChatToolCall
+	Usage     ChatUsage
 	Created   int64
 }
 
@@ -435,6 +446,32 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			}
 		}
 
+		promptTokens := estimateContextTokens(head, nonSys)
+		cachedTokens := 0
+		if activeThread != nil {
+			inc := estimateTextTokens(promptText) + len(rawAtts)*256
+			if promptTokens > inc {
+				cachedTokens = promptTokens - inc
+			}
+		}
+		reasoningTokens := estimateTextTokens(streamRes.Steps)
+		outputTokens := estimateTextTokens(result.Content)
+		if hasCalls {
+			callBytes := 0
+			for _, tc := range result.ToolCalls {
+				callBytes += len(tc.Function.Name) + len(tc.Function.Arguments)
+			}
+			outputTokens = (callBytes + 3) / 4
+		}
+		completionTokens := outputTokens + reasoningTokens
+		result.Usage = ChatUsage{
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			TotalTokens:      promptTokens + completionTokens,
+			CachedTokens:     cachedTokens,
+			ReasoningTokens:  reasoningTokens,
+		}
+
 		if threadKey != "" && streamRes.Conv != "" && streamRes.Resp != "" {
 			a.saveThread(threadKey, sess.CarID, streamRes.Conv, streamRes.Resp, head, nonSys, result)
 		}
@@ -726,4 +763,27 @@ func (a *Adapter) dropThread(key string) {
 	a.mu.Lock()
 	delete(a.threads, key)
 	a.mu.Unlock()
+}
+
+func estimateTextTokens(s string) int {
+	if len(s) == 0 {
+		return 0
+	}
+	return (len(s) + 3) / 4
+}
+
+func estimateContextTokens(head string, msgs []ChatMessage) int {
+	bytes := len(head)
+	for _, m := range msgs {
+		text, atts := extractMessageContent(m.Content)
+		bytes += len(text) + 16
+		for _, tc := range m.ToolCalls {
+			bytes += len(tc.Function.Name) + len(tc.Function.Arguments) + 16
+		}
+		bytes += len(atts) * 1024
+	}
+	if bytes == 0 {
+		return 0
+	}
+	return (bytes + 3) / 4
 }

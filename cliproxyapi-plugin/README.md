@@ -88,6 +88,8 @@ docker run --rm -p 8317:8317 \
 
 插件以 `chat-completions` 协议注册为 CLIProxyAPI `Executor`，由 CLIProxyAPI 负责跨协议转换为 OpenAI Responses、Anthropic Messages、Gemini 等客户端格式。
 
+> **关于用量统计（`usage`）**：Gemini-Web 上游不返回真实 token 计数，插件会按 UTF-8 字节数（约 4 字节/token）估算 `prompt_tokens` / `completion_tokens` / `total_tokens`（含线程复用时的 `cached_tokens` 与思考过程 `reasoning_tokens`），并在非流式与流式末尾上报，供 CLIProxyAPI 用量面板与客户端上下文占用估算参考。
+
 ## 发布新版本（GitHub Actions）
 
 推送以 `cliproxyapi-plugin-v` 开头的 tag（或在 Actions 中手动触发 `Release CLIProxyAPI Plugin`）：
