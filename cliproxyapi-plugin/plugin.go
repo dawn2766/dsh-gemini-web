@@ -54,6 +54,7 @@ type rpcRegistration struct {
 type rpcCapabilities struct {
 	ModelRegistrar        bool                         `json:"model_registrar"`
 	ModelProvider         bool                         `json:"model_provider"`
+	ModelRouter           bool                         `json:"model_router"`
 	Executor              bool                         `json:"executor"`
 	ExecutorModelScope    pluginapi.ExecutorModelScope `json:"executor_model_scope"`
 	ExecutorInputFormats  []string                     `json:"executor_input_formats,omitempty"`
@@ -191,6 +192,7 @@ func (r *Runtime) Registration() rpcRegistration {
 		Capabilities: rpcCapabilities{
 			ModelRegistrar:        true,
 			ModelProvider:         true,
+			ModelRouter:           true,
 			Executor:              true,
 			ExecutorModelScope:    pluginapi.ExecutorModelScopeStatic,
 			ExecutorInputFormats:  []string{"chat-completions"},
@@ -257,6 +259,40 @@ func Models() []pluginapi.ModelInfo {
 	}
 }
 
+// handleModelRoute claims requests for the Gemini-Web models and sends them to
+// this plugin's executor before CPA's auth selection. The site login lives in
+// the plugin config, so there is no CPA auth record to pick; without this route
+// CPA fails with auth_not_found unless a placeholder auth file exists.
+func handleModelRoute(request []byte) []byte {
+	var req pluginapi.ModelRouteRequest
+	if err := json.Unmarshal(request, &req); err != nil {
+		return abiErrorEnvelope(pluginabi.ErrorCodeRequestScoped, err.Error(), http.StatusBadRequest, false)
+	}
+	if !isGeminiWebModel(req.RequestedModel) {
+		return okEnvelope(pluginapi.ModelRouteResponse{Handled: false})
+	}
+	return okEnvelope(pluginapi.ModelRouteResponse{
+		Handled:    true,
+		TargetKind: pluginapi.ModelRouteTargetSelf,
+		Reason:     "gemini_web_model",
+	})
+}
+
+// isGeminiWebModel reports whether model (optionally with a "(level)" thinking
+// suffix) is one of the models served by this plugin.
+func isGeminiWebModel(model string) bool {
+	name := strings.TrimSpace(model)
+	if i := strings.Index(name, "("); i > 0 && strings.HasSuffix(name, ")") {
+		name = name[:i]
+	}
+	for _, m := range Models() {
+		if strings.EqualFold(name, m.ID) {
+			return true
+		}
+	}
+	return false
+}
+
 // HandleMethod dispatches one CLIProxyAPI C ABI RPC call.
 func (r *Runtime) HandleMethod(method string, request []byte) []byte {
 	switch method {
@@ -284,6 +320,9 @@ func (r *Runtime) HandleMethod(method string, request []byte) []byte {
 			Provider: pluginID,
 			Models:   Models(),
 		})
+
+	case pluginabi.MethodModelRoute:
+		return handleModelRoute(request)
 
 	case pluginabi.MethodExecutorIdentifier:
 		return okEnvelope(rpcIdentifierResponse{Identifier: pluginID})

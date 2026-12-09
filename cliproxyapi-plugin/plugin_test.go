@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func newMockGeminiServer(t *testing.T, answer string) *httptest.Server {
@@ -122,5 +123,33 @@ func TestPluginLifecycleAndExecute(t *testing.T) {
 	ctRaw := rt.HandleMethod(pluginabi.MethodExecutorCountTokens, nil)
 	if err := json.Unmarshal(ctRaw, &env); err != nil || env.OK || env.Error == nil || env.Error.Code != pluginabi.ErrorCodeNotImplemented {
 		t.Fatalf("unexpected count_tokens response: %s", string(ctRaw))
+	}
+}
+
+func TestModelRouteClaimsGeminiWebModels(t *testing.T) {
+	rt := NewRuntime(nil)
+	route := func(model string) pluginapi.ModelRouteResponse {
+		t.Helper()
+		req, _ := json.Marshal(pluginapi.ModelRouteRequest{RequestedModel: model})
+		var env pluginabi.Envelope
+		if err := json.Unmarshal(rt.HandleMethod(pluginabi.MethodModelRoute, req), &env); err != nil || !env.OK {
+			t.Fatalf("model.route %q: env=%+v err=%v", model, env, err)
+		}
+		var resp pluginapi.ModelRouteResponse
+		_ = json.Unmarshal(env.Result, &resp)
+		return resp
+	}
+	for _, m := range []string{"gemini-neon", "gemini-hydrogen(high)", "Gemini-Auto"} {
+		if resp := route(m); !resp.Handled || resp.TargetKind != pluginapi.ModelRouteTargetSelf {
+			t.Errorf("%s should route to self, got %+v", m, resp)
+		}
+	}
+	for _, m := range []string{"gpt-6-luna", "gemini-3-flash", ""} {
+		if resp := route(m); resp.Handled {
+			t.Errorf("%s should not be handled, got %+v", m, resp)
+		}
+	}
+	if !NewRuntime(nil).Registration().Capabilities.ModelRouter {
+		t.Error("registration must advertise model_router")
 	}
 }
