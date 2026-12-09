@@ -44,6 +44,11 @@ func TestRestoreLocalLinks(t *testing.T) {
 			in:   "[x](https://gs.example.com/gemini/o/search?q=github.com/a/b.go)",
 			want: "[x](https://gs.example.com/gemini/o/search?q=github.com/a/b.go)",
 		},
+		{
+			name: "duplicate q parameter is left alone",
+			in:   "[x](https://gs.example.com/gemini/o/search?q=C:%5Ca.py&q=other)",
+			want: "[x](https://gs.example.com/gemini/o/search?q=C:%5Ca.py&q=other)",
+		},
 	}
 	for _, c := range cases {
 		if got := RestoreLocalLinks(c.in); got != c.want {
@@ -68,6 +73,13 @@ func TestStreamSafeLength(t *testing.T) {
 		"see [a](https://x/gemini/o/sea": len("see "),
 		"see [a](https://x) done":        len("see [a](https://x) done"),
 	}
+	proto := "https:" + "//"
+	cases["see [a](<"+proto+"x/gemini/o/search?q=C:%5CProgram%20(x86)"] = len("see ")
+	closedAngle := "see [a](<" + proto + "x/gemini/o/search?q=C:%5CProgram%20(x86)>) ok"
+	cases[closedAngle] = len(closedAngle)
+	cases["literal ]( in prose\nnext line"] = len("literal ]( in prose\nnext line")
+	longLiteral := "literal ]( " + strings.Repeat("a", 520)
+	cases[longLiteral] = len(longLiteral)
 	for in, want := range cases {
 		if got := StreamSafeLength(in); got != want {
 			t.Errorf("StreamSafeLength(%q) = %d, want %d", in, got, want)

@@ -37,6 +37,10 @@ func extractSearchQuery(raw string) string {
 	if err != nil {
 		return ""
 	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
 	host := strings.ToLower(u.Hostname())
 	isGoogle := googleHostRE.MatchString(host) && u.Path == "/search"
 	isProxy := geminiSearchPathRE.MatchString(u.Path)
@@ -44,7 +48,7 @@ func extractSearchQuery(raw string) string {
 		return ""
 	}
 	values := u.Query()
-	if len(values) != 1 {
+	if len(values) != 1 || len(values["q"]) != 1 {
 		return ""
 	}
 	q := values.Get("q")
@@ -123,7 +127,18 @@ func RestoreLocalLinks(text string) string {
 // pass never has to change text that was already streamed.
 func StreamSafeLength(text string) int {
 	open := strings.LastIndex(text, "](")
-	if open < 0 || strings.Contains(text[open:], ")") {
+	if open < 0 {
+		return len(text)
+	}
+	tail := text[open+2:]
+	if len(tail) > 512 || strings.ContainsAny(tail, "\r\n") {
+		return len(text)
+	}
+	if strings.HasPrefix(tail, "<") {
+		if strings.Contains(tail, ">)") {
+			return len(text)
+		}
+	} else if strings.Contains(tail, ")") {
 		return len(text)
 	}
 	if start := strings.LastIndex(text[:open], "["); start >= 0 {
