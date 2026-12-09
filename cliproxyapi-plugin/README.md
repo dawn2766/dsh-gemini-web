@@ -8,7 +8,7 @@
 
 ## 前置要求
 
-- CLIProxyAPI v8（需带 CGO 插件支持，管理接口响应头包含 `X-CPA-SUPPORT-PLUGIN: 1`）
+- CLIProxyAPI **v8.1.17 及以上**（需带 CGO 插件支持，管理接口响应头包含 `X-CPA-SUPPORT-PLUGIN: 1`）。本插件使用 Schema v12，更早的版本加载时会报 `plugin schema version 12 is not supported`，模型不会出现在列表中。
 - `plugins.dir` 配置为可写的绝对路径
 
 ## 方式一：通过插件商店源安装（推荐）
