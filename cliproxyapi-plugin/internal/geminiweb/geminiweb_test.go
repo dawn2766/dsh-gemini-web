@@ -58,6 +58,52 @@ func TestFrameScannerAndExtractors(t *testing.T) {
 	}
 }
 
+func TestIsApology(t *testing.T) {
+	positives := []string{
+		"I seem to be encountering an error. Can I try something else for you?",
+		"作为一个语言模型，我无法提供这方面的帮助。",
+		"作為一個語言模型，我無法提供這方面的幫助。",
+		"出了点问题。请稍后重试。",
+		"  出了點問題。請稍後再試。\n",
+		"很抱歉，出现了一些问题，请稍后再试。",
+		"发生未知错误，请稍后重试。",
+		"处理您的请求时发生错误，请稍后重试。",
+		"生成回复时出错，请稍后再试。",
+		"暂时无法处理你的请求，请稍后重试。",
+		"服务暂时不可用，请稍后再试。",
+		"Something went wrong. Please try again later.",
+		"Sorry, something went wrong. Please try your request again.",
+		"Oops, something went wrong. Try again.",
+		"An unexpected error occurred. Please try again later.",
+		"There was an error generating a response. Please try again.",
+		"I'm unable to process your request right now. Please try again in a few moments.",
+	}
+	for _, tc := range positives {
+		if !IsApology(tc) {
+			t.Errorf("IsApology(%q) = false, want true", tc)
+		}
+	}
+
+	negatives := []string{
+		"",
+		"   ",
+		"根因是上游返回了「出了点问题。请稍后重试。」",
+		"错误文案：出了点问题。请稍后重试。",
+		`已将 "Something went wrong. Please try again later." 加入单测。`,
+		"系统出了点问题，正在排查中。",
+		"处理你的请求时出错：缺少 API Key。",
+		"Something went wrong.",
+		"Please try again later.",
+		"请稍后重试。",
+		"Sorry, something went wrong while parsing line 42. Please try again.",
+	}
+	for _, tc := range negatives {
+		if IsApology(tc) {
+			t.Errorf("IsApology(%q) = true, want false", tc)
+		}
+	}
+}
+
 func TestUsableCarsAndCookies(t *testing.T) {
 	f := func(v float64) *float64 { return &v }
 	cars := []Car{

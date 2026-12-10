@@ -12,7 +12,9 @@ var (
 	artifactURLRE = regexp.MustCompile(`[ \t]*https?://googleusercontent\.com/[\w-]+/[\w-]+(?:\?[^\s]*)?[ \t]*\n*`)
 	multiNewlineRE = regexp.MustCompile(`\n{3,}`)
 	blankLineRE    = regexp.MustCompile(`\r?\n\s*\r?\n`)
-	apologyRE      = regexp.MustCompile(`(?i)encountering an error|encountered an error|having a hard time fulfilling|something went wrong[.,]? please try your request again|作为(?:一个)?语言模型|只是一个(?:文本|语言)\s*AI|(?:无法|没法)提供这(?:方面|类)的帮助`)
+	apologyRE         = regexp.MustCompile(`(?i)encountering an error|encountered an error|having a hard time fulfilling|作为(?:一个)?语言模型|作為(?:一個)?語言模型|只是一个(?:文本|语言)\s*AI|只是一個(?:文本|語言)\s*AI|(?:无法|没法)提供这(?:方面|类)的帮助|(?:無法|沒法)提供這(?:方面|類)的幫助`)
+	fallbackErrorEnRE = regexp.MustCompile(`(?i)^(?:(?:(?:i'?m\s+)?sorry|oops|apologies)[,!.\s:]+)?(?:something went wrong|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:a\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?[.!]?$`)
+	fallbackErrorZhRE = regexp.MustCompile(`^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|出现(?:了)?(?:一[些点點])?|出現(?:了)?(?:一[些點])?)(?:小)?(?:问题|問題|故障|异常|異常)|(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:发生|發生|遇到)(?:了)?(?:一个|一個|未知|内部|內部)?(?:错误|錯誤)|(?:系统|系統|服务器|伺服器|服务|服務)?(?:出错|出錯)了?|(?:处理|處理)(?:你|您)的(?:请求|請求|要求)(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應)(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:暂时|暫時)?(?:无法|無法)(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:服务|服務)(?:暂时|暫時)(?:不可用|无法使用|無法使用))[，,。！!.\s]*(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?[。！!.?？]?$`)
 	flaggedWordRE = regexp.MustCompile(`【([^】]{1,40})】`)
 	bardErrorInfoRE = regexp.MustCompile(`BardErrorInfo[^\[]*\[(\d+)[^"]*"([^"]+)"`)
 )
@@ -143,12 +145,14 @@ func AnswerOf(cand []any) string {
 	return cleaned
 }
 
-// IsApology reports whether text looks like Gemini-Web's transient canned apology.
+// IsApology reports whether text looks like Gemini-Web's transient canned apology or fallback error.
 func IsApology(text string) bool {
-	if utf8.RuneCountInString(text) > 300 {
+	trimmed := strings.TrimSpace(text)
+	n := utf8.RuneCountInString(trimmed)
+	if n == 0 || n > 300 {
 		return false
 	}
-	return apologyRE.MatchString(text)
+	return apologyRE.MatchString(trimmed) || fallbackErrorEnRE.MatchString(trimmed) || fallbackErrorZhRE.MatchString(trimmed)
 }
 
 // ExtractFlaggedWords extracts words enclosed in 【...】 from a content refusal body.

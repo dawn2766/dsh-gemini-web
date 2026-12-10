@@ -141,7 +141,14 @@ const INTERNAL_TOOLS = [
  * which is exactly the "model cannot do tasks" symptom — so a variant that is
  * added here is a bug fix, not a nicety.
  */
-const CANNED_APOLOGY = /encountering an error|encountered an error|having a hard time fulfilling|something went wrong[.,]? please try your request again|作为(?:一个)?语言模型|只是一个(?:文本|语言)\s*AI|(?:无法|没法)提供这(?:方面|类)的帮助/i
+const CANNED_APOLOGY = /encountering an error|encountered an error|having a hard time fulfilling|作为(?:一个)?语言模型|作為(?:一個)?語言模型|只是一个(?:文本|语言)\s*AI|只是一個(?:文本|語言)\s*AI|(?:无法|没法)提供这(?:方面|类)的帮助|(?:無法|沒法)提供這(?:方面|類)的幫助/i
+
+/**
+ * Whole-message anchored fallback errors returned by Gemini-Web's server/UI layer.
+ * Anchoring avoids false positives when a short normal reply quotes an error string.
+ */
+const CANNED_FALLBACK_EN = /^(?:(?:(?:i'?m\s+)?sorry|oops|apologies)[,!.\s:]+)?(?:something went wrong|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:a\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?[.!]?$/i
+const CANNED_FALLBACK_ZH = /^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|出现(?:了)?(?:一[些点點])?|出現(?:了)?(?:一[些點])?)(?:小)?(?:问题|問題|故障|异常|異常)|(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:发生|發生|遇到)(?:了)?(?:一个|一個|未知|内部|內部)?(?:错误|錯誤)|(?:系统|系統|服务器|伺服器|服务|服務)?(?:出错|出錯)了?|(?:处理|處理)(?:你|您)的(?:请求|請求|要求)(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應)(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:暂时|暫時)?(?:无法|無法)(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:服务|服務)(?:暂时|暫時)(?:不可用|无法使用|無法使用))[，,。！!.\s]*(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?[。！!.?？]?$/
 
 /** A canned apology is a short refusal, never a long answer that quotes one. */
 const APOLOGY_MAX_CHARS = 300
@@ -234,7 +241,10 @@ function systemPromptOf(options) {
  * @returns {boolean} whether it should be repeated.
  */
 function isApology(text) {
-  return text.length <= APOLOGY_MAX_CHARS && CANNED_APOLOGY.test(text)
+  if (typeof text !== 'string') return false
+  const trimmed = text.trim()
+  if (trimmed.length === 0 || trimmed.length > APOLOGY_MAX_CHARS) return false
+  return CANNED_APOLOGY.test(trimmed) || CANNED_FALLBACK_EN.test(trimmed) || CANNED_FALLBACK_ZH.test(trimmed)
 }
 
 /**

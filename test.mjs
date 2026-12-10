@@ -220,6 +220,45 @@ await check('refusals on every car fail loudly instead of answering with one', a
   )
 })
 
+await check('localized Chinese and English fallback errors are retried instead of returned verbatim', async () => {
+  const fallbacks = [
+    '出了点问题。请稍后重试。',
+    '出了點問題。請稍後再試。',
+    '很抱歉，出现了一些问题，请稍后再试。',
+    '处理您的请求时发生错误，请稍后重试。',
+    '暂时无法处理你的请求，请稍后再试。',
+    'Something went wrong. Please try again later.',
+    'Sorry, something went wrong. Please try your request again.',
+    'An unexpected error occurred. Please try again.',
+    'There was an error generating a response. Please try again later.',
+    'Unable to process your request right now. Please try again in a few moments.',
+  ]
+  for (const fallback of fallbacks) {
+    const chunks = await framesOf([
+      [frameWith(fallback)],
+      [frameWith('Recovered answer after fallback error, long enough to stream cleanly.')],
+    ])
+    const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+    assert.equal(text, 'Recovered answer after fallback error, long enough to stream cleanly.', `failed to retry fallback: ${fallback}`)
+  }
+})
+
+await check('short normal replies quoting fallback errors are not misclassified as apologies', async () => {
+  const benign = [
+    '根因是上游返回了「出了点问题。请稍后重试。」',
+    '已将 "Something went wrong. Please try again later." 加入单测。',
+    '系统出了点问题，正在排查中。',
+    '处理你的请求时出错：缺少 API Key。',
+    'Something went wrong.',
+    '请稍后重试。',
+  ]
+  for (const reply of benign) {
+    const chunks = await framesOf([[frameWith(reply)]])
+    const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+    assert.equal(text, reply, `false positive on benign reply: ${reply}`)
+  }
+})
+
 console.log('tool envelope')
 
 await check('an envelope becomes tool calls with no prose leakage', async () => {
