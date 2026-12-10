@@ -39,7 +39,7 @@ var (
 
 	authMsgRE         = regexp.MustCompile(`(?i)login|auth|unauthoriz|token|session|登录|认证|凭证`)
 	contentRefusalRE  = regexp.MustCompile(`(?i)敏感词|违禁内容|sensitive words?|prohibited content`)
-	contextOverflowRE = regexp.MustCompile(`(?i)too (?:large|long)|context|token limit|exceeds|length|payload`)
+	contextOverflowRE = regexp.MustCompile(`(?i)context.{0,24}(?:length|window|limit|exceed)|prompt.{0,20}too\s+long|payload\s+too\s+large|request\s+entity\s+too\s+large|exceeds?\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:token|length|size|context)|输入过长|上下文超限|超出.{0,12}(?:长度|限制|上限)`)
 
 	atTokenRE   = regexp.MustCompile(`"SNlM0e":"([^"]+)"`)
 	fsidTokenRE = regexp.MustCompile(`"FdrFJe":"([^"]+)"`)
@@ -370,11 +370,7 @@ func (c *SiteClient) Login(ctx context.Context, base, userToken, password string
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if resp.StatusCode != http.StatusOK {
-		code := CodeServer
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			code = CodeAuth
-		}
-		return nil, &Error{Code: code, HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("login HTTP %d", resp.StatusCode), Retryable: code == CodeServer}
+		return nil, classifyHTTPError(resp.StatusCode, string(body), "login", false, false)
 	}
 	var parsed struct {
 		Code    int    `json:"code"`
@@ -419,11 +415,8 @@ func (c *SiteClient) ListCars(ctx context.Context, base string, cookies []string
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return nil, &Error{Code: CodeAuth, HTTPStatus: resp.StatusCode, Message: "car list unauthorized"}
-		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, &Error{Code: CodeServer, HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("car list HTTP %d", resp.StatusCode), Retryable: true}
+			return nil, classifyHTTPError(resp.StatusCode, string(body), "car list", false, false)
 		}
 		var parsed struct {
 			Code    int    `json:"code"`
@@ -483,11 +476,8 @@ func (c *SiteClient) EnterCar(ctx context.Context, base string, cookies []string
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, &Error{Code: CodeAuth, HTTPStatus: resp.StatusCode, Message: "enter car unauthorized"}
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &Error{Code: CodeServer, HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("enter car HTTP %d", resp.StatusCode), Retryable: true}
+		return nil, classifyHTTPError(resp.StatusCode, string(body), "enter car", false, false)
 	}
 	var parsed struct {
 		Code    int    `json:"code"`
@@ -526,11 +516,8 @@ func (c *SiteClient) ScrapeTokens(ctx context.Context, base string, cookies []st
 		return PageTokens{}, nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return PageTokens{}, nil, &Error{Code: CodeAuth, HTTPStatus: resp.StatusCode, Message: "app page unauthorized"}
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return PageTokens{}, nil, &Error{Code: CodeServer, HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("app page HTTP %d", resp.StatusCode), Retryable: true}
+		return PageTokens{}, nil, classifyHTTPError(resp.StatusCode, "", "app page", false, false)
 	}
 	var tokens PageTokens
 	buf := make([]byte, 32*1024)
@@ -609,15 +596,12 @@ func (c *SiteClient) UploadMedia(ctx context.Context, base string, cookies []str
 	}
 	_, _ = io.Copy(io.Discard, resp1.Body)
 	_ = resp1.Body.Close()
-	if resp1.StatusCode == http.StatusUnauthorized || resp1.StatusCode == http.StatusForbidden {
-		return UploadedAttachment{}, &Error{Code: CodeAuth, HTTPStatus: resp1.StatusCode, Message: "upload start unauthorized"}
-	}
-	if resp1.StatusCode == http.StatusTooManyRequests {
-		return UploadedAttachment{}, &Error{Code: CodeRateLimit, HTTPStatus: resp1.StatusCode, Message: "upload start rate limited", Retryable: true}
+	if resp1.StatusCode < 200 || resp1.StatusCode >= 300 {
+		return UploadedAttachment{}, classifyHTTPError(resp1.StatusCode, "", "upload start", false, false)
 	}
 	uploadURL := strings.TrimSpace(resp1.Header.Get("x-goog-upload-url"))
 	if uploadURL == "" {
-		return UploadedAttachment{}, &Error{Code: CodeServer, HTTPStatus: resp1.StatusCode, Message: "missing x-goog-upload-url", Retryable: true}
+		return UploadedAttachment{}, &Error{Code: CodeServer, HTTPStatus: resp1.StatusCode, Message: "missing x-goog-upload-url"}
 	}
 
 	// Step 2: upload and finalize
@@ -650,15 +634,12 @@ func (c *SiteClient) UploadMedia(ctx context.Context, base string, cookies []str
 	}
 	defer resp2.Body.Close()
 	body2, _ := io.ReadAll(io.LimitReader(resp2.Body, 64*1024))
-	if resp2.StatusCode == http.StatusUnauthorized || resp2.StatusCode == http.StatusForbidden {
-		return UploadedAttachment{}, &Error{Code: CodeAuth, HTTPStatus: resp2.StatusCode, Message: "upload finalize unauthorized"}
-	}
-	if resp2.StatusCode == http.StatusTooManyRequests {
-		return UploadedAttachment{}, &Error{Code: CodeRateLimit, HTTPStatus: resp2.StatusCode, Message: "upload finalize rate limited", Retryable: true}
+	if resp2.StatusCode < 200 || resp2.StatusCode >= 300 {
+		return UploadedAttachment{}, classifyHTTPError(resp2.StatusCode, string(body2), "upload finalize", false, false)
 	}
 	blob := strings.TrimSpace(string(body2))
 	if !strings.HasPrefix(blob, "/") {
-		return UploadedAttachment{}, &Error{Code: CodeServer, HTTPStatus: resp2.StatusCode, Message: "invalid upload blob path", Retryable: true}
+		return UploadedAttachment{}, &Error{Code: CodeServer, HTTPStatus: resp2.StatusCode, Message: "invalid upload blob path"}
 	}
 	return UploadedAttachment{Blob: blob, MediaType: mediaType, Filename: filename}, nil
 }
@@ -827,28 +808,11 @@ func (c *SiteClient) StreamGenerate(ctx context.Context, req StreamGenerateReque
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		bodyText := string(bodyBytes)
-		if contentRefusalRE.MatchString(bodyText) {
-			return nil, &Error{
-				Code:         CodeContentRefused,
-				HTTPStatus:   resp.StatusCode,
-				Message:      truncate(bodyText, 200),
-				FlaggedWords: ExtractFlaggedWords(bodyText),
-			}
-		}
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || strings.Contains(ct, "text/html") {
+		if strings.Contains(ct, "text/html") && !contentRefusalRE.MatchString(bodyText) {
 			return nil, &Error{Code: CodeAuth, HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("StreamGenerate HTTP %d", resp.StatusCode)}
 		}
-		if resp.StatusCode == http.StatusRequestEntityTooLarge || (resp.StatusCode == http.StatusBadRequest && contextOverflowRE.MatchString(bodyText)) {
-			return nil, &Error{Code: CodeContextWindowExceeded, HTTPStatus: resp.StatusCode, Message: truncate(bodyText, 200)}
-		}
-		if resp.StatusCode == http.StatusTooManyRequests {
-			return nil, &Error{Code: CodeRateLimit, HTTPStatus: resp.StatusCode, Message: "HTTP 429", Retryable: true}
-		}
-		if resp.StatusCode == http.StatusRequestTimeout {
-			return nil, &Error{Code: CodeTimeout, HTTPStatus: resp.StatusCode, Message: "HTTP 408", Retryable: true}
-		}
-		return nil, &Error{Code: CodeServer, HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("StreamGenerate HTTP %d: %s", resp.StatusCode, truncate(bodyText, 160)), Retryable: resp.StatusCode >= 500}
+		return nil, classifyHTTPError(resp.StatusCode, bodyText, "StreamGenerate", true, true)
 	}
 
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
@@ -1024,20 +988,51 @@ func extractWrbError(row []any) (int, string) {
 	return 0, ""
 }
 
+func classifyHTTPError(status int, body, what string, checkFilter, checkOverflow bool) *Error {
+	snippet := truncate(body, 200)
+	if checkFilter && contentRefusalRE.MatchString(body) {
+		return &Error{
+			Code:         CodeContentRefused,
+			HTTPStatus:   status,
+			Message:      snippet,
+			FlaggedWords: ExtractFlaggedWords(body),
+		}
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return &Error{Code: CodeAuth, HTTPStatus: status, Message: fmt.Sprintf("%s unauthorized (HTTP %d)", what, status)}
+	}
+	if checkOverflow && (status == http.StatusRequestEntityTooLarge || (status == http.StatusBadRequest && contextOverflowRE.MatchString(body))) {
+		return &Error{Code: CodeContextWindowExceeded, HTTPStatus: status, Message: snippet}
+	}
+	if status == http.StatusTooManyRequests {
+		return &Error{Code: CodeRateLimit, HTTPStatus: status, Message: fmt.Sprintf("%s rate limited (HTTP 429)", what), Retryable: true}
+	}
+	if status == http.StatusRequestTimeout {
+		return &Error{Code: CodeTimeout, HTTPStatus: status, Message: fmt.Sprintf("%s timed out (HTTP 408)", what), Retryable: true}
+	}
+	msg := fmt.Sprintf("%s HTTP %d", what, status)
+	if snippet != "" {
+		msg = fmt.Sprintf("%s HTTP %d: %s", what, status, snippet)
+	}
+	return &Error{Code: CodeServer, HTTPStatus: status, Message: msg, Retryable: status >= 500}
+}
+
 func classifyUpstreamError(code int, msg string, isER bool) *Error {
 	if msg == "" {
 		msg = fmt.Sprintf("upstream error %d", code)
 	}
 	switch {
+	case contextOverflowRE.MatchString(msg):
+		return &Error{Code: CodeContextWindowExceeded, UpstreamCode: code, Message: msg}
+	case contentRefusalRE.MatchString(msg):
+		return &Error{Code: CodeContentRefused, UpstreamCode: code, Message: msg, FlaggedWords: ExtractFlaggedWords(msg)}
 	case code == 401 || code == 403 || (isER && code == 400):
 		return &Error{Code: CodeAuth, UpstreamCode: code, Message: msg}
 	case quotaCodes[code]:
-		return &Error{Code: CodeQuota, UpstreamCode: code, Message: msg, Retryable: true}
+		return &Error{Code: CodeQuota, UpstreamCode: code, Message: msg}
 	case code == UpstreamCodeRateLimit || code == 429:
 		return &Error{Code: CodeRateLimit, UpstreamCode: code, Message: msg, Retryable: true}
-	case code == UpstreamCodeThreadDead:
-		return &Error{Code: CodeServer, UpstreamCode: code, Message: msg, Retryable: true}
-	case code == UpstreamCodeTransient || code == UpstreamCodeInternal || (code >= 500 && code <= 599):
+	case code == UpstreamCodeThreadDead || code == UpstreamCodeTransient || code == UpstreamCodeInternal || (code >= 500 && code <= 599):
 		return &Error{Code: CodeServer, UpstreamCode: code, Message: msg, Retryable: true}
 	case code == UpstreamCodeInvalidArg:
 		return &Error{Code: CodeContextWindowExceeded, UpstreamCode: code, Message: msg}
@@ -1065,18 +1060,16 @@ func classifyEmptyHead(head string) *Error {
 			if msg == "" {
 				msg = obj.Message
 			}
-			switch obj.Code {
-			case 401, 403:
-				return &Error{Code: CodeAuth, UpstreamCode: obj.Code, Message: msg}
-			case 413:
+			if obj.Code == 413 || contextOverflowRE.MatchString(msg) {
 				return &Error{Code: CodeContextWindowExceeded, UpstreamCode: obj.Code, Message: msg}
-			case 429:
-				return &Error{Code: CodeRateLimit, UpstreamCode: obj.Code, Message: msg, Retryable: true}
 			}
 			if contentRefusalRE.MatchString(msg) {
 				return &Error{Code: CodeContentRefused, UpstreamCode: obj.Code, Message: msg, FlaggedWords: ExtractFlaggedWords(msg)}
 			}
-			if authMsgRE.MatchString(msg) {
+			if obj.Code == 429 {
+				return &Error{Code: CodeRateLimit, UpstreamCode: obj.Code, Message: msg, Retryable: true}
+			}
+			if obj.Code == 401 || obj.Code == 403 || authMsgRE.MatchString(msg) {
 				return &Error{Code: CodeAuth, UpstreamCode: obj.Code, Message: msg}
 			}
 		}

@@ -25,6 +25,7 @@ import {
 import { credHash, QUOTA_CAR_TTL_MS, SessionManager, TRANSIENT_CAR_TTL_MS } from './src/session.mjs'
 import {
   buildInner,
+  CODE_BAD_REQUEST,
   createSiteClient,
   downloadMedia,
   extractMedia,
@@ -4084,6 +4085,191 @@ await check('host environment and markdown link notes inject on non-auxiliary he
   assert.ok(prompts[3].includes('You can call these tools:'), 'auxiliary turn with tools keeps pure tool preamble')
   assert.ok(!prompts[3].includes('cannot see Gemini\'s web UI or Canvas'), 'auxiliary turn omits host environment note')
   assert.ok(!prompts[3].includes('forward slashes'), 'auxiliary turn omits forward-slash link rule')
+})
+
+await check('canned fallback errors on every car fail with non-retryable SERVER instead of CONTENT_REFUSED', async () => {
+  const discarded = []
+  const sessions = {
+    ensure: async () => ({ base: 'https://x', carId: 'car-a', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    warm() {},
+    invalidate() {},
+    discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }) },
+    rebuild: async () => ({ base: 'https://x', carId: 'car-b', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+  }
+  const fallback = '出了点问题。请稍后重试。'
+  await assert.rejects(
+    () => framesOf([[frameWith(fallback)], [frameWith(fallback)], [frameWith(fallback)]], { sessions }),
+    (error) => error.code === CODES.SERVER && error.retryable === false,
+  )
+  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
+})
+
+await check('threaded upstream CODE_BAD_REQUEST resets only that thread on the same car', async () => {
+  const discarded = []
+  const invalidated = []
+  let calls = 0
+  const site = {
+    streamTurn: async (_session, payload) => {
+      calls++
+      if (calls === 1) {
+        return { text: 'first turn answer long enough to settle cleanly', steps: [], conv: 'c1', resp: 'r1', media: [] }
+      }
+      if (calls === 2) {
+        assert.equal(payload.inner[2][0], 'c1', 'turn 2 starts threaded')
+        throw new GeminiWebError('upstream 3: upstream error', CODES.CONTEXT_WINDOW_EXCEEDED, { upstreamCode: CODE_BAD_REQUEST, retryable: false })
+      }
+      assert.equal(payload.inner[2], null, 'retry after thread reset sends a fresh thread')
+      return { text: 'recovered on same car after resetting stale thread', steps: [], conv: 'c2', resp: 'r2', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate: (r) => { invalidated.push(r); return true },
+      rebuild: async () => { throw new Error('should not rebuild car') },
+      discardCar: (id) => discarded.push(id),
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const m1 = [{ role: 'user', content: [{ type: 'text', text: 'first' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m1 })) {}
+  const m2 = [
+    ...m1,
+    { role: 'assistant', content: [{ type: 'text', text: 'first turn answer long enough to settle cleanly' }] },
+    { role: 'user', content: [{ type: 'text', text: 'second' }] },
+  ]
+  let text = ''
+  for await (const chunk of adapter.generate({ model: 'gemini-neon', messages: m2 })) {
+    if (chunk.type === 'text-delta') text += chunk.text
+  }
+  assert.equal(calls, 3)
+  assert.equal(text, 'recovered on same car after resetting stale thread')
+  assert.deepEqual(discarded, [])
+  assert.deepEqual(invalidated, [])
+})
+
+await check('threaded canned fallback resets thread on the same car before switching cars', async () => {
+  const discarded = []
+  let calls = 0
+  const site = {
+    streamTurn: async (_session, payload) => {
+      calls++
+      if (calls === 1) {
+        return { text: 'initial turn answer long enough to settle cleanly', steps: [], conv: 'c1', resp: 'r1', media: [] }
+      }
+      if (calls === 2) {
+        assert.equal(payload.inner[2][0], 'c1')
+        return { text: '出了点问题。请稍后重试。', steps: [], conv: 'c1', resp: 'r1', media: [] }
+      }
+      assert.equal(payload.inner[2], null, 'retry sends fresh thread on same car')
+      return { text: 'recovered cleanly after threaded canned fallback reset', steps: [], conv: 'c2', resp: 'r2', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() { return true },
+      rebuild: async () => { throw new Error('should not switch cars when thread reset succeeds') },
+      discardCar: (id) => discarded.push(id),
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const m1 = [{ role: 'user', content: [{ type: 'text', text: 'first' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m1 })) {}
+  const m2 = [
+    ...m1,
+    { role: 'assistant', content: [{ type: 'text', text: 'initial turn answer long enough to settle cleanly' }] },
+    { role: 'user', content: [{ type: 'text', text: 'second' }] },
+  ]
+  let text = ''
+  for await (const chunk of adapter.generate({ model: 'gemini-neon', messages: m2 })) {
+    if (chunk.type === 'text-delta') text += chunk.text
+  }
+  assert.equal(calls, 3)
+  assert.equal(text, 'recovered cleanly after threaded canned fallback reset')
+  assert.deepEqual(discarded, [])
+})
+
+await check('TIMEOUT skips same-car retry and switches directly with TRANSIENT_CAR_TTL_MS', async () => {
+  const discarded = []
+  const seenCars = []
+  const cars = ['car-a', 'car-b']
+  const site = {
+    streamTurn: async (session) => {
+      seenCars.push(session.carId)
+      if (session.carId === 'car-a') {
+        throw new GeminiWebError('timed out', CODES.TIMEOUT, { retryable: true })
+      }
+      return { text: 'recovered immediately on second car after timeout', steps: [], conv: 'c2', resp: 'r2', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() { return true },
+      discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }); cars.shift() },
+      rebuild: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  let text = ''
+  for await (const chunk of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] })) {
+    if (chunk.type === 'text-delta') text += chunk.text
+  }
+  assert.deepEqual(seenCars, ['car-a', 'car-b'])
+  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
+  assert.equal(text, 'recovered immediately on second car after timeout')
+})
+
+await check('genuine zero usable cars in SessionManager raises QUOTA', async () => {
+  const mgr = new SessionManager({
+    readAccount: async () => ({ base: 'https://x', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+    site: {
+      login: async () => ['sid=1'],
+      listCars: async () => [],
+      enterCar: async () => { throw new Error('unreachable') },
+      pageTokens: async () => { throw new Error('unreachable') },
+    },
+  })
+  await assert.rejects(() => mgr.ensure(), (error) => error.code === CODES.QUOTA && error.retryable === false)
+})
+
+await check('late failure on an already-replaced session does not discardCar', async () => {
+  const discarded = []
+  const site = {
+    streamTurn: async (_session, _payload, onGrow) => {
+      // Stream enough text so run() does not retry/switch and falls through to outer cleanup.
+      onGrow({ steps: [], text: 'partial answer that is definitely longer than forty characters to flush immediately', media: [] })
+      throw new GeminiWebError('rate limited', CODES.RATE_LIMIT, { retryable: true })
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-stale', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      // Simulate session already replaced by another caller.
+      invalidate() { return false },
+      rebuild: async () => { throw new Error('unreachable') },
+      discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }) },
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  await assert.rejects(async () => {
+    for await (const _ of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {}
+  }, (error) => error.code === CODES.RATE_LIMIT)
+  assert.deepEqual(discarded, [])
 })
 
 console.log(`\n${checks} checks passed`)

@@ -21,6 +21,18 @@ const (
 	MaxCarAttempts  = 5
 )
 
+// CarCooldownFor maps a car-level failure code to its local cooldown duration.
+func CarCooldownFor(code ErrorCode) time.Duration {
+	switch code {
+	case CodeQuota:
+		return QuotaCarTTL
+	case CodeRateLimit, CodeTimeout, CodeTransport, CodeEmpty:
+		return TransientCarTTL
+	default:
+		return DeadCarTTL
+	}
+}
+
 // AccountConfig holds the user's Gemini-Web site credentials.
 type AccountConfig struct {
 	Base      string `json:"base"`

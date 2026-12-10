@@ -62,7 +62,7 @@ const CODE_INTERNAL = 13
  * same error surfaces; leaving it UNKNOWN instead killed the turn outright and
  * made the following model switch fail too.
  */
-const CODE_BAD_REQUEST = 3
+export const CODE_BAD_REQUEST = 3
 
 /**
  * The site's content filter, which refuses a whole request with HTTP 403 and a
@@ -102,6 +102,66 @@ export const MAX_REQUEST_BYTES = 10 * 1024 * 1024 - 1024
 
 /** Heuristic for upstream errors indicating the prompt exceeded context/payload limits. */
 const CONTEXT_OVERFLOW_RE = /context.{0,24}(?:length|window|limit|exceed)|prompt.{0,20}too\s+long|payload\s+too\s+large|request\s+entity\s+too\s+large|exceeds?\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:token|length|size|context)|输入过长|上下文超限|超出.{0,12}(?:长度|限制|上限)/i
+
+/** Heuristic for JSON/RPC error messages indicating expired or rejected auth. */
+const AUTH_MSG_RE = /login|auth|unauthoriz|token|session|登录|认证|凭证/i
+
+/** Whether a JSON error code/message indicates authentication failure. */
+function isAuthPayload(code, detail) {
+  return code === 401 || code === 403 || (typeof detail === 'string' && AUTH_MSG_RE.test(detail))
+}
+
+/**
+ * Single HTTP non-OK status classifier shared across all site endpoints.
+ * Content filter (HTTP 403) is always checked ahead of AUTH when enabled.
+ */
+function classifyHttpError(status, body, what, { checkFilter = false, checkOverflow = false } = {}) {
+  const snippet = typeof body === 'string' && body.length > 0 ? `: ${body.slice(0, 200)}` : ''
+  if (checkFilter && isContentRefusal(body)) {
+    return new GeminiWebError(`the site's content filter refused this request${snippet}`, CODES.CONTENT_REFUSED, { refusedWords: refusedWordsOf(body) })
+  }
+  if (status === 401 || status === 403) {
+    return new GeminiWebError(`${what} unauthorized (HTTP ${status})${snippet}`, CODES.AUTH)
+  }
+  if (checkOverflow && (status === 413 || (status === 400 && isContextOverflowText(body)))) {
+    return new GeminiWebError(`${what} payload/context exceeded (HTTP ${status})${snippet}`, CODES.CONTEXT_WINDOW_EXCEEDED)
+  }
+  if (status === 429) {
+    return new GeminiWebError(`${what} rate limited (HTTP 429)${snippet}`, CODES.RATE_LIMIT, { retryable: true })
+  }
+  if (status === 408) {
+    return new GeminiWebError(`${what} timed out (HTTP 408)${snippet}`, CODES.TIMEOUT, { retryable: true })
+  }
+  return new GeminiWebError(`${what} HTTP ${status}${snippet}`, CODES.SERVER, { retryable: status >= 500 })
+}
+
+/** Single classifier for batchexecute `er` / `wrb.fr` upstream error frames. */
+function classifyUpstreamError(upstream) {
+  const { code, message, er } = upstream
+  if (isContextOverflowText(message)) {
+    return new GeminiWebError(`upstream ${code}: ${message}`, CODES.CONTEXT_WINDOW_EXCEEDED, { upstreamCode: code })
+  }
+  // Ahead of 401/403 so a content refusal is never misreported as a credential failure.
+  if (isContentRefusal(message)) {
+    return new GeminiWebError(`the site's content filter refused this request: ${message}`, CODES.CONTENT_REFUSED, { upstreamCode: code, refusedWords: refusedWordsOf(message) })
+  }
+  if (code === 401 || code === 403 || (er && code === 400)) {
+    return new GeminiWebError(`upstream ${code}: ${message}`, CODES.AUTH, { upstreamCode: code })
+  }
+  if (QUOTA_CODES.has(code)) {
+    return new GeminiWebError(`upstream ${code}: ${message}`, CODES.QUOTA, { upstreamCode: code })
+  }
+  if (code === CODE_RATE_LIMIT || code === 429) {
+    return new GeminiWebError(`upstream ${code}: ${message}`, CODES.RATE_LIMIT, { retryable: true, upstreamCode: code })
+  }
+  if (code === CODE_TRANSIENT || code === CODE_THREAD_DEAD || code === CODE_INTERNAL || (code >= 500 && code < 600)) {
+    return new GeminiWebError(`upstream ${code}: ${message}`, CODES.SERVER, { retryable: true, upstreamCode: code })
+  }
+  if (code === CODE_BAD_REQUEST) {
+    return new GeminiWebError(`upstream ${code}: ${message}`, CODES.CONTEXT_WINDOW_EXCEEDED, { upstreamCode: code })
+  }
+  return new GeminiWebError(`upstream ${code}: ${message}`, CODES.UNKNOWN, { upstreamCode: code })
+}
 
 /** Whether an upstream error message indicates context or payload overflow. */
 function isContextOverflowText(text) {
@@ -250,18 +310,7 @@ const cookieHeader = (cookies) => cookies.join('; ')
  */
 async function jsonOf(response, what) {
   const body = await response.text()
-  if (!response.ok) {
-    if (response.status === 429) {
-      throw new GeminiWebError(`${what} HTTP 429: ${body.slice(0, 200)}`, CODES.RATE_LIMIT, { retryable: true })
-    }
-    if (response.status === 408) {
-      throw new GeminiWebError(`${what} HTTP 408: ${body.slice(0, 200)}`, CODES.TIMEOUT, { retryable: true })
-    }
-    if (response.status === 401 || response.status === 403) {
-      throw new GeminiWebError(`${what} HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.AUTH)
-    }
-    throw new GeminiWebError(`${what} HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.SERVER)
-  }
+  if (!response.ok) throw classifyHttpError(response.status, body, what)
   try {
     return JSON.parse(body)
   } catch (error) {
@@ -340,7 +389,7 @@ export async function getProfile(base, cookies, signal, options) {
   const body = await jsonOf(response, 'profile')
   if (body?.code !== undefined && body.code !== 1 && body.code !== 200) {
     const detail = String(body?.msg ?? body?.message ?? '')
-    if (body.code === 401 || body.code === 403 || /login|auth|unauthoriz|token|session|登录|认证|凭证/i.test(detail)) {
+    if (isAuthPayload(body.code, detail)) {
       throw new GeminiWebError(`profile unauthorized: ${detail || `code ${body.code}`}`, CODES.AUTH)
     }
     throw new GeminiWebError(`profile failed: ${detail || `code ${body.code}`}`, CODES.SERVER)
@@ -372,7 +421,7 @@ export async function listCars(base, cookies, signal, options) {
     const list = Array.isArray(body?.data?.list) ? body.data.list : []
     if (list.length === 0 && body?.code !== undefined && body.code !== 1 && body.code !== 200) {
       const detail = String(body?.msg ?? body?.message ?? '')
-      if (body.code === 401 || body.code === 403 || /login|auth|unauthoriz|token|session|登录|认证|凭证/i.test(detail)) {
+      if (isAuthPayload(body.code, detail)) {
         throw new GeminiWebError(`car list unauthorized: ${detail || `code ${body.code}`}`, CODES.AUTH)
       }
     }
@@ -432,7 +481,7 @@ export async function enterCar(base, cookies, carId, carType, signal, options) {
   // reason, and that reason is the only thing that says which car to avoid.
   if (body?.code !== 1) {
     const detail = String(body?.msg ?? body?.message ?? '')
-    if (body?.code === 401 || body?.code === 403 || /login|auth|unauthoriz|token|session|登录|认证|凭证/i.test(detail)) {
+    if (isAuthPayload(body?.code, detail)) {
       throw new GeminiWebError(`enter car ${carId} unauthorized: ${detail || `code ${body?.code}`}`, CODES.AUTH)
     }
     throw new GeminiWebError(`car ${carId} unusable: ${detail || 'no reason given'}`, CODES.SERVER)
@@ -458,21 +507,9 @@ export async function pageTokens(base, cookies, signal, options) {
     { signal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
     requestOptions(options),
   )
-  if (response.status === 429) {
-    await response.body?.cancel?.().catch(() => {})
-    throw new GeminiWebError('app shell rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
-  }
-  if (response.status === 408) {
-    await response.body?.cancel?.().catch(() => {})
-    throw new GeminiWebError('app shell timed out (HTTP 408)', CODES.TIMEOUT, { retryable: true })
-  }
-  if (response.status === 401 || response.status === 403) {
-    await response.body?.cancel?.().catch(() => {})
-    throw new GeminiWebError(`app shell unauthorized (HTTP ${response.status})`, CODES.AUTH)
-  }
   if (!response.ok) {
     await response.body?.cancel?.().catch(() => {})
-    throw new GeminiWebError(`app shell failed (HTTP ${response.status})`, CODES.SERVER)
+    throw classifyHttpError(response.status, '', 'app shell')
   }
   const tokens = { at: undefined, fsid: undefined, bl: undefined }
   const scanTokens = (text) => {
@@ -550,15 +587,7 @@ export async function uploadImage(base, cookies, image, signal, fetchImpl) {
   }, reqOpts)
   const uploadUrl = start.headers.get('x-goog-upload-url')
   await start.body?.cancel?.().catch(() => {})
-  if (start.status === 429) {
-    throw new GeminiWebError('image upload rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
-  }
-  if (start.status === 408) {
-    throw new GeminiWebError('image upload timed out (HTTP 408)', CODES.TIMEOUT, { retryable: true })
-  }
-  if (start.status === 401 || start.status === 403) {
-    throw new GeminiWebError(`image upload unauthorized (HTTP ${start.status})`, CODES.AUTH)
-  }
+  if (!start.ok) throw classifyHttpError(start.status, '', 'image upload')
   if (uploadUrl === null) {
     throw new GeminiWebError(`image upload refused (HTTP ${start.status})`, CODES.SERVER)
   }
@@ -572,18 +601,10 @@ export async function uploadImage(base, cookies, image, signal, fetchImpl) {
       'x-goog-upload-offset': '0',
     },
     body: image.data,
-  }, { ...reqOpts, timeoutMs: uploadTimeoutMs })
+  }, { ...reqOpts, tries: 2, timeoutMs: uploadTimeoutMs })
   const blob = (await done.text()).trim()
-  if (done.status === 429) {
-    throw new GeminiWebError('image upload rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
-  }
-  if (done.status === 408) {
-    throw new GeminiWebError('image upload timed out (HTTP 408)', CODES.TIMEOUT, { retryable: true })
-  }
-  if (done.status === 401 || done.status === 403) {
-    throw new GeminiWebError(`image upload unauthorized (HTTP ${done.status})`, CODES.AUTH)
-  }
-  if (!done.ok || !blob.startsWith('/')) {
+  if (!done.ok) throw classifyHttpError(done.status, blob, 'image upload')
+  if (!blob.startsWith('/')) {
     throw new GeminiWebError(`image upload failed (HTTP ${done.status}): ${blob.slice(0, 160)}`, CODES.SERVER)
   }
   // Exactly the shape the page's own client builds for inner[0][3].
@@ -960,28 +981,7 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
   }, { tries: 1, timeoutMs: headerTimeoutMs, ...fetchImpl ? { fetch: fetchImpl } : {} })
   if (!response.ok) {
     const body = await response.text().catch(() => '')
-    // Checked before the 401/403 branch: the content filter answers 403, and
-    // reporting it as AUTH sent the user to re-login for a prompt problem.
-    if (isContentRefusal(body)) {
-      throw new GeminiWebError(
-        `the site's content filter refused this request: ${body.slice(0, 200)}`,
-        CODES.CONTENT_REFUSED,
-        { refusedWords: refusedWordsOf(body) },
-      )
-    }
-    if (response.status === 401 || response.status === 403) {
-      throw new GeminiWebError(`StreamGenerate unauthorized (HTTP ${response.status})`, CODES.AUTH)
-    }
-    if (response.status === 413 || (response.status === 400 && isContextOverflowText(body))) {
-      throw new GeminiWebError(`StreamGenerate payload/context exceeded (HTTP ${response.status}): ${body.slice(0, 200)}`, CODES.CONTEXT_WINDOW_EXCEEDED)
-    }
-    if (response.status === 429) {
-      throw new GeminiWebError('StreamGenerate rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
-    }
-    if (response.status === 408) {
-      throw new GeminiWebError('StreamGenerate timed out (HTTP 408)', CODES.TIMEOUT, { retryable: true })
-    }
-    throw new GeminiWebError(`StreamGenerate HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.SERVER)
+    throw classifyHttpError(response.status, body, 'StreamGenerate', { checkFilter: true, checkOverflow: true })
   }
   const rawType = String(response.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase()
   if (rawType === 'text/html' || rawType === 'application/xhtml+xml') {
@@ -1104,36 +1104,7 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
   if (signal?.aborted) throw abortErrorOf(signal)
   if (idle) throw new GeminiWebError(`upstream stream stalled for ${STALL_MS}ms`, CODES.TIMEOUT, { retryable: true })
   if (upstream !== undefined && text.length === 0 && mediaByUrl.size === 0) {
-    // 1061 reads as account-level but is transient: the same car serves turns
-    // again after a rebuild. 1003 is a real quota stop, and retrying it only
-    // burns the account's time.
-    if (isContextOverflowText(upstream.message)) {
-      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.CONTEXT_WINDOW_EXCEEDED, { upstreamCode: upstream.code })
-    }
-    // Ahead of the 401/403 branch for the same reason as the HTTP one: a
-    // content refusal must not be reported as a credential problem.
-    if (isContentRefusal(upstream.message)) {
-      throw new GeminiWebError(`the site's content filter refused this request: ${upstream.message}`, CODES.CONTENT_REFUSED, { upstreamCode: upstream.code, refusedWords: refusedWordsOf(upstream.message) })
-    }
-    if (upstream.code === 401 || upstream.code === 403 || (upstream.er && upstream.code === 400)) {
-      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.AUTH, { upstreamCode: upstream.code })
-    }
-    if (QUOTA_CODES.has(upstream.code)) {
-      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.QUOTA, { upstreamCode: upstream.code })
-    }
-    if (upstream.code === CODE_RATE_LIMIT || upstream.code === 429) {
-      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.RATE_LIMIT, { retryable: true, upstreamCode: upstream.code })
-    }
-    if (upstream.code === CODE_TRANSIENT || upstream.code === CODE_THREAD_DEAD || upstream.code === CODE_INTERNAL || (upstream.code >= 500 && upstream.code < 600)) {
-      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.SERVER, { retryable: true, upstreamCode: upstream.code })
-    }
-    // The one request the site refuses this way is the one whose history it
-    // finds too large; classifying it as such lets DSH compact and retry, where
-    // UNKNOWN ends the turn and blocks the next model switch.
-    if (upstream.code === CODE_BAD_REQUEST) {
-      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.CONTEXT_WINDOW_EXCEEDED, { upstreamCode: upstream.code })
-    }
-    throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.UNKNOWN, { upstreamCode: upstream.code })
+    throw classifyUpstreamError(upstream)
   }
   if (text.length === 0 && mediaByUrl.size === 0 && pendingNotice !== undefined && conv !== undefined) {
     const settled = await pollPendingTurn(session, { conv, resp, language: payload.language }, signal, {
@@ -1180,7 +1151,7 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
       if (parsed?.code === 429) {
         throw new GeminiWebError(`StreamGenerate rate limited: ${detail}`, CODES.RATE_LIMIT, { retryable: true })
       }
-      const isAuth = parsed?.code === 401 || parsed?.code === 403 || /login|auth|unauthoriz|token|session|登录|认证|凭证/i.test(detail)
+      const isAuth = isAuthPayload(parsed?.code, detail)
       throw new GeminiWebError(
         `StreamGenerate returned JSON error: ${detail}`,
         isAuth ? CODES.AUTH : CODES.SERVER,
@@ -1413,13 +1384,12 @@ export async function downloadMedia(session, item, signal, options = {}) {
         await sleep(pollIntervalMs, signal)
         continue
       }
-      if (response.status === 401 || response.status === 403) {
-        await response.body?.cancel?.().catch(() => {})
-        throw new GeminiWebError(`media download unauthorized (HTTP ${response.status})`, CODES.AUTH)
-      }
       if (!response.ok) {
         await response.body?.cancel?.().catch(() => {})
-        lastError = new GeminiWebError(`media download failed (HTTP ${response.status})`, CODES.SERVER)
+        if (response.status === 401 || response.status === 403 || response.status === 429 || response.status === 408) {
+          throw classifyHttpError(response.status, '', 'media download')
+        }
+        lastError = classifyHttpError(response.status, '', 'media download')
         // Fall back to the next candidate URL (e.g. raw image URL when =s2048-rj is rejected).
         break
       }

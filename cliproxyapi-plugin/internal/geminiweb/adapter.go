@@ -220,9 +220,9 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					a.Sessions.Invalidate(true)
 					continue
 				}
-				if ok && (gwErr.Code == CodeRateLimit || gwErr.Code == CodeServer) && carSwitches < MaxCarSwitches {
+				if ok && (gwErr.Code == CodeRateLimit || gwErr.Code == CodeTimeout || gwErr.Code == CodeTransport || (gwErr.Code == CodeServer && gwErr.Retryable)) && carSwitches < MaxCarSwitches {
 					carSwitches++
-					a.Sessions.DropCar(sess.CarID, TransientCarTTL)
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code))
 					forceReplay = true
 					continue
 				}
@@ -306,6 +306,15 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					continue
 				}
 				return nil, err
+			case CodeContextWindowExceeded:
+				// Upstream 3 while threaded usually means a stale conv/resp pair; reset the thread once before failing.
+				if gwErr.UpstreamCode == UpstreamCodeInvalidArg && activeThread != nil && !threadDead {
+					threadDead = true
+					a.dropThread(threadKey)
+					forceReplay = true
+					continue
+				}
+				return nil, err
 			case CodeAuth:
 				if !authRetried {
 					authRetried = true
@@ -314,18 +323,11 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					continue
 				}
 				return nil, err
-			case CodeQuota:
+			case CodeQuota, CodeRateLimit, CodeTimeout:
+				// TIMEOUT already spent 45-120s; skip same-car retry and switch cars directly.
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
-					a.Sessions.DropCar(sess.CarID, QuotaCarTTL)
-					forceReplay = true
-					continue
-				}
-				return nil, err
-			case CodeRateLimit:
-				if carSwitches < MaxCarSwitches {
-					carSwitches++
-					a.Sessions.DropCar(sess.CarID, TransientCarTTL)
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code))
 					forceReplay = true
 					continue
 				}
@@ -339,12 +341,12 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				}
 				if gwErr.Retryable && carSwitches < MaxCarSwitches {
 					carSwitches++
-					a.Sessions.DropCar(sess.CarID, DeadCarTTL)
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code))
 					forceReplay = true
 					continue
 				}
 				return nil, err
-			case CodeTimeout, CodeTransport, CodeEmpty:
+			case CodeTransport:
 				if !transRetried {
 					transRetried = true
 					continue
@@ -352,7 +354,21 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
 					transRetried = false
-					a.Sessions.DropCar(sess.CarID, TransientCarTTL)
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(CodeTransport))
+					forceReplay = true
+					continue
+				}
+				return nil, err
+			case CodeEmpty:
+				if activeThread != nil && !threadDead {
+					threadDead = true
+					a.dropThread(threadKey)
+					forceReplay = true
+					continue
+				}
+				if carSwitches < MaxCarSwitches {
+					carSwitches++
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(CodeEmpty))
 					forceReplay = true
 					continue
 				}
@@ -402,25 +418,42 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			}
 		}
 
-		// Canned apology recovery (only when nothing has streamed yet and no tool call parsed).
-		if !hasCalls && emittedText == "" && IsApology(streamRes.Text) {
+		// Canned fallback/refusal recovery (only when nothing has streamed yet and no tool call parsed).
+		cannedKind := ""
+		if !hasCalls && emittedText == "" {
+			cannedKind = ClassifyCannedResponse(streamRes.Text)
+		}
+		if cannedKind != "" {
+			if activeThread != nil && !threadDead {
+				threadDead = true
+				a.dropThread(threadKey)
+				forceReplay = true
+				continue
+			}
 			largeReplay := activeThread == nil && len(promptText) >= LargeReplayApologyBytes
-			apologyErr := func() error {
+			cannedErr := func() error {
 				if largeReplay {
 					return &Error{
 						Code:      CodeContextWindowExceeded,
-						Message:   fmt.Sprintf("every car returned a canned refusal on large replay (%d bytes)", len(promptText)),
+						Message:   fmt.Sprintf("every car returned a canned %s on large replay (%d bytes)", cannedKind, len(promptText)),
+						Retryable: false,
+					}
+				}
+				if cannedKind == "refusal" {
+					return &Error{
+						Code:      CodeContentRefused,
+						Message:   "every car returned a canned refusal",
 						Retryable: false,
 					}
 				}
 				return &Error{
-					Code:      CodeContentRefused,
-					Message:   "every car returned a canned refusal",
+					Code:      CodeServer,
+					Message:   fmt.Sprintf("every car returned an upstream fallback error: %s", truncate(streamRes.Text, 80)),
 					Retryable: false,
 				}
 			}
 			if apologySwitched {
-				return nil, apologyErr()
+				return nil, cannedErr()
 			}
 			retriesForApology := ApologyRetries
 			if largeReplay {
@@ -436,7 +469,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					forceReplay = true
 					continue
 				}
-				return nil, apologyErr()
+				return nil, cannedErr()
 			}
 			continue
 		}

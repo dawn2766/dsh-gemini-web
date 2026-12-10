@@ -344,9 +344,9 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}))
 	}
 
-	t.Run("normal prompt returns non-retryable CONTENT_REFUSED after 3 attempts", func(t *testing.T) {
+	t.Run("normal prompt canned refusal returns non-retryable CONTENT_REFUSED after 3 attempts", func(t *testing.T) {
 		var calls atomic.Int32
-		srv := makeServer("出了点问题。请稍后重试。", &calls)
+		srv := makeServer("I seem to be encountering an error. Can I try something else for you?", &calls)
 		defer srv.Close()
 
 		client, _ := NewSiteClient("")
@@ -360,6 +360,28 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		gwErr, ok := AsError(err)
 		if !ok || gwErr.Code != CodeContentRefused || gwErr.Retryable {
 			t.Fatalf("got err=%v, want non-retryable CodeContentRefused", err)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("expected 3 StreamGenerate calls (2 on car-1 + 1 on car-2), got %d", calls.Load())
+		}
+	})
+
+	t.Run("normal prompt canned fallback returns non-retryable SERVER after 3 attempts", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := makeServer("出了点问题。请稍后重试。", &calls)
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		adapter := NewAdapter(client, sessions, "zh-CN")
+
+		_, err := adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-neon",
+			Messages: []ChatMessage{{Role: "user", Content: "hello"}},
+		}, StreamCallbacks{})
+		gwErr, ok := AsError(err)
+		if !ok || gwErr.Code != CodeServer || gwErr.Retryable {
+			t.Fatalf("got err=%v, want non-retryable CodeServer", err)
 		}
 		if calls.Load() != 3 {
 			t.Fatalf("expected 3 StreamGenerate calls (2 on car-1 + 1 on car-2), got %d", calls.Load())

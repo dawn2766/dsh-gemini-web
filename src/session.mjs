@@ -59,6 +59,19 @@ export const QUOTA_CAR_TTL_MS = 60 * 60 * 1000
  */
 export const TRANSIENT_CAR_TTL_MS = 2 * 60 * 1000
 
+/**
+ * Map a car-level failure code to its local cooldown duration.
+ * @param {string | undefined} code - {@link CODES} value.
+ * @returns {number} cooldown in milliseconds.
+ */
+export function carCooldownFor(code) {
+  if (code === CODES.QUOTA) return QUOTA_CAR_TTL_MS
+  if (code === CODES.RATE_LIMIT || code === CODES.TIMEOUT || code === CODES.TRANSPORT || code === CODES.EMPTY) {
+    return TRANSIENT_CAR_TTL_MS
+  }
+  return DEAD_CAR_TTL_MS
+}
+
 /** How long a fetched subscription plan summary is cached in memory. */
 const PLAN_TTL_MS = 5 * 60 * 1000
 
@@ -572,7 +585,7 @@ export class SessionManager {
     const allCars = await this.site.listCars(account.base, cookies, signal)
     const usable = usableCars(allCars)
     if (usable.length === 0) {
-      throw new GeminiWebError(noUsableCarMessage(allCars), CODES.SERVER)
+      throw new GeminiWebError(noUsableCarMessage(allCars), CODES.QUOTA)
     }
     let candidates = usable.filter((car) => !dead.has(car.carID))
     if (candidates.length === 0) {

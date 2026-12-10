@@ -34,8 +34,8 @@ import { basename, isAbsolute, normalize, resolve } from 'node:path'
 
 import { CODES, GeminiWebError, asFailure } from './failure.mjs'
 import { DOWNLOAD_CONCURRENCY, PRESENT_CALL_ID_PREFIX, buildPresentToolCall, extractReferencedFiles, formatBytes, formatMediaNote, isAttachableMediaType, isZhLocale, mapLimit, mediaTypeForFilename, readLocalMediaFile, readLocalMediaFileDetailed, saveGeneratedMedia, workingDirectoryOf } from './media.mjs'
-import { CODE_THREAD_DEAD, buildInner, defaultSiteClient, levelOf, modeOf } from './site.mjs'
-import { QUOTA_CAR_TTL_MS, SESSION_TTL_MS, TRANSIENT_CAR_TTL_MS } from './session.mjs'
+import { CODE_BAD_REQUEST, CODE_THREAD_DEAD, buildInner, defaultSiteClient, levelOf, modeOf } from './site.mjs'
+import { QUOTA_CAR_TTL_MS, SESSION_TTL_MS, TRANSIENT_CAR_TTL_MS, carCooldownFor } from './session.mjs'
 
 /** Model id prefix; the suffix is the site's own model name. */
 const PREFIX = 'gemini-'
@@ -137,19 +137,23 @@ const INTERNAL_TOOLS = [
 ]
 
 /**
- * Whole-message anchored canned apologies and fallback errors from Gemini-Web.
+ * Whole-message anchored canned fallback errors (transient/overload) from Gemini-Web.
  *
  * Every pattern is anchored (^...$) and paired with a 120-char ceiling so normal
  * short replies quoting an error, reporting a command failure, or adding real
  * follow-up content never trigger retries or car switches.
  */
-const CANNED_APOLOGY_PATTERNS = [
+const CANNED_FALLBACK_PATTERNS = [
   // English fallback errors (error phrase + retry prompt)
   /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:something went wrong|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:a\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?[.!?]?$/i,
-  // English canned refusals (first-person error/fulfillment refusal + optional canned tail)
-  /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering an error|having (?:a hard time|trouble) fulfilling(?:\s+your\s+request)?)|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error)(?:\s+(?:and\s+(?:can(?:'t|not)|could(?:n't|\s+not))\s+(?:answer|complete|process|fulfill)\s+(?:that|your\s+request)(?:\s+right\s+now)?|while\s+(?:processing|generating)\s+(?:your\s+request|a\s+response)))?(?:[.,!?\s]+(?:(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?|can\s+i\s+(?:try|help(?:\s+you)?(?:\s+with)?)\s+something\s+else(?:\s+for\s+you)?|sorry\s+about\s+this))?[.!?]?$/i,
   // Chinese fallback errors (error phrase + retry prompt)
   /^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|(?:出现|出現|发生|發生|遇到)(?:了)?(?:一[些点點]|一个|一個|未知|内部|內部)?)(?:小)?(?:问题|問題|故障|异常|異常|错误|錯誤)|(?:系统|系統|服务器|伺服器|服务|服務)?(?:出错|出錯)了?|(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:暂时|暫時)?(?:无法|無法)(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))|(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務)(?:暂时|暫時)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤))[，,。！!.\s]*(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?[。！!.?？]?$/,
+]
+
+/** Whole-message anchored canned capability/policy refusals from Gemini-Web. */
+const CANNED_REFUSAL_PATTERNS = [
+  // English canned refusals (first-person error/fulfillment refusal + optional canned tail)
+  /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering an error|having (?:a hard time|trouble) fulfilling(?:\s+your\s+request)?)|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error)(?:\s+(?:and\s+(?:can(?:'t|not)|could(?:n't|\s+not))\s+(?:answer|complete|process|fulfill)\s+(?:that|your\s+request)(?:\s+right\s+now)?|while\s+(?:processing|generating)\s+(?:your\s+request|a\s+response)))?(?:[.,!?\s]+(?:(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?|can\s+i\s+(?:try|help(?:\s+you)?(?:\s+with)?)\s+something\s+else(?:\s+for\s+you)?|sorry\s+about\s+this))?[.!?]?$/i,
   // Chinese canned refusals (requires LLM/text-AI identity or explicit "这方面/此类" scope)
   /^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型))[，,。！!\s]+(?:我)?(?:暂时|暫時)?(?:在(?:这|這)(?:方面|个问题上|個問題上))?(?:无法|無法|没法|沒法)(?:提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|帮(?:到|得了|助)(?:你|您))|我(?:暂时|暫時)?(?:(?:无法|無法|没法|沒法)提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|在(?:这|這)(?:方面|个问题上|個問題上)(?:无法|無法|没法|沒法)帮(?:到|得了|助)(?:你|您))(?:[，,。！!\s]+(?:因为|因為)?(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型)))?)[。！!.?？]?$/i,
 ]
@@ -240,18 +244,22 @@ function systemPromptOf(options) {
 }
 
 /**
- * Whether an answer is the site's canned apology.
- *
- * Short and phrase-carrying: the identical request recovers it, but an ordinary
- * answer that merely discusses an error phrase is not worth three attempts.
+ * Classify a short settled answer as an upstream canned fallback error or refusal.
  * @param {string} text - the settled answer.
- * @returns {boolean} whether it should be repeated.
+ * @returns {'fallback' | 'refusal' | undefined}
  */
-function isApology(text) {
-  if (typeof text !== 'string') return false
+function classifyCannedResponse(text) {
+  if (typeof text !== 'string') return undefined
   const trimmed = text.trim()
-  if (trimmed.length === 0 || trimmed.length > APOLOGY_MAX_CHARS) return false
-  return CANNED_APOLOGY_PATTERNS.some((pattern) => pattern.test(trimmed))
+  if (trimmed.length === 0 || trimmed.length > APOLOGY_MAX_CHARS) return undefined
+  if (CANNED_FALLBACK_PATTERNS.some((pattern) => pattern.test(trimmed))) return 'fallback'
+  if (CANNED_REFUSAL_PATTERNS.some((pattern) => pattern.test(trimmed))) return 'refusal'
+  return undefined
+}
+
+/** Whether an answer is any canned fallback error or refusal. */
+function isApology(text) {
+  return classifyCannedResponse(text) !== undefined
 }
 
 /** Whether a streamed prefix could still settle into a canned apology. */
@@ -1909,6 +1917,23 @@ export class GeminiWebAdapter {
       }, onGrow, turnSignal)
     }
 
+    /** Drop only this conversation's upstream thread and replay on the same car. */
+    const resetThread = async () => {
+      this.threads.delete(key)
+      thread = undefined
+      threaded = false
+      pendingThreadedPrompt = undefined
+      uploadedFor = undefined
+      images = await collectAttachments()
+    }
+
+    /** Whether an error is instance/car-scoped and recoverable by switching cars. */
+    const isCarLevelError = (error) => (error?.code === CODES.SERVER && error?.retryable !== false)
+      || error?.code === CODES.QUOTA
+      || error?.code === CODES.RATE_LIMIT
+      || error?.code === CODES.TIMEOUT
+      || error?.code === CODES.TRANSPORT
+
     /**
      * Rebuild the session on a different car after a car-shaped failure.
      *
@@ -1930,20 +1955,13 @@ export class GeminiWebAdapter {
     }
 
     /**
-     * Run one upstream turn.
-     *
-     * Three things are repeated here, and nothing else:
-     *
-     *   - A canned apology, which is a successful stream the retry policy cannot
-     *     see: retried on the same car once, then on a different one, because
-     *     apologies arrive in windows bound to the instance and a car that has
-     *     started refusing keeps refusing. Surfacing one was the "the model
-     *     cannot do tasks" symptom.
-     *   - An auth failure, once. A session is adopted from the last run without
-     *     asking the site (that is what makes a warm start free), so the first
-     *     turn after a long gap is where a cookie that has since expired shows up.
-     *   - A car the site reports as temporarily unavailable, once, on a different
-     *     car: the failure is bound to the instance, not to the request.
+     * Run one upstream turn with a layered recovery ladder:
+     *   1. Request-fixable (content-filter word masking, broken tool envelope)
+     *   2. Thread-scoped (1097, threaded bad-request/empty/canned -> reset thread on same car)
+     *   3. Session-scoped (AUTH -> 1x re-login + replay)
+     *   4. Fast transport blip (TRANSPORT -> 1x same-car retry; TIMEOUT switches car directly)
+     *   5. Car-scoped (QUOTA/RATE_LIMIT/TIMEOUT/TRANSPORT/SERVER/EMPTY -> switch car with typed TTL)
+     *   6. Canned fallback/refusal -> at most 1 car switch, then fail fast (non-retryable)
      */
     const run = async () => {
       let healed = false
@@ -1965,64 +1983,43 @@ export class GeminiWebAdapter {
         } catch (error) {
           if (turnSignal.aborted) throw error
           const nothingShown = roundStreamedText.length === 0
-          // Upstream 1097 means this specific thread is dead: drop only this
-          // thread and replay on the same car without nuking other agents.
-          if (error?.upstreamCode === CODE_THREAD_DEAD && threaded && nothingShown && !threadReset) {
-            threadReset = true
-            this.threads.delete(key)
-            thread = undefined
-            threaded = false
-            pendingThreadedPrompt = undefined
-            uploadedFor = undefined
-            images = await collectAttachments()
-            continue
-          }
-          // A single socket drop or header timeout is often a transient network
-          // blip; retry once on the same healthy car/thread before switching
-          // cars and invalidating every concurrent session's threads.
-          if ((error?.code === CODES.TRANSPORT || error?.code === CODES.TIMEOUT) && nothingShown && !sameCarRetried) {
-            sameCarRetried = true
-            continue
-          }
-          const carLevel = (error?.code === CODES.SERVER && error?.retryable !== false)
-            || error?.code === CODES.QUOTA
-            || error?.code === CODES.RATE_LIMIT
-            || error?.code === CODES.TIMEOUT
-            || error?.code === CODES.TRANSPORT
-          const authLevel = error?.code === CODES.AUTH
-          // The filter names the word it rejects; respelling it in place keeps
-          // the prompt's meaning and gets the same turn through, so the user is
-          // not failed on a word their code merely contained.
-          if (error?.code === CODES.CONTENT_REFUSED && nothingShown && maskRetries < MAX_MASK_RETRIES) {
-            const words = error.refusedWords ?? []
-            const newly = words.filter((word) => word.length > 0 && !masked.has(word))
+          if (!nothingShown) throw error
+          // 1. Request-fixable: respell flagged words in place.
+          if (error?.code === CODES.CONTENT_REFUSED && maskRetries < MAX_MASK_RETRIES) {
+            const newly = (error.refusedWords ?? []).filter((word) => word.length > 0 && !masked.has(word))
             if (newly.length > 0) {
               maskRetries++
               for (const word of newly) masked.add(word)
               continue
             }
           }
-          if (authLevel && nothingShown && !healed) {
+          // 2. Thread-scoped: 1097 (dead thread) or upstream 3 while threaded
+          // (stale conv/resp, not context overflow) -> reset only this thread.
+          if (threaded && !threadReset && (error?.upstreamCode === CODE_THREAD_DEAD || error?.upstreamCode === CODE_BAD_REQUEST)) {
+            threadReset = true
+            await resetThread()
+            continue
+          }
+          // 3. Fast transport blip: retry once on the same healthy car/thread.
+          // TIMEOUT already waited 45-120s, so skip same-car retry and switch directly.
+          if (error?.code === CODES.TRANSPORT && !sameCarRetried) {
+            sameCarRetried = true
+            continue
+          }
+          // 4. Session/auth-scoped: heal expired login/session once.
+          if (error?.code === CODES.AUTH && !healed) {
             healed = true
             const dropped = this.options.sessions.invalidate('upstream rejected the held session', session, { dropAuth: true })
             session = dropped === false
               ? await this.options.sessions.ensure(turnSignal)
               : await this.options.sessions.rebuild({ signal: turnSignal })
-            thread = undefined
-            threaded = false
-            pendingThreadedPrompt = undefined
-            uploadedFor = undefined
-            images = await collectAttachments()
+            await resetThread()
             continue
           }
-          if (carLevel && nothingShown && carSwitches < MAX_CAR_SWITCHES) {
+          // 5. Car-scoped: switch car with failure-appropriate cooldown TTL.
+          if (isCarLevelError(error) && carSwitches < MAX_CAR_SWITCHES) {
             carSwitches++
-            const ttlMs = error?.code === CODES.QUOTA
-              ? QUOTA_CAR_TTL_MS
-              : (error?.code === CODES.RATE_LIMIT || error?.code === CODES.TIMEOUT || error?.code === CODES.TRANSPORT)
-                ? TRANSIENT_CAR_TTL_MS
-                : undefined
-            await switchCar(error?.message ?? 'car unavailable', ttlMs)
+            await switchCar(error?.message ?? 'car unavailable', carCooldownFor(error?.code))
             continue
           }
           throw error
@@ -2030,21 +2027,14 @@ export class GeminiWebAdapter {
         const hasMedia = Array.isArray(turn.media) && turn.media.length > 0
         const isEmpty = roundStreamedText.length === 0 && !hasMedia && turn.text.trim().length === 0
         if (isEmpty) {
-          // A live thread can silently go stale and answer with empty frames;
-          // reset just this thread first before discarding the car.
           if (threaded && !threadReset) {
             threadReset = true
-            this.threads.delete(key)
-            thread = undefined
-            threaded = false
-            pendingThreadedPrompt = undefined
-            uploadedFor = undefined
-            images = await collectAttachments()
+            await resetThread()
             continue
           }
           if (carSwitches < MAX_CAR_SWITCHES) {
             carSwitches++
-            await switchCar('the car returned no content', TRANSIENT_CAR_TTL_MS)
+            await switchCar('the car returned no content', carCooldownFor(CODES.EMPTY))
             continue
           }
           throw new GeminiWebError('Gemini-Web returned no content', CODES.EMPTY, { retryable: true })
@@ -2052,33 +2042,40 @@ export class GeminiWebAdapter {
         const turnCalls = hasTools && !hasMedia
           ? toolCallsOf(turn.text, offeredTools, { allowTail: roundStreamedText.length === 0 || roundStreamedText.length <= 200, linkOpts: linkOptsFor() })
           : undefined
-        // A long answer that merely mentions an error phrase is not an apology,
-        // and a valid tool envelope whose arguments happen to quote an error
-        // phrase must never be misclassified as a canned refusal.
-        if (roundStreamedText.length === 0 && !hasMedia && isApology(turn.text) && turnCalls === undefined) {
+        const cannedKind = roundStreamedText.length === 0 && !hasMedia && turnCalls === undefined
+          ? classifyCannedResponse(turn.text)
+          : undefined
+        if (cannedKind !== undefined) {
           const largeReplay = !threaded && lastPromptBytes >= LARGE_REPLAY_APOLOGY_BYTES
           const preview = turn.text.trim().slice(0, 80).replace(/\s+/g, ' ')
-          this.options.log?.(`canned refusal on car ${session.carId ?? 'unknown'} (threaded=${threaded}, bytes=${lastPromptBytes}): ${preview}`)
-          // A refusal is never the answer. Once the one switch has been spent the
-          // cars are refusing together, so classify as request-level instead of
-          // retrying indefinitely or poisoning healthy cars.
+          this.options.log?.(`canned ${cannedKind} on car ${session.carId ?? 'unknown'} (threaded=${threaded}, bytes=${lastPromptBytes}): ${preview}`)
+          // A threaded canned response may be a stale thread; drop only this
+          // thread and replay on the same car before discarding the car.
+          if (threaded && !threadReset) {
+            threadReset = true
+            await resetThread()
+            continue
+          }
+          // Once the one car switch has been spent, fail fast (non-retryable)
+          // without poisoning the second healthy car.
           if (apologySwitched) {
             if (largeReplay) {
               throw new GeminiWebError(
-                `every car returned a canned refusal on large replay (${lastPromptBytes} bytes)`,
+                `every car returned a canned ${cannedKind} on large replay (${lastPromptBytes} bytes)`,
                 CODES.CONTEXT_WINDOW_EXCEEDED,
                 { retryable: false },
               )
             }
-            throw new GeminiWebError('every car returned a canned refusal', CODES.CONTENT_REFUSED, { retryable: false })
+            if (cannedKind === 'refusal') {
+              throw new GeminiWebError('every car returned a canned refusal', CODES.CONTENT_REFUSED, { retryable: false })
+            }
+            throw new GeminiWebError(`every car returned an upstream fallback error: ${preview}`, CODES.SERVER, { retryable: false })
           }
           apologies++
           const retriesForApology = largeReplay ? 0 : APOLOGY_RETRIES
           if (apologies > retriesForApology) {
-            // The same car keeps refusing (or a large full replay failed): switch once
-            // with a short transient cooldown rather than blacklisting for 10 minutes.
             apologySwitched = true
-            await switchCar('the car returned a canned refusal', TRANSIENT_CAR_TTL_MS)
+            await switchCar(`the car returned a canned ${cannedKind}`, TRANSIENT_CAR_TTL_MS)
           }
           continue
         }
@@ -2336,14 +2333,11 @@ export class GeminiWebAdapter {
       if (failure.code === CODES.AUTH) {
         this.options.sessions.invalidate(failure.message, session, { dropAuth: true })
       } else if ((failure.code === CODES.SERVER && failure.retryable !== false) || failure.code === CODES.QUOTA || failure.code === CODES.RATE_LIMIT || failure.code === CODES.EMPTY) {
-        // The car answered as unusable or empty; drop it so the next attempt re-ranks.
-        this.options.sessions.invalidate(failure.message, session)
-        const ttlMs = failure.code === CODES.QUOTA
-          ? QUOTA_CAR_TTL_MS
-          : (failure.code === CODES.RATE_LIMIT || failure.code === CODES.EMPTY)
-            ? TRANSIENT_CAR_TTL_MS
-            : undefined
-        this.options.sessions.discardCar?.(session.carId, ttlMs)
+        // Fence discardCar behind invalidate so an already-replaced session never overwrites a car's TTL.
+        const dropped = this.options.sessions.invalidate(failure.message, session)
+        if (dropped !== false) {
+          this.options.sessions.discardCar?.(session.carId, carCooldownFor(failure.code))
+        }
       }
       throw asFailure(failure, CODES.SERVER)
     }
