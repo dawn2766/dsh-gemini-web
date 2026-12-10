@@ -9,7 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter, restoreLocalLinks } from './src/adapter.mjs'
+import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, restoreLocalLinks } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -72,6 +72,7 @@ const framesOf = async (turns, options = {}) => {
     },
     readAccount: async () => ({}),
     readImage: options.readImage ?? (async () => undefined),
+    log: options.log,
   })
   const messages = options.messages ?? [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]
   for await (const chunk of adapter.generate({ model: 'gemini-neon', tools: options.tools, messages, signal: options.signal })) {
@@ -202,22 +203,59 @@ await check('a car that keeps refusing is replaced instead of returning the refu
   assert.equal(text, 'Here is the real answer from the second car, which is long enough.')
 })
 
-await check('refusals on every car fail loudly instead of answering with one', async () => {
-  // With one switch spent, further refusals mean the cars are refusing together.
-  // Returning the text would hand the user a fake answer; a thrown failure is
-  // what the runtime retries.
+await check('refusals on every car fail loudly with non-retryable CONTENT_REFUSED without poisoning the second car', async () => {
+  // With one switch spent, further refusals on a normal prompt mean the cars
+  // are refusing the prompt itself: fail fast with non-retryable CONTENT_REFUSED
+  // so the outer retry loop does not repeat 33 times or blacklist healthy cars.
+  const discarded = []
+  const logs = []
   const sessions = {
     ensure: async () => ({ base: 'https://x', carId: 'car-a', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
     warm() {},
     invalidate() {},
-    discardCar() {},
+    discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }) },
     rebuild: async () => ({ base: 'https://x', carId: 'car-b', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
   }
   const refusal = 'I seem to be encountering an error. Can I try something else for you?'
   await assert.rejects(
-    () => framesOf([[frameWith(refusal)], [frameWith(refusal)], [frameWith(refusal)]], { sessions }),
-    (error) => error.code === CODES.SERVER,
+    () => framesOf([[frameWith(refusal)], [frameWith(refusal)], [frameWith(refusal)]], { sessions, log: (m) => logs.push(m) }),
+    (error) => error.code === CODES.CONTENT_REFUSED && error.retryable === false,
   )
+  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
+  assert.equal(logs.length, 3)
+  assert.ok(logs[0].includes('threaded=false') && logs[0].includes('car-a'))
+})
+
+await check('large full-replay refusal skips same-car retry and raises CONTEXT_WINDOW_EXCEEDED for compaction', async () => {
+  const discarded = []
+  let fetchCalls = 0
+  const sessions = {
+    ensure: async () => ({ base: 'https://x', carId: 'car-a', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    warm() {},
+    invalidate() {},
+    discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }) },
+    rebuild: async () => ({ base: 'https://x', carId: 'car-b', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+  }
+  const refusal = '出了点问题。请稍后重试。'
+  const bigPrompt = 'x'.repeat(LARGE_REPLAY_APOLOGY_BYTES + 1024)
+  const adapter = new GeminiWebAdapter({
+    sessions,
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  globalThis.fetch = async () => {
+    fetchCalls++
+    return upstreamResponse([frameWith(refusal)])
+  }
+  await assert.rejects(async () => {
+    for await (const _chunk of adapter.generate({
+      model: 'gemini-neon',
+      messages: [{ role: 'user', content: [{ type: 'text', text: bigPrompt }] }],
+    })) {}
+  }, (error) => error.code === CODES.CONTEXT_WINDOW_EXCEEDED && error.retryable === false)
+  // 1 attempt on car-a -> immediate switch -> 1 attempt on car-b -> CONTEXT_WINDOW_EXCEEDED
+  assert.equal(fetchCalls, 2)
+  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
 })
 
 await check('localized Chinese and English fallback errors are retried instead of returned verbatim', async () => {

@@ -20,6 +20,11 @@ const (
 
 	DefaultContextWindow = 400000
 	DefaultMaxTokens     = 128000
+
+	// LargeReplayApologyBytes is the full-replay byte floor above which an
+	// every-car canned refusal is classified as CONTEXT_WINDOW_EXCEEDED so
+	// callers can compact while keeping the 400K window for threaded turns.
+	LargeReplayApologyBytes = 300 * 1024
 )
 
 // ChatMessage is an OpenAI-compatible chat message.
@@ -155,8 +160,9 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		authRetried  = false
 		transRetried = false
 		threadDead   = false
-		apologyCount = 0
-		maskRetries  = 0
+		apologyCount    = 0
+		apologySwitched = false
+		maskRetries     = 0
 		flaggedWords []string
 		forceReplay  = false
 	)
@@ -398,18 +404,41 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 
 		// Canned apology recovery (only when nothing has streamed yet and no tool call parsed).
 		if !hasCalls && emittedText == "" && IsApology(streamRes.Text) {
-			if apologyCount < ApologyRetries {
-				apologyCount++
-				continue
+			largeReplay := activeThread == nil && len(promptText) >= LargeReplayApologyBytes
+			apologyErr := func() error {
+				if largeReplay {
+					return &Error{
+						Code:      CodeContextWindowExceeded,
+						Message:   fmt.Sprintf("every car returned a canned refusal on large replay (%d bytes)", len(promptText)),
+						Retryable: false,
+					}
+				}
+				return &Error{
+					Code:      CodeContentRefused,
+					Message:   "every car returned a canned refusal",
+					Retryable: false,
+				}
 			}
-			if carSwitches < MaxCarSwitches {
-				carSwitches++
+			if apologySwitched {
+				return nil, apologyErr()
+			}
+			retriesForApology := ApologyRetries
+			if largeReplay {
+				retriesForApology = 0
+			}
+			apologyCount++
+			if apologyCount > retriesForApology {
+				apologySwitched = true
 				apologyCount = 0
-				a.Sessions.DropCar(sess.CarID, DeadCarTTL)
-				forceReplay = true
-				continue
+				if carSwitches < MaxCarSwitches {
+					carSwitches++
+					a.Sessions.DropCar(sess.CarID, TransientCarTTL)
+					forceReplay = true
+					continue
+				}
+				return nil, apologyErr()
 			}
-			return nil, &Error{Code: CodeServer, Message: "upstream returned canned apology", Retryable: true}
+			continue
 		}
 
 		// Flush remaining reasoning & text if not a tool-call turn.

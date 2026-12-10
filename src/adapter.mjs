@@ -62,6 +62,13 @@ const MAX_CAR_SWITCHES = 3
  */
 const APOLOGY_RETRIES = 1
 
+/**
+ * Full-replay byte floor above which an every-car canned refusal is treated as
+ * an upstream context/payload limit so DSH compacts instead of retrying in vain.
+ * Keeps DEFAULT_CONTEXT_WINDOW at 400K for normal threaded sessions.
+ */
+export const LARGE_REPLAY_APOLOGY_BYTES = 300 * 1024
+
 /** How many upstream turns one thread serves before history is replayed instead. */
 const MAX_THREAD_TURNS = 200
 
@@ -2049,17 +2056,29 @@ export class GeminiWebAdapter {
         // and a valid tool envelope whose arguments happen to quote an error
         // phrase must never be misclassified as a canned refusal.
         if (roundStreamedText.length === 0 && !hasMedia && isApology(turn.text) && turnCalls === undefined) {
+          const largeReplay = !threaded && lastPromptBytes >= LARGE_REPLAY_APOLOGY_BYTES
+          const preview = turn.text.trim().slice(0, 80).replace(/\s+/g, ' ')
+          this.options.log?.(`canned refusal on car ${session.carId ?? 'unknown'} (threaded=${threaded}, bytes=${lastPromptBytes}): ${preview}`)
           // A refusal is never the answer. Once the one switch has been spent the
-          // cars are refusing together, so fail loudly: the runtime retries a
-          // thrown failure, and the user sees an error instead of a fake answer.
+          // cars are refusing together, so classify as request-level instead of
+          // retrying indefinitely or poisoning healthy cars.
           if (apologySwitched) {
-            throw new GeminiWebError('every car returned a canned refusal', CODES.SERVER, { retryable: true })
+            if (largeReplay) {
+              throw new GeminiWebError(
+                `every car returned a canned refusal on large replay (${lastPromptBytes} bytes)`,
+                CODES.CONTEXT_WINDOW_EXCEEDED,
+                { retryable: false },
+              )
+            }
+            throw new GeminiWebError('every car returned a canned refusal', CODES.CONTENT_REFUSED, { retryable: false })
           }
           apologies++
-          if (apologies > APOLOGY_RETRIES) {
-            // The same car keeps refusing: this is a car window, not a fluke.
+          const retriesForApology = largeReplay ? 0 : APOLOGY_RETRIES
+          if (apologies > retriesForApology) {
+            // The same car keeps refusing (or a large full replay failed): switch once
+            // with a short transient cooldown rather than blacklisting for 10 minutes.
             apologySwitched = true
-            await switchCar('the car returned a canned refusal')
+            await switchCar('the car returned a canned refusal', TRANSIENT_CAR_TTL_MS)
           }
           continue
         }

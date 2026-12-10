@@ -310,3 +310,82 @@ func TestBuildHeadAppendsEnvironmentAndMarkdownNotes(t *testing.T) {
 		t.Fatalf("buildHead without tools missing notes: %q", noTools)
 	}
 }
+
+func TestAdapterEveryCarApologyClassification(t *testing.T) {
+	makeServer := func(refusal string, calls *atomic.Int32) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "share-session=abc; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","status":1,"usage":{"five_hour":{"remaining_percent":90}}},{"carID":"car-2","status":1,"usage":{"five_hour":{"remaining_percent":80}}}],"total":2}}`))
+			case "/auth/loginSession":
+				carID := r.URL.Query().Get("carid")
+				w.Header().Add("Set-Cookie", "car="+carID+"; Path=/")
+				_, _ = w.Write([]byte(`{"code":1,"data":"/app"}`))
+			case "/app/":
+				_, _ = w.Write([]byte(`<html>"SNlM0e":"at_tok","FdrFJe":"fsid_tok","cfb2h":"bl_tok"</html>`))
+			case rpcPath:
+				calls.Add(1)
+				payload := []any{
+					nil,
+					[]any{"c_conv", "r_resp"},
+					nil,
+					nil,
+					[]any{[]any{"rc_1", []any{refusal}}},
+				}
+				inner, _ := json.Marshal(payload)
+				wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(inner)}})
+				_, _ = fmt.Fprintf(w, ")]}'\n100\n%s\n", string(wrapper))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+
+	t.Run("normal prompt returns non-retryable CONTENT_REFUSED after 3 attempts", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := makeServer("出了点问题。请稍后重试。", &calls)
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		adapter := NewAdapter(client, sessions, "zh-CN")
+
+		_, err := adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-neon",
+			Messages: []ChatMessage{{Role: "user", Content: "hello"}},
+		}, StreamCallbacks{})
+		gwErr, ok := AsError(err)
+		if !ok || gwErr.Code != CodeContentRefused || gwErr.Retryable {
+			t.Fatalf("got err=%v, want non-retryable CodeContentRefused", err)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("expected 3 StreamGenerate calls (2 on car-1 + 1 on car-2), got %d", calls.Load())
+		}
+	})
+
+	t.Run("large full replay skips same-car retry and returns CONTEXT_WINDOW_EXCEEDED", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := makeServer("出了点问题。请稍后重试。", &calls)
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		adapter := NewAdapter(client, sessions, "zh-CN")
+
+		big := strings.Repeat("x", LargeReplayApologyBytes+1024)
+		_, err := adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-neon",
+			Messages: []ChatMessage{{Role: "user", Content: big}},
+		}, StreamCallbacks{})
+		gwErr, ok := AsError(err)
+		if !ok || gwErr.Code != CodeContextWindowExceeded || gwErr.Retryable {
+			t.Fatalf("got err=%v, want non-retryable CodeContextWindowExceeded", err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 StreamGenerate calls (1 on car-1 + 1 on car-2), got %d", calls.Load())
+		}
+	})
+}
