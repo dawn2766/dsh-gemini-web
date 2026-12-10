@@ -227,11 +227,16 @@ await check('localized Chinese and English fallback errors are retried instead o
     '很抱歉，出现了一些问题，请稍后再试。',
     '处理您的请求时发生错误，请稍后重试。',
     '暂时无法处理你的请求，请稍后再试。',
+    '服务繁忙，请稍后再试。',
+    '请求过于频繁，请稍后再试。',
+    '网络异常，请稍后重试。',
     'Something went wrong. Please try again later.',
     'Sorry, something went wrong. Please try your request again.',
     'An unexpected error occurred. Please try again.',
     'There was an error generating a response. Please try again later.',
     'Unable to process your request right now. Please try again in a few moments.',
+    "We're sorry, but we encountered an error.",
+    "I'm having trouble fulfilling your request.",
   ]
   for (const fallback of fallbacks) {
     const chunks = await framesOf([
@@ -243,7 +248,7 @@ await check('localized Chinese and English fallback errors are retried instead o
   }
 })
 
-await check('short normal replies quoting fallback errors are not misclassified as apologies', async () => {
+await check('short normal replies quoting fallback errors or refusals are not misclassified as apologies', async () => {
   const benign = [
     '根因是上游返回了「出了点问题。请稍后重试。」',
     '已将 "Something went wrong. Please try again later." 加入单测。',
@@ -251,6 +256,20 @@ await check('short normal replies quoting fallback errors are not misclassified 
     '处理你的请求时出错：缺少 API Key。',
     'Something went wrong.',
     '请稍后重试。',
+    '根因是模型返回了「我无法提供这方面的帮助，因为我只是一个语言模型。」',
+    '「我只是一个文本 AI，在这方面没法帮到你。」这是旧模板。',
+    '作为一个语言模型，我认为这个方案有两个优点。',
+    '日志显示 encountered an error，正在排查。',
+    'The build encountered an error on line 42.',
+    'I encountered an error running npm test: exit code 1.',
+    'I encountered an error while processing your request. Let me check the logs.',
+    'I encountered an error with your request. Here is the fix: restart the service.',
+    'I am encountering an error. Sorry, I meant a different one.',
+    '作为语言模型，我们不能忽视数据质量。',
+    '作为语言模型应用，它无法处理长文本。',
+    '我只是一个文本 AI，不能直接执行命令。',
+    '我无法提供这方面的帮助，因为缺少配置文件。',
+    'I seem to be encountering an error. Can I try something else for you? Here is the actual diagnostic summary explaining why the upstream stream failed in detail.',
   ]
   for (const reply of benign) {
     const chunks = await framesOf([[frameWith(reply)]])

@@ -12,9 +12,8 @@ var (
 	artifactURLRE = regexp.MustCompile(`[ \t]*https?://googleusercontent\.com/[\w-]+/[\w-]+(?:\?[^\s]*)?[ \t]*\n*`)
 	multiNewlineRE = regexp.MustCompile(`\n{3,}`)
 	blankLineRE    = regexp.MustCompile(`\r?\n\s*\r?\n`)
-	apologyRE         = regexp.MustCompile(`(?i)encountering an error|encountered an error|having a hard time fulfilling|作为(?:一个)?语言模型|作為(?:一個)?語言模型|只是一个(?:文本|语言)\s*AI|只是一個(?:文本|語言)\s*AI|(?:无法|没法)提供这(?:方面|类)的帮助|(?:無法|沒法)提供這(?:方面|類)的幫助`)
-	fallbackErrorEnRE = regexp.MustCompile(`(?i)^(?:(?:(?:i'?m\s+)?sorry|oops|apologies)[,!.\s:]+)?(?:something went wrong|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:a\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?[.!]?$`)
-	fallbackErrorZhRE = regexp.MustCompile(`^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|出现(?:了)?(?:一[些点點])?|出現(?:了)?(?:一[些點])?)(?:小)?(?:问题|問題|故障|异常|異常)|(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:发生|發生|遇到)(?:了)?(?:一个|一個|未知|内部|內部)?(?:错误|錯誤)|(?:系统|系統|服务器|伺服器|服务|服務)?(?:出错|出錯)了?|(?:处理|處理)(?:你|您)的(?:请求|請求|要求)(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應)(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:暂时|暫時)?(?:无法|無法)(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:服务|服務)(?:暂时|暫時)(?:不可用|无法使用|無法使用))[，,。！!.\s]*(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?[。！!.?？]?$`)
+	apologyEnRE = regexp.MustCompile(`(?i)^(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)?(?:[,!.\s:]+(?:but\s+)?)?(?:(?:something went wrong|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:a\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?|(?:i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering an error|having (?:a hard time|trouble) fulfilling(?:\s+your\s+request)?)|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error)(?:\s+(?:and\s+(?:can(?:'t|not)|could(?:n't|\s+not))\s+(?:answer|complete|process|fulfill)\s+(?:that|your\s+request)(?:\s+right\s+now)?|while\s+(?:processing|generating)\s+(?:your\s+request|a\s+response)))?(?:[.,!?\s]+(?:(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?|can\s+i\s+(?:try|help(?:\s+you)?(?:\s+with)?)\s+something\s+else(?:\s+for\s+you)?|sorry\s+about\s+this))?)[.!?]?$`)
+	apologyZhRE = regexp.MustCompile(`(?i)^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|出现(?:了)?(?:一[些点點])?|出現(?:了)?(?:一[些點])?)(?:小)?(?:问题|問題|故障|异常|異常)|(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:发生|發生|遇到)(?:了)?(?:一个|一個|未知|内部|內部)?(?:错误|錯誤)|(?:系统|系統|服务器|伺服器|服务|服務)?(?:出错|出錯)了?|(?:处理|處理)(?:你|您)的(?:请求|請求|要求)(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應)(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:暂时|暫時)?(?:无法|無法)(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:服务|服務)(?:暂时|暫時)?(?:不可用|无法使用|無法使用|繁忙)|(?:请求|請求)(?:过于|過於)?(?:频繁|頻繁)|(?:网络|網路|網絡)(?:异常|異常|错误|錯誤))[，,。！!.\s]*(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?|(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型))[，,。！!\s]+(?:我)?(?:暂时|暫時)?(?:在(?:这|這)(?:方面|个问题上|個問題上))?(?:无法|無法|没法|沒法)(?:提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|帮(?:到|得了|助)(?:你|您))|我(?:暂时|暫時)?(?:在(?:这|這)(?:方面|个问题上|個問題上))?(?:无法|無法|没法|沒法)(?:提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|帮(?:到|得了|助)(?:你|您))(?:[，,。！!\s]+(?:因为|因為)?(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型)))?)[。！!.?？]?$`)
 	flaggedWordRE = regexp.MustCompile(`【([^】]{1,40})】`)
 	bardErrorInfoRE = regexp.MustCompile(`BardErrorInfo[^\[]*\[(\d+)[^"]*"([^"]+)"`)
 )
@@ -149,10 +148,10 @@ func AnswerOf(cand []any) string {
 func IsApology(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	n := utf8.RuneCountInString(trimmed)
-	if n == 0 || n > 300 {
+	if n == 0 || n > 120 {
 		return false
 	}
-	return apologyRE.MatchString(trimmed) || fallbackErrorEnRE.MatchString(trimmed) || fallbackErrorZhRE.MatchString(trimmed)
+	return apologyEnRE.MatchString(trimmed) || apologyZhRE.MatchString(trimmed)
 }
 
 // ExtractFlaggedWords extracts words enclosed in 【...】 from a content refusal body.
