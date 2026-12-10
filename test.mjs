@@ -512,7 +512,7 @@ await check('a car reported unavailable is switched, not surfaced', async () => 
       },
       warm() {},
       invalidate: (reason) => invalidated.push(reason),
-      discardCar: (carId) => discarded.push(carId),
+      discardCar: (carId, ttlMs) => discarded.push({ carId, ttlMs }),
     },
     readAccount: async () => ({}),
     readImage: async () => undefined,
@@ -521,8 +521,8 @@ await check('a car reported unavailable is switched, not surfaced', async () => 
   for await (const chunk of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) chunks.push(chunk)
   const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
   assert.equal(text, 'the answer from the other car, long enough')
-  // The failing car is forgotten so the next build re-ranks instead of retrying it.
-  assert.deepEqual(discarded, ['car-a'])
+  // The failing 1061 car is cooled for QUOTA_CAR_TTL_MS (60m) so the next build skips it.
+  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: QUOTA_CAR_TTL_MS }])
   assert.ok(invalidated.length >= 1)
 })
 
@@ -4087,7 +4087,7 @@ await check('host environment and markdown link notes inject on non-auxiliary he
   assert.ok(!prompts[3].includes('forward slashes'), 'auxiliary turn omits forward-slash link rule')
 })
 
-await check('canned fallback errors on every car fail with non-retryable SERVER instead of CONTENT_REFUSED', async () => {
+await check('canned fallback errors on every car fail fast with non-retryable UNKNOWN outside retryableCodes', async () => {
   const discarded = []
   const sessions = {
     ensure: async () => ({ base: 'https://x', carId: 'car-a', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
@@ -4099,7 +4099,7 @@ await check('canned fallback errors on every car fail with non-retryable SERVER 
   const fallback = '出了点问题。请稍后重试。'
   await assert.rejects(
     () => framesOf([[frameWith(fallback)], [frameWith(fallback)], [frameWith(fallback)]], { sessions }),
-    (error) => error.code === CODES.SERVER && error.retryable === false,
+    (error) => error.code === CODES.UNKNOWN && error.retryable === false,
   )
   assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
 })
@@ -4270,6 +4270,69 @@ await check('late failure on an already-replaced session does not discardCar', a
     for await (const _ of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {}
   }, (error) => error.code === CODES.RATE_LIMIT)
   assert.deepEqual(discarded, [])
+})
+
+await check('chunked 40-char polite-opener apology does not leak before retry', async () => {
+  const chunks = await framesOf([
+    [
+      frameWith("We're sorry, but we've encountered an er"),
+      frameWith("We're sorry, but we've encountered an error. Please try again."),
+    ],
+    [frameWith('Clean recovered answer after chunked polite apology.')],
+  ])
+  const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(text, 'Clean recovered answer after chunked polite apology.')
+})
+
+await check('English LLM refusal and Chinese fallback variants are retried cleanly', async () => {
+  const chunks = await framesOf([
+    [frameWith("As a language model, I can't help with that.")],
+    [frameWith('生成回复失败，请稍后重试。')],
+    [frameWith('Recovered real answer after both canned variants.')],
+  ])
+  const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(text, 'Recovered real answer after both canned variants.')
+})
+
+await check('switchCar does not discardCar when invalidate returns false', async () => {
+  const discarded = []
+  let calls = 0
+  const site = {
+    streamTurn: async (session) => {
+      calls++
+      if (calls === 1) throw new GeminiWebError('rate limited', CODES.RATE_LIMIT, { retryable: true })
+      return { text: `recovered on ${session.carId} cleanly`, steps: [], conv: 'c1', resp: 'r1', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: calls === 0 ? 'car-old' : 'car-new', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() { return false },
+      rebuild: async () => { throw new Error('should call ensure when invalidate returns false') },
+      discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }) },
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  let text = ''
+  for await (const chunk of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+    if (chunk.type === 'text-delta') text += chunk.text
+  }
+  assert.deepEqual(discarded, [])
+  assert.equal(text, 'recovered on car-new cleanly')
+})
+
+await check('listCars throws retryable SERVER on non-AUTH error payload instead of returning empty', async () => {
+  globalThis.fetch = async () => new Response(JSON.stringify({ code: 500, msg: 'backend busy' }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+  await assert.rejects(
+    () => listCars('https://x', ['sid=1']),
+    (error) => error.code === CODES.SERVER && error.retryable === true,
+  )
 })
 
 console.log(`\n${checks} checks passed`)

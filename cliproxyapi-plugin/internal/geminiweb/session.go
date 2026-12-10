@@ -21,11 +21,12 @@ const (
 	MaxCarAttempts  = 5
 )
 
-// CarCooldownFor maps a car-level failure code to its local cooldown duration.
-func CarCooldownFor(code ErrorCode) time.Duration {
-	switch code {
-	case CodeQuota:
+// CarCooldownFor maps a car-level failure code (and optional upstream code) to its local cooldown duration.
+func CarCooldownFor(code ErrorCode, upstreamCode int) time.Duration {
+	if code == CodeQuota || upstreamCode == UpstreamCodeTransient {
 		return QuotaCarTTL
+	}
+	switch code {
 	case CodeRateLimit, CodeTimeout, CodeTransport, CodeEmpty:
 		return TransientCarTTL
 	default:
@@ -75,6 +76,7 @@ type SessionManager struct {
 }
 
 type inFlightBuild struct {
+	gen  uint64
 	done chan struct{}
 	sess *SessionSnapshot
 	err  error
@@ -104,7 +106,7 @@ func (m *SessionManager) Get(ctx context.Context) (*SessionSnapshot, error) {
 		m.mu.Unlock()
 		return sess, nil
 	}
-	if m.inFlight != nil {
+	if m.inFlight != nil && m.inFlight.gen == m.generation {
 		flight := m.inFlight
 		m.mu.Unlock()
 		select {
@@ -118,25 +120,33 @@ func (m *SessionManager) Get(ctx context.Context) (*SessionSnapshot, error) {
 		}
 	}
 	gen := m.generation
-	flight := &inFlightBuild{done: make(chan struct{})}
+	flight := &inFlightBuild{gen: gen, done: make(chan struct{})}
 	m.inFlight = flight
 	m.mu.Unlock()
 
-	sess, err := m.buildSession(ctx, gen)
+	// Detach shared build from the first caller's cancel so one client abort
+	// never aborts concurrent waiters joining the same single-flight build.
+	go func() {
+		sess, err := m.buildSession(context.WithoutCancel(ctx), gen)
+		m.mu.Lock()
+		flight.sess = sess
+		flight.err = err
+		close(flight.done)
+		if m.inFlight == flight {
+			m.inFlight = nil
+		}
+		m.mu.Unlock()
+	}()
 
-	m.mu.Lock()
-	flight.sess = sess
-	flight.err = err
-	close(flight.done)
-	if m.inFlight == flight {
-		m.inFlight = nil
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			return nil, flight.err
+		}
+		return cloneSnapshot(flight.sess), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	m.mu.Unlock()
-
-	if err != nil {
-		return nil, err
-	}
-	return cloneSnapshot(sess), nil
 }
 
 // UpdateCookies persists refreshed cookies from a successful StreamGenerate call.
@@ -154,14 +164,23 @@ func (m *SessionManager) UpdateCookies(carID string, cookies []string) {
 
 // Invalidate drops the current session; if dropAuth is true, login cookies are also discarded.
 func (m *SessionManager) Invalidate(dropAuth bool) {
+	m.InvalidateIf("", dropAuth)
+}
+
+// InvalidateIf drops the session only if expectedCarID is empty or still matches the held session.
+func (m *SessionManager) InvalidateIf(expectedCarID string, dropAuth bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if expectedCarID != "" && m.session != nil && m.session.CarID != expectedCarID {
+		return false
+	}
 	m.generation++
 	m.session = nil
 	if dropAuth {
 		m.authCookies = nil
 		m.authAt = time.Time{}
 	}
+	return true
 }
 
 // DropCar puts carID into cooldown and invalidates the active session if it uses carID.
@@ -247,6 +266,10 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*Session
 		tokens, fullCookies, err := m.client.ScrapeTokens(ctx, cfg.Base, carCookies)
 		if err != nil {
 			lastErr = err
+			if gwErr, ok := AsError(err); ok && gwErr.Code == CodeAuth {
+				m.Invalidate(true)
+				return nil, err
+			}
 			m.markCooldown(carID, DeadCarTTL)
 			continue
 		}

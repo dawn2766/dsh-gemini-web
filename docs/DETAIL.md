@@ -155,13 +155,16 @@ The site's account pool offers many "cars". Three rules matter:
   ~1.6 s per session build.)
 - **The chosen car is sticky.** A working car is remembered and reused; ranking
   the pool costs a round trip and only happens when no remembered car is left.
-- **A refused car is dropped, and a dead instance is not retried.** If a car that
-  worked before starts refusing, it is forgotten so the next build re-ranks the
-  pool. A car that answers a turn with "temporarily unavailable" (`1061`), an
-  internal fault (`13`), a rate limit, or a timeout is treated as a dead
-  **instance**, not a dead request: the turn drops that car and repeats on another
-  one before it ever surfaces to the user — otherwise the same request would be
-  retried against the same dead car and fail identically.
+- **Typed car cooldowns and cookie reuse.** A car that fails a turn is put into
+  cooldown via `carCooldownFor(code, upstreamCode)` without re-logging in
+  (`authCookies` are reused unless `AUTH` fails): `QUOTA` (`1003`/`1173`) and
+  account-unavailable `1061` cool for **60 min** (`QUOTA_CAR_TTL_MS`),
+  `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / `EMPTY` and
+  canned-response switches cool for **2 min** (`TRANSIENT_CAR_TTL_MS`), and
+  other `SERVER` or entry failures cool for **10 min** (`DEAD_CAR_TTL_MS`). If
+  every usable car is currently in cooldown, the manager falls back to the
+  earliest-expiring car instead of reporting `QUOTA`. Genuine zero usable cars
+  raises non-retryable `QUOTA`.
 
 A different car means a different conversation space, so threads minted under the
 previous one are unreachable and history falls back to text replay. Any re-entry,
@@ -199,15 +202,20 @@ sentence.
    executed as a call and swallowing the whole answer. Every tool result of a step
    is sent, not only the last one, and an envelope recognized after a text block
    has already opened still closes that block before the calls are emitted.
-2. **Canned refusal.** The site sometimes returns a short refusal in place of a
-   real answer: "I encountered an error…", "Sorry, something went wrong…", and the
-   Chinese "我只是一个语言模型 / 无法提供这方面的帮助" wordings. These arrive in
-   **windows bound to one car**, so retrying the same instance keeps refusing. One
-   repeat is allowed, then the turn moves to a different car; if that car refuses
-   too, the turn fails with `SERVER` so the runtime retries it. A refusal is never
-   returned as the answer — that is what looked like "the model cannot do tasks".
-   Only a *short* answer carrying a listed phrase counts; a long technical answer
-   that merely discusses an error is not re-run.
+2. **Canned fallback vs. refusal.** Short whole-message-anchored site templates
+   (`<= 120` chars) are split into transient **fallback** errors (error phrase +
+   retry prompt, e.g. "Something went wrong… Please try again", "出了点问题。请稍后重试。")
+   and **refusal** templates (e.g. "I seem to be encountering an error…", "As a
+   language model…", "我只是一个语言模型…"). A threaded hit resets only that
+   thread on the same car once. Unthreaded normal prompts allow one same-car
+   retry (skipped when the full replay is `>= 300 KiB`), then at most **one**
+   car switch (`TRANSIENT_CAR_TTL_MS`). If the second car also hits, the turn
+   fails fast (`retryable: false`) without poisoning that car: `>= 300 KiB`
+   replays raise `CONTEXT_WINDOW_EXCEEDED` (triggering compaction), refusals
+   raise `CONTENT_REFUSED`, and fallbacks raise non-retryable `UNKNOWN` (outside
+   `providerRetryPolicy.retryableCodes`, avoiding 10× outer retries). Broken or
+   `[invalid URL]`-corrupted tool envelopes get a one-shot corrective retry in
+   the same thread.
 3. **First 40 characters held back.** Both the envelope and the refusal are
    recognizable from the first characters, so text streams only once it is
    plainly prose.
@@ -227,17 +235,19 @@ same as asking for its fastest level, so `low` is the honest name for it.
 Carbon is a paywall on this account (`upsell_MODE_CATEGORY_ULTRA` opens a
 US$99.99/month dialog and the mode never changes), so no model is invented for it.
 
+All three models default to `DEFAULT_CONTEXT_WINDOW = 400_000` and
+`DEFAULT_MAX_TOKENS = 128_000`, both configurable from Settings via `saveLimits`.
+
 ## Timeouts
 
-- Session calls (login, car, tokens, upload): 20 s whole-request deadline, 3 tries
-  on transport/5xx for login and car ranking, 2 for the rest. A stalled connect
-  used to freeze a session build. A 5xx body is cancelled before the retry so the
-  keep-alive connection returns to the pool instead of leaking.
-- `StreamGenerate`: 25 s **header** deadline only, plus a 45 s body idle
-  deadline. A whole-request deadline would kill real multi-minute answers. It is
-  sent with a single try: repeating a stateful RPC is the caller's job, and two
-  independent retry layers multiplied one fault into twelve requests and minutes of
-  apparent hang.
+- Session calls (login, car, tokens, upload): 20 s whole-request deadline, 4 tries
+  by default (2 for `enterCar`, `pageTokens`, and `uploadImage` finalize, where
+  upload finalize scales its timeout across 30–300 s by payload size). A 5xx body
+  is cancelled before the retry so the keep-alive connection returns to the pool.
+- `StreamGenerate`: **45–120 s dynamic header deadline** (45 s base + 1 s per
+  20 KB prompt, minimum 90 s when heavy non-image media is attached, capped at
+  120 s) plus a **90 s** body idle deadline (`STALL_MS`). Sent with a single try
+  so higher-level recovery controls retries and car switching.
 - The Settings page waits 65 s for a login; the Host's own deadline is 55 s, so the
   page reports the failure instead of the Host dropping the connection under it.
 - Request bodies on the Settings route are read with a 10 s deadline, so a slow
@@ -247,32 +257,48 @@ US$99.99/month dialog and the mode never changes), so no model is invented for i
 
 ## HTTP status classification
 
-`StreamGenerate` checks its status before reading frames. `401`/`403` become `AUTH`
-so the turn heals the session once and repeats; `413`, and a `400` that reads as an
-overflow, become `CONTEXT_WINDOW_EXCEEDED`; `429` becomes `RATE_LIMIT` and `408`
-becomes `TIMEOUT` (both retryable); any other non-2xx becomes `SERVER`, which the
-retry policy repeats. Reported as `EMPTY_RESPONSE`, an expired cookie looked like
-the model saying nothing.
+`StreamGenerate` validates the encoded body against `MAX_REQUEST_BYTES` (`10 MiB -
+1 KiB`) up front (raising `CONTEXT_WINDOW_EXCEEDED`), then routes non-2xx
+responses through a single `classifyHttpError` classifier: content-filter hits
+(`CONTENT_REFUSED`, extracting `【...】` words for up to 3 zero-width-space
+respelling retries) take precedence over `401`/`403` → `AUTH`; `413` or a `400`
+overflow → `CONTEXT_WINDOW_EXCEEDED`; `429` → `RATE_LIMIT` and `408` → `TIMEOUT`
+(both retryable); `>= 500` → retryable `SERVER`; other `4xx` → non-retryable
+`SERVER`. An HTTP 200 `text/html` login wall or an empty-stream JSON error body
+is also classified (`AUTH` / `CONTENT_REFUSED` / `CONTEXT_WINDOW_EXCEEDED` /
+`RATE_LIMIT` / `SERVER`) instead of falling through as `EMPTY_RESPONSE`.
 
-Frames can also carry the site's own numeric code instead of a status, and those
-are classified in `streamTurn`: `3` → `CONTEXT_WINDOW_EXCEEDED`, `13`/`1061`/`1097`
-and any `5xx` → `SERVER` (retryable, and the turn moves to another car), `401`/`403`,
-and a `400` on an `er` frame → `AUTH`, `429`/`1155` → `RATE_LIMIT`, `1003`/`1173`
-→ `QUOTA`. Only a code with no known meaning is left `UNKNOWN`, which ends the turn
-without a retry.
+Upstream RPC error frames route through `classifyUpstreamError`: overflow and
+content-filter messages take precedence over `401`/`403` (and `er` `400`) → `AUTH`;
+`1003`/`1173` → `QUOTA`; `429`/`1155` → `RATE_LIMIT`; `13`/`1061`/`1097` and `5xx`
+→ retryable `SERVER`; `3` → `CONTEXT_WINDOW_EXCEEDED` (when threaded, `1097` and
+`3` first reset only the thread on the same car before any car switch or fail).
 
 Cookie jars are merged by cookie **name**, keeping the newer value. Concatenating
 them sent a renewed session cookie twice in one header, and the site reads the
 first — the stale one.
 
-## Retry policy
+## Layered recovery ladder & retry policy
 
-`providerRetryPolicy` asks for `maxRetries: 10` over
+Before surfacing a failure to the harness, `run()` walks a 6-tier recovery ladder
+(only while no text has streamed yet):
+
+1. **Request-fixable**: `CONTENT_REFUSED` respells flagged words (≤3 rounds);
+   malformed or `[invalid URL]`-corrupted tool envelopes retry once in-thread.
+2. **Thread-scoped**: `1097`, threaded `3`, or threaded empty/canned responses
+   call `resetThread()` once on the same car without discarding it.
+3. **Transport blip**: `TRANSPORT` retries once on the same car; `TIMEOUT` skips
+   same-car retry and switches cars immediately to avoid a second 45–120 s wait.
+4. **Session/auth**: `AUTH` invalidates auth once, re-logs in, and replays.
+5. **Car failover**: `QUOTA` / `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / retryable
+   `SERVER` / `EMPTY` switch cars up to `MAX_CAR_SWITCHES = 3` with typed TTLs
+   (fenced by `invalidate() !== false` so stale sessions never poison a new car).
+6. **Canned fallback/refusal**: at most 1 car switch, then fail fast
+   (`retryable: false`).
+
+Above this, `providerRetryPolicy` asks for `maxRetries: 10` over
 `EMPTY_RESPONSE/MALFORMED_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT` with a
-500 ms→10 s backoff and `jitterRatio: 0.2` (matching CNB-Pool).
-The refusal retry, the car switch and the session heal live above this policy
-because none is visible to it (one is a successful stream, the other two happen
-before any yield).
+500 ms→10 s backoff and `jitterRatio: 0.2`.
 
 The backoff fields are returned **flat** (`initialDelayMs`, `maxDelayMs`,
 `jitterRatio` beside `mode`/`maxRetries`), not nested under `backoff`. A config file's
@@ -411,9 +437,10 @@ DSH's global tool registry, two Gemini-Web-only virtual tools are injected into
   retried from the top.
   `shortcut: body reads are not resumable, upgrade by persisting the frame offset and re-issuing with a resume token if the site ever offers one.`
 - **A replayed history re-uploads every image it covers**, so a very long
-  image-heavy conversation pays that upload again after a restart. The replay itself
-  is capped at the newest 40 messages, and the re-upload follows the same window.
-  `shortcut: the replay window bounds the re-upload, upgrade by persisting the upstream thread ids across restarts.`
+  image-heavy conversation pays that upload again after a restart. Full replay
+  preserves the active conversation surface without silent truncation, relying on
+  the 400K window, harness compaction, the `10 MiB` encoded body cap, and the
+  `300 KiB` large-replay refusal guard.
 - **Token counts are estimates.** The site reports none, so usage is derived from
   character counts to keep the meter populated without pretending to measure.
 - **Snapshots expire after 20 h**, comfortably inside the cookie's own day, so a

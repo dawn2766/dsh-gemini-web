@@ -86,9 +86,28 @@ docker run --rm -p 8317:8317 \
 | `gemini-hydrogen` | 日常帮助（槽 14 = `1`） | `low` / `medium` / `high` |
 | `gemini-neon` | 更深入的分析（槽 14 = `3`） | `low` / `medium` / `high` |
 
-插件以 `chat-completions` 协议注册为 CLIProxyAPI `Executor`，由 CLIProxyAPI 负责跨协议转换为 OpenAI Responses、Anthropic Messages、Gemini 等客户端格式。
+三个模型均默认向 CLIProxyAPI 上报 **400K 上下文窗口**（`400000`）与 **128K 最大输出**（`128000`）。插件以 `chat-completions` 协议注册为 CLIProxyAPI `Executor`，由 CLIProxyAPI 负责跨协议转换为 OpenAI Responses、Anthropic Messages、Gemini 等客户端格式。
 
 > **关于用量统计（`usage`）**：Gemini-Web 上游不返回真实 token 计数，插件会按 UTF-8 字节数（约 4 字节/token）估算 `prompt_tokens` / `completion_tokens` / `total_tokens`（含线程复用时的 `cached_tokens` 与思考过程 `reasoning_tokens`），并在非流式与流式末尾上报，供 CLIProxyAPI 用量面板与客户端上下文占用估算参考。
+
+## 异常处理与恢复机制
+
+插件与 DSH JS 端共用一致的 6 级分层恢复阶梯：
+
+1. **请求级自修**：敏感词 403 自动提取 `【...】` 词并以零宽空格改写（最多 3 轮）；破损或含 `[invalid URL]` 的工具 JSON 信封自动纠错重试 1 次。
+2. **线程级重置**：`1097`、线程态 `3`、线程态空回复或兜底话术，先在同车清空线程并全量重放 1 次，不误杀健康车道。
+3. **传输抖动**：`TRANSPORT` 同车快试 1 次；`TIMEOUT` 跳过同车重试直接切车。
+4. **会话自愈**：`AUTH` 刷新登录态并重放 1 次。
+5. **车次故障转移**：`QUOTA` / `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / 可重试 `SERVER` / `EMPTY` 最多切车 3 次（切车复用登录 Cookie），按错误类型分级冷却（限流/超时/断流/空回复 **2 分钟**、服务故障 **10 分钟**、额度耗尽/账号不可用 `1061` **60 分钟**），全池冷却时按最早到期兜底重试。
+6. **兜底 / 拒答快速失败**：整句锚定且 ≤120 字符（流式按 rune 压 40 字符 + 前缀拦截），拆分瞬时兜底（`fallback`）与策略拒答（`refusal`）。非线程态最多切车 1 次（2 分钟冷却），若第二辆车仍命中则直接以 `Retryable: false` 快速失败：大重放（≥300 KiB）转 `CONTEXT_WINDOW_EXCEEDED`，拒答报 `CONTENT_REFUSED`，兜底报 `SERVER`。
+
+| 内部错误码 | OpenAI 兼容 HTTP 状态码 | 说明 |
+|---|---|---|
+| `AUTH` | `401` | 登录态失效或账号凭据被拒 |
+| `QUOTA` / `RATE_LIMIT` | `429` | 车道额度耗尽或上游限流 |
+| `CONTEXT_WINDOW_EXCEEDED` / `CONTENT_REFUSED` | `400` | 上下文/载荷超限（含 ≥300 KiB 大重放拒答）或内容拒答 |
+| `TIMEOUT` / `context.DeadlineExceeded` | `504` | 上游响应头或整轮请求超时 |
+| `TRANSPORT` / `SERVER` / `EMPTY` | `502` | 上游断流、服务异常或空响应 |
 
 ## 发布新版本（GitHub Actions）
 

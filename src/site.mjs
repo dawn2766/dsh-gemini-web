@@ -424,6 +424,11 @@ export async function listCars(base, cookies, signal, options) {
       if (isAuthPayload(body.code, detail)) {
         throw new GeminiWebError(`car list unauthorized: ${detail || `code ${body.code}`}`, CODES.AUTH)
       }
+      throw new GeminiWebError(
+        `car list failed: ${detail || `code ${body.code}`}`,
+        body.code === 429 ? CODES.RATE_LIMIT : CODES.SERVER,
+        { retryable: true },
+      )
     }
     all.push(...list)
     const total = Number(body?.data?.pagination?.total ?? body?.data?.total ?? 0)

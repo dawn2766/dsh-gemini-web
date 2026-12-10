@@ -62,10 +62,12 @@ export const TRANSIENT_CAR_TTL_MS = 2 * 60 * 1000
 /**
  * Map a car-level failure code to its local cooldown duration.
  * @param {string | undefined} code - {@link CODES} value.
+ * @param {number | undefined} [upstreamCode] - optional upstream numeric code.
  * @returns {number} cooldown in milliseconds.
  */
-export function carCooldownFor(code) {
-  if (code === CODES.QUOTA) return QUOTA_CAR_TTL_MS
+export function carCooldownFor(code, upstreamCode) {
+  // 1061 means the car's Google account cannot access Gemini; cool it like quota (60m).
+  if (code === CODES.QUOTA || upstreamCode === 1061) return QUOTA_CAR_TTL_MS
   if (code === CODES.RATE_LIMIT || code === CODES.TIMEOUT || code === CODES.TRANSPORT || code === CODES.EMPTY) {
     return TRANSIENT_CAR_TTL_MS
   }
@@ -414,7 +416,8 @@ export class SessionManager {
       || account.password.length === 0) {
       throw new GeminiWebError('no site account is configured; enter the site address, user name and password in Settings → Gemini-Web', CODES.CONFIG)
     }
-    const gen = this.generation
+    // Advance generation so an in-flight background rebuild cannot overwrite this explicit selection.
+    const gen = ++this.generation
     let { cookies, fresh } = await this._authCookiesFor(account, signal)
     const enterTarget = async (jar) => {
       const snapshot = await this.enter(account, jar, target, signal, gen)
@@ -425,11 +428,15 @@ export class SessionManager {
       return await enterTarget(cookies)
     } catch (error) {
       if (fresh || error?.code !== CODES.AUTH || signal?.aborted) throw error
-      this.authCookies = undefined
-      this.authAt = 0
+      if (gen === this.generation) {
+        this.authCookies = undefined
+        this.authAt = 0
+      }
       cookies = await this.site.login(account.base, account, signal)
-      this.authCookies = cookies
-      this.authAt = Date.now()
+      if (gen === this.generation) {
+        this.authCookies = cookies
+        this.authAt = Date.now()
+      }
       return enterTarget(cookies)
     }
   }

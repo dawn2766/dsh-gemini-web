@@ -78,6 +78,10 @@ func TestIsApology(t *testing.T) {
 		"暂时无法处理你的请求，请稍后重试。",
 		"服务暂时不可用，请稍后再试。",
 		"服务繁忙，请稍后再试。",
+		"生成回复失败，请稍后重试。",
+		"服务器内部错误，请稍后再试。",
+		"As a language model, I can't help with that.",
+		"Something went wrong while generating the response. Please try again.",
 		"请求过于频繁，请稍后再试。",
 		"网络异常，请稍后重试。",
 		"系统异常，请稍后再试。",
@@ -408,6 +412,12 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 		if calls.Load() != 2 {
 			t.Fatalf("expected 2 StreamGenerate calls (1 on car-1 + 1 on car-2), got %d", calls.Load())
+		}
+	})
+
+	t.Run("HTTPStatusFor maps context.DeadlineExceeded to 504", func(t *testing.T) {
+		if got := HTTPStatusFor(context.DeadlineExceeded); got != http.StatusGatewayTimeout {
+			t.Fatalf("got %d, want %d", got, http.StatusGatewayTimeout)
 		}
 	})
 }

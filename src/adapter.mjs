@@ -145,21 +145,23 @@ const INTERNAL_TOOLS = [
  */
 const CANNED_FALLBACK_PATTERNS = [
   // English fallback errors (error phrase + retry prompt)
-  /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:something went wrong|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:a\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?[.!?]?$/i,
+  /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:something went wrong(?:\s+while\s+(?:processing|generating)\s+(?:your\s+request|a\s+response))?|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:a\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?[.!?]?$/i,
   // Chinese fallback errors (error phrase + retry prompt)
-  /^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|(?:出现|出現|发生|發生|遇到)(?:了)?(?:一[些点點]|一个|一個|未知|内部|內部)?)(?:小)?(?:问题|問題|故障|异常|異常|错误|錯誤)|(?:系统|系統|服务器|伺服器|服务|服務)?(?:出错|出錯)了?|(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:暂时|暫時)?(?:无法|無法)(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))|(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務)(?:暂时|暫時)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤))[，,。！!.\s]*(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?[。！!.?？]?$/,
+  /^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|(?:出现|出現|发生|發生|遇到)(?:了)?(?:一[些点點]|一个|一個|未知|内部|內部)?)(?:小)?(?:问题|問題|故障|异常|異常|错误|錯誤)|(?:系统|系統|服务器|伺服器|服务|服務)?(?:出错|出錯)了?|(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))(?:(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:失败|失敗))|(?:暂时|暫時)?(?:无法|無法)(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))|(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務)(?:暂时|暫時)?(?:内部|內部)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤))[，,。！!.\s]*(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?[。！!.?？]?$/,
 ]
 
 /** Whole-message anchored canned capability/policy refusals from Gemini-Web. */
 const CANNED_REFUSAL_PATTERNS = [
   // English canned refusals (first-person error/fulfillment refusal + optional canned tail)
   /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering an error|having (?:a hard time|trouble) fulfilling(?:\s+your\s+request)?)|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error)(?:\s+(?:and\s+(?:can(?:'t|not)|could(?:n't|\s+not))\s+(?:answer|complete|process|fulfill)\s+(?:that|your\s+request)(?:\s+right\s+now)?|while\s+(?:processing|generating)\s+(?:your\s+request|a\s+response)))?(?:[.,!?\s]+(?:(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?|can\s+i\s+(?:try|help(?:\s+you)?(?:\s+with)?)\s+something\s+else(?:\s+for\s+you)?|sorry\s+about\s+this))?[.!?]?$/i,
+  // English LLM/text-AI identity refusals
+  /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:as\s+an?\s+(?:ai|large\s+language|language|text-based)\s+(?:model|ai|assistant)[,\s]+(?:i\s+)?(?:can(?:'t|not)|am\s+unable\s+to)\s+(?:help|assist|answer|do|fulfill)(?:\s+(?:with\s+)?(?:that|this|your\s+request))?|i(?:'m|\s+am)\s+(?:just\s+)?a\s+text-based\s+ai[,\s]+(?:and\s+)?(?:that\s+is\s+outside\s+(?:of\s+)?my\s+capabilities|i\s+(?:can(?:'t|not)|am\s+unable\s+to)\s+(?:help|assist)(?:\s+with\s+that)?))[.!?]?$/i,
   // Chinese canned refusals (requires LLM/text-AI identity or explicit "这方面/此类" scope)
   /^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型))[，,。！!\s]+(?:我)?(?:暂时|暫時)?(?:在(?:这|這)(?:方面|个问题上|個問題上))?(?:无法|無法|没法|沒法)(?:提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|帮(?:到|得了|助)(?:你|您))|我(?:暂时|暫時)?(?:(?:无法|無法|没法|沒法)提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|在(?:这|這)(?:方面|个问题上|個問題上)(?:无法|無法|没法|沒法)帮(?:到|得了|助)(?:你|您))(?:[，,。！!\s]+(?:因为|因為)?(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型)))?)[。！!.?？]?$/i,
 ]
 
-/** Prefix check used only during streaming hold-back so chunked apologies do not leak before settling. */
-const CANNED_APOLOGY_PREFIX = /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:something went wrong|an(?:\s+unexpected|\s+internal)?\s+error|there was an error|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)|i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering|having (?:a hard time|trouble))|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error)|^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|出现|出現|发生|發生|遇到|出错|出錯)|(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應)(?:时|時)|(?:暂时|暫時)?(?:无法|無法)(?:处理|處理|生成|产生|產生)|(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務)(?:暂时|暫時)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤)|(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型)|我(?:暂时|暫時)?(?:无法|無法|没法|沒法)提供(?:这|這)|我(?:暂时|暫時)?在(?:这|這)(?:方面|个问题上|個問題上)(?:无法|無法|没法|沒法))/i
+/** Prefix check used only during streaming hold-back (<=120 chars) so chunked apologies do not leak before settling. */
+const CANNED_APOLOGY_PREFIX = /^(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+|^(?:something went wrong|an(?:\s+unexpected|\s+internal)?\s+error|there was an error|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)|i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering|having (?:a hard time|trouble))|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error|as\s+an?\s+(?:ai|large\s+language|language|text-based)\s+(?:model|ai|assistant)|i(?:'m|\s+am)\s+(?:just\s+)?a\s+text-based\s+ai)|^(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*|^(?:(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|出现|出現|发生|發生|遇到|出错|出錯)|(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應)(?:时|時|失败|失敗)|(?:暂时|暫時)?(?:无法|無法)(?:处理|處理|生成|产生|產生)|(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務)(?:暂时|暫時)?(?:内部|內部)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤)|(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型)|我(?:暂时|暫時)?(?:无法|無法|没法|沒法)提供(?:这|這)|我(?:暂时|暫時)?在(?:这|這)(?:方面|个问题上|個問題上)(?:无法|無法|没法|沒法))/i
 
 /** A canned apology is a short refusal, never a long answer that quotes one. */
 const APOLOGY_MAX_CHARS = 120
@@ -1832,7 +1834,7 @@ export class GeminiWebAdapter {
         reasoningText = steps
       }
       if (holding) {
-        if (update.text.length < HOLD_BACK) return
+        if (update.text.trimStart().length < HOLD_BACK) return
         if ((hasTools && mayBeEnvelope(update.text)) || mayBeApology(update.text)) return
         holding = false
       }
@@ -1888,6 +1890,11 @@ export class GeminiWebAdapter {
       attemptController?.abort()
       attemptController = new AbortController()
       prefetchedMedia = new Map()
+      if (roundStreamedText.length === 0) {
+        holding = true
+        emittedRawLen = 0
+        emittedRawPrefix = ''
+      }
       await uploadAll()
       turnSignal.throwIfAborted()
       let raw
@@ -1943,7 +1950,7 @@ export class GeminiWebAdapter {
      */
     const switchCar = async (reason, ttlMs) => {
       const dropped = this.options.sessions.invalidate(reason, session)
-      this.options.sessions.discardCar?.(session.carId, ttlMs)
+      if (dropped !== false) this.options.sessions.discardCar?.(session.carId, ttlMs)
       thread = undefined
       threaded = false
       pendingThreadedPrompt = undefined
@@ -2019,7 +2026,7 @@ export class GeminiWebAdapter {
           // 5. Car-scoped: switch car with failure-appropriate cooldown TTL.
           if (isCarLevelError(error) && carSwitches < MAX_CAR_SWITCHES) {
             carSwitches++
-            await switchCar(error?.message ?? 'car unavailable', carCooldownFor(error?.code))
+            await switchCar(error?.message ?? 'car unavailable', carCooldownFor(error?.code, error?.upstreamCode))
             continue
           }
           throw error
@@ -2069,7 +2076,9 @@ export class GeminiWebAdapter {
             if (cannedKind === 'refusal') {
               throw new GeminiWebError('every car returned a canned refusal', CODES.CONTENT_REFUSED, { retryable: false })
             }
-            throw new GeminiWebError(`every car returned an upstream fallback error: ${preview}`, CODES.SERVER, { retryable: false })
+            // Use CODES.UNKNOWN (not in providerRetryPolicy.retryableCodes) so
+            // DSH's outer retry loop fails fast instead of repeating 10x.
+            throw new GeminiWebError(`every car returned an upstream fallback error: ${preview}`, CODES.UNKNOWN, { retryable: false })
           }
           apologies++
           const retriesForApology = largeReplay ? 0 : APOLOGY_RETRIES
@@ -2176,6 +2185,7 @@ export class GeminiWebAdapter {
         const roundExchanges = []
         const newFiles = []
         let switched = false
+        let switchFailed = false
         for (const call of internalCalls) {
           if (call.name === 'attach_media') {
             const outcome = await resolveAttachMediaCall(call, {
@@ -2251,6 +2261,7 @@ export class GeminiWebAdapter {
                 }
               } catch (error) {
                 if (turnSignal.aborted) throw error
+                switchFailed = true
                 roundExchanges.push({
                   call,
                   isError: true,
@@ -2272,20 +2283,30 @@ export class GeminiWebAdapter {
           return turn
         }
         internalExchanges.push(...roundExchanges)
-        if (!switched) {
-          if (turn.conv && turn.resp) {
-            thread = { conv: turn.conv, resp: turn.resp }
-            threaded = true
-            pendingThreadedPrompt = `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(roundExchanges, true)}`
-            images = newFiles
-            uploadedFor = undefined
-          } else {
-            thread = undefined
-            threaded = false
-            pendingThreadedPrompt = undefined
+        if (switched) {
+          if (newFiles.length > 0) {
             uploadedFor = undefined
             images = await collectAttachments()
           }
+        } else if (switchFailed) {
+          session = await this.options.sessions.ensure(turnSignal)
+          thread = undefined
+          threaded = false
+          pendingThreadedPrompt = undefined
+          uploadedFor = undefined
+          images = await collectAttachments()
+        } else if (turn.conv && turn.resp) {
+          thread = { conv: turn.conv, resp: turn.resp }
+          threaded = true
+          pendingThreadedPrompt = `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(roundExchanges, true)}`
+          images = newFiles
+          uploadedFor = undefined
+        } else {
+          thread = undefined
+          threaded = false
+          pendingThreadedPrompt = undefined
+          uploadedFor = undefined
+          images = await collectAttachments()
         }
         if (roundStreamedText.length > 0) {
           committedText = streamedText
@@ -2305,6 +2326,7 @@ export class GeminiWebAdapter {
         apologySwitched = false
         threadReset = false
         malformedRetried = false
+        invalidUrlRetried = false
       }
     }
 
@@ -2336,7 +2358,7 @@ export class GeminiWebAdapter {
         // Fence discardCar behind invalidate so an already-replaced session never overwrites a car's TTL.
         const dropped = this.options.sessions.invalidate(failure.message, session)
         if (dropped !== false) {
-          this.options.sessions.discardCar?.(session.carId, carCooldownFor(failure.code))
+          this.options.sessions.discardCar?.(session.carId, carCooldownFor(failure.code, failure.upstreamCode))
         }
       }
       throw asFailure(failure, CODES.SERVER)

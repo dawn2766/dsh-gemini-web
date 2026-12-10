@@ -628,7 +628,7 @@ func (c *SiteClient) UploadMedia(ctx context.Context, base string, cookies []str
 		req.Header.Set("x-goog-upload-command", "upload, finalize")
 		req.Header.Set("x-goog-upload-offset", "0")
 		return req, nil
-	}, 1, time.Duration(secs)*time.Second)
+	}, 2, time.Duration(secs)*time.Second)
 	if err != nil {
 		return UploadedAttachment{}, err
 	}
@@ -808,10 +808,6 @@ func (c *SiteClient) StreamGenerate(ctx context.Context, req StreamGenerateReque
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		bodyText := string(bodyBytes)
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		if strings.Contains(ct, "text/html") && !contentRefusalRE.MatchString(bodyText) {
-			return nil, &Error{Code: CodeAuth, HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("StreamGenerate HTTP %d", resp.StatusCode)}
-		}
 		return nil, classifyHTTPError(resp.StatusCode, bodyText, "StreamGenerate", true, true)
 	}
 
@@ -1055,32 +1051,38 @@ func classifyEmptyHead(head string) *Error {
 			Msg     string `json:"msg"`
 			Message string `json:"message"`
 		}
+		msg := trimmed
+		code := 0
 		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
-			msg := obj.Msg
-			if msg == "" {
+			code = obj.Code
+			if obj.Msg != "" {
+				msg = obj.Msg
+			} else if obj.Message != "" {
 				msg = obj.Message
 			}
-			if obj.Code == 413 || contextOverflowRE.MatchString(msg) {
-				return &Error{Code: CodeContextWindowExceeded, UpstreamCode: obj.Code, Message: msg}
-			}
-			if contentRefusalRE.MatchString(msg) {
-				return &Error{Code: CodeContentRefused, UpstreamCode: obj.Code, Message: msg, FlaggedWords: ExtractFlaggedWords(msg)}
-			}
-			if obj.Code == 429 {
-				return &Error{Code: CodeRateLimit, UpstreamCode: obj.Code, Message: msg, Retryable: true}
-			}
-			if obj.Code == 401 || obj.Code == 403 || authMsgRE.MatchString(msg) {
-				return &Error{Code: CodeAuth, UpstreamCode: obj.Code, Message: msg}
-			}
 		}
+		if code == 413 || contextOverflowRE.MatchString(msg) {
+			return &Error{Code: CodeContextWindowExceeded, UpstreamCode: code, Message: truncate(msg, 160)}
+		}
+		if contentRefusalRE.MatchString(msg) {
+			return &Error{Code: CodeContentRefused, UpstreamCode: code, Message: truncate(msg, 160), FlaggedWords: ExtractFlaggedWords(msg)}
+		}
+		if code == 429 {
+			return &Error{Code: CodeRateLimit, UpstreamCode: code, Message: truncate(msg, 160), Retryable: true}
+		}
+		if code == 401 || code == 403 || authMsgRE.MatchString(msg) {
+			return &Error{Code: CodeAuth, UpstreamCode: code, Message: truncate(msg, 160)}
+		}
+		return &Error{Code: CodeServer, UpstreamCode: code, Message: "unexpected JSON response: " + truncate(msg, 160), Retryable: true}
 	}
 	return nil
 }
 
 func truncate(s string, max int) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= max {
+	runes := []rune(s)
+	if len(runes) <= max {
 		return s
 	}
-	return s[:max]
+	return string(runes[:max])
 }

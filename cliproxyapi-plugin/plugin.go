@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -25,7 +26,7 @@ const (
 	pluginLogo   = "https://raw.githubusercontent.com/dawn2766/dsh-gemini-web/main/icon.svg"
 )
 
-var pluginVersion = "0.1.7"
+var pluginVersion = "0.1.8"
 
 // PluginConfig is unmarshaled from plugins.configs.gemini-web in CLIProxyAPI config.yaml.
 type PluginConfig struct {
@@ -98,11 +99,36 @@ type Runtime struct {
 	cfg        PluginConfig
 	adapter    *geminiweb.Adapter
 	hostCaller HostCaller
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 // NewRuntime constructs a Runtime with a host callback function.
 func NewRuntime(caller HostCaller) *Runtime {
-	return &Runtime{hostCaller: caller}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Runtime{hostCaller: caller, baseCtx: ctx, baseCancel: cancel}
+}
+
+func (r *Runtime) streamBaseContext() context.Context {
+	r.mu.RLock()
+	ctx := r.baseCtx
+	r.mu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// Shutdown cancels all in-flight async streams and waits for them to finish.
+func (r *Runtime) Shutdown() {
+	r.mu.Lock()
+	cancel := r.baseCancel
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	r.wg.Wait()
 }
 
 func defaultSnapshotPath() string {
@@ -307,6 +333,7 @@ func (r *Runtime) HandleMethod(method string, request []byte) []byte {
 		return okEnvelope(r.Registration())
 
 	case pluginabi.MethodPluginQuiesce, pluginabi.MethodPluginShutdown:
+		r.Shutdown()
 		return okEnvelope(map[string]any{})
 
 	case pluginabi.MethodModelRegister:
@@ -408,6 +435,7 @@ func (r *Runtime) handleExecuteStream(request []byte) []byte {
 
 	// When StreamID and hostCaller are present, stream asynchronously via host.stream.emit/close.
 	if rpcReq.StreamID != "" && r.hostCaller != nil {
+		r.wg.Add(1)
 		go r.runAsyncStream(rpcReq.StreamID, adapter, chatReq)
 		return okEnvelope(rpcExecutorStreamResponse{
 			Headers: http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}},
@@ -450,7 +478,8 @@ func (r *Runtime) handleExecuteStream(request []byte) []byte {
 }
 
 func (r *Runtime) runAsyncStream(streamID string, adapter *geminiweb.Adapter, chatReq geminiweb.ChatRequest) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer r.wg.Done()
+	ctx, cancel := context.WithTimeout(r.streamBaseContext(), 5*time.Minute)
 	defer cancel()
 
 	completionID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
@@ -465,7 +494,9 @@ func (r *Runtime) runAsyncStream(streamID string, adapter *geminiweb.Adapter, ch
 		if err != nil {
 			return
 		}
-		_, _ = r.hostCaller(pluginabi.MethodHostStreamEmit, reqBytes)
+		if _, err := r.hostCaller(pluginabi.MethodHostStreamEmit, reqBytes); err != nil {
+			cancel()
+		}
 	}
 
 	closeStream := func(err error) {
@@ -616,6 +647,14 @@ func sseChunk(id, model string, created int64, includeRole bool, reasoning, cont
 }
 
 func mapGeminiABIError(err error) *pluginabi.Error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &pluginabi.Error{
+			Code:       pluginabi.ErrorCodeTransientTransport,
+			Message:    err.Error(),
+			Retryable:  true,
+			HTTPStatus: http.StatusGatewayTimeout,
+		}
+	}
 	status := geminiweb.HTTPStatusFor(err)
 	gwErr, ok := geminiweb.AsError(err)
 	if !ok {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -156,15 +157,20 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 	threadKey := computeThreadKey(req.User, nonSys)
 
 	var (
-		carSwitches  = 0
-		authRetried  = false
-		transRetried = false
-		threadDead   = false
+		carSwitches     = 0
+		authRetried     = false
+		transRetried    = false
+		threadDead      = false
 		apologyCount    = 0
 		apologySwitched = false
 		maskRetries     = 0
-		flaggedWords []string
-		forceReplay  = false
+		flaggedWords    []string
+		flaggedSet      = make(map[string]bool)
+		forceReplay     = false
+		emittedSteps    string
+		uploadedCache   []UploadedAttachment
+		uploadedCarID   string
+		uploadedCount   int
 	)
 
 	for {
@@ -203,39 +209,47 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 
 		var uploaded []UploadedAttachment
 		if len(rawAtts) > 0 {
-			uploaded = make([]UploadedAttachment, 0, len(rawAtts))
-			var uploadErr error
-			for _, att := range rawAtts {
-				u, uerr := a.Client.UploadMedia(ctx, sess.Base, sess.Cookies, att.Data, att.Filename, att.MediaType)
-				if uerr != nil {
-					uploadErr = uerr
-					break
+			if uploadedCarID == sess.CarID && uploadedCount == len(rawAtts) && len(uploadedCache) == len(rawAtts) {
+				uploaded = uploadedCache
+			} else {
+				uploaded = make([]UploadedAttachment, 0, len(rawAtts))
+				var uploadErr error
+				for _, att := range rawAtts {
+					u, uerr := a.Client.UploadMedia(ctx, sess.Base, sess.Cookies, att.Data, att.Filename, att.MediaType)
+					if uerr != nil {
+						uploadErr = uerr
+						break
+					}
+					uploaded = append(uploaded, u)
 				}
-				uploaded = append(uploaded, u)
-			}
-			if uploadErr != nil {
-				gwErr, ok := AsError(uploadErr)
-				if ok && gwErr.Code == CodeAuth && !authRetried {
-					authRetried = true
-					a.Sessions.Invalidate(true)
-					continue
+				if uploadErr != nil {
+					gwErr, ok := AsError(uploadErr)
+					if ok && gwErr.Code == CodeAuth && !authRetried {
+						authRetried = true
+						a.Sessions.InvalidateIf(sess.CarID, true)
+						uploadedCarID = ""
+						continue
+					}
+					if ok && (gwErr.Code == CodeRateLimit || gwErr.Code == CodeTimeout || gwErr.Code == CodeTransport || (gwErr.Code == CodeServer && gwErr.Retryable)) && carSwitches < MaxCarSwitches {
+						carSwitches++
+						a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+						uploadedCarID = ""
+						forceReplay = true
+						continue
+					}
+					return nil, uploadErr
 				}
-				if ok && (gwErr.Code == CodeRateLimit || gwErr.Code == CodeTimeout || gwErr.Code == CodeTransport || (gwErr.Code == CodeServer && gwErr.Retryable)) && carSwitches < MaxCarSwitches {
-					carSwitches++
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code))
-					forceReplay = true
-					continue
-				}
-				return nil, uploadErr
+				uploadedCache = uploaded
+				uploadedCarID = sess.CarID
+				uploadedCount = len(rawAtts)
 			}
 		}
 
 		var (
-			emittedSteps string
-			emittedText  string
-			emittedOut   string // restored text actually sent through OnContent
-			holding      = true
-			hasTools     = len(tools) > 0
+			emittedText string
+			emittedOut  string // restored text actually sent through OnContent
+			holding     = true
+			hasTools    = len(tools) > 0
 		)
 
 		// emitRestored streams the link-restored form of text, holding back an
@@ -263,7 +277,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				return
 			}
 			if holding {
-				if len(upd.Text) < HoldBackChars {
+				if utf8.RuneCountInString(strings.TrimLeft(upd.Text, " \t\r\n")) < HoldBackChars {
 					return
 				}
 				if (hasTools && MayBeEnvelope(upd.Text)) || MayBeApology(upd.Text) {
@@ -301,9 +315,18 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			switch gwErr.Code {
 			case CodeContentRefused:
 				if len(gwErr.FlaggedWords) > 0 && maskRetries < MaxMaskRetries {
-					maskRetries++
-					flaggedWords = append(flaggedWords, gwErr.FlaggedWords...)
-					continue
+					added := 0
+					for _, w := range gwErr.FlaggedWords {
+						if utf8.RuneCountInString(w) >= 2 && !flaggedSet[w] {
+							flaggedSet[w] = true
+							flaggedWords = append(flaggedWords, w)
+							added++
+						}
+					}
+					if added > 0 {
+						maskRetries++
+						continue
+					}
 				}
 				return nil, err
 			case CodeContextWindowExceeded:
@@ -318,7 +341,8 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			case CodeAuth:
 				if !authRetried {
 					authRetried = true
-					a.Sessions.Invalidate(true)
+					a.Sessions.InvalidateIf(sess.CarID, true)
+					uploadedCarID = ""
 					forceReplay = true
 					continue
 				}
@@ -327,7 +351,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				// TIMEOUT already spent 45-120s; skip same-car retry and switch cars directly.
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code))
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
 					forceReplay = true
 					continue
 				}
@@ -341,7 +365,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				}
 				if gwErr.Retryable && carSwitches < MaxCarSwitches {
 					carSwitches++
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code))
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
 					forceReplay = true
 					continue
 				}
@@ -354,7 +378,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
 					transRetried = false
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(CodeTransport))
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(CodeTransport, 0))
 					forceReplay = true
 					continue
 				}
@@ -368,7 +392,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				}
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(CodeEmpty))
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(CodeEmpty, 0))
 					forceReplay = true
 					continue
 				}
@@ -416,6 +440,9 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					parsedCalls, hasCalls = ParseToolCalls(streamRes.Text, allowedTools, 0)
 				}
 			}
+		}
+		if hasTools && emittedText == "" && !hasCalls && LooksLikeBrokenEnvelope(streamRes.Text) {
+			return nil, &Error{Code: CodeServer, Message: "malformed or truncated tool_calls envelope", Retryable: true}
 		}
 
 		// Canned fallback/refusal recovery (only when nothing has streamed yet and no tool call parsed).
@@ -809,6 +836,7 @@ func (a *Adapter) saveThread(key, carID, conv, respID, head string, msgs []ChatM
 		turns = prev.Turns + 1
 	}
 	assistMsg := ChatMessage{Role: "assistant", Content: res.Content, ToolCalls: res.ToolCalls}
+	now := time.Now()
 	a.threads[key] = &threadEntry{
 		CarID:          carID,
 		Conv:           conv,
@@ -818,7 +846,24 @@ func (a *Adapter) saveThread(key, carID, conv, respID, head string, msgs []ChatM
 		HistoryHash:    hashMessages(msgs),
 		LastAssistHash: hashMessages([]ChatMessage{assistMsg}),
 		Turns:          turns,
-		UpdatedAt:      time.Now(),
+		UpdatedAt:      now,
+	}
+	if len(a.threads) > MaxThreadTurns {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, e := range a.threads {
+			if now.Sub(e.UpdatedAt) > SessionTTL {
+				delete(a.threads, k)
+				continue
+			}
+			if oldestKey == "" || e.UpdatedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = e.UpdatedAt
+			}
+		}
+		if len(a.threads) > MaxThreadTurns && oldestKey != "" {
+			delete(a.threads, oldestKey)
+		}
 	}
 }
 

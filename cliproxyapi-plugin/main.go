@@ -58,12 +58,16 @@ import "C"
 import (
 	"errors"
 	"net/http"
+	"sync"
 	"unsafe"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 )
 
-var globalRuntime = NewRuntime(callHost)
+var (
+	globalRuntime = NewRuntime(callHost)
+	hostMu        sync.RWMutex
+)
 
 func main() {}
 
@@ -72,7 +76,9 @@ func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_a
 	if plugin == nil {
 		return 1
 	}
+	hostMu.Lock()
 	C.store_host_api(host)
+	hostMu.Unlock()
 	plugin.abi_version = C.uint32_t(pluginabi.ABIVersion)
 	plugin.call = C.cliproxy_plugin_call_fn(C.cliproxyPluginCall)
 	plugin.free_buffer = C.cliproxy_plugin_free_fn(C.cliproxyPluginFree)
@@ -108,7 +114,10 @@ func cliproxyPluginFree(ptr unsafe.Pointer, _ C.size_t) {
 
 //export cliproxyPluginShutdown
 func cliproxyPluginShutdown() {
+	globalRuntime.Shutdown()
+	hostMu.Lock()
 	C.store_host_api(nil)
+	hostMu.Unlock()
 }
 
 func writeResponse(response *C.cliproxy_buffer, raw []byte) {
@@ -124,6 +133,8 @@ func writeResponse(response *C.cliproxy_buffer, raw []byte) {
 }
 
 func callHost(method string, payload []byte) ([]byte, error) {
+	hostMu.RLock()
+	defer hostMu.RUnlock()
 	cMethod := C.CString(method)
 	defer C.free(unsafe.Pointer(cMethod))
 

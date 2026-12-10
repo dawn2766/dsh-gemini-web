@@ -1,6 +1,7 @@
 package geminiweb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -61,6 +62,9 @@ func AsError(err error) (*Error, bool) {
 
 // HTTPStatusFor maps a Gemini-Web error to an OpenAI-compatible HTTP status code.
 func HTTPStatusFor(err error) int {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout
+	}
 	gwErr, ok := AsError(err)
 	if !ok {
 		return http.StatusBadGateway
