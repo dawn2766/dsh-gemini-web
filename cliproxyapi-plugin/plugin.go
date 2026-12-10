@@ -25,7 +25,7 @@ const (
 	pluginLogo   = "https://raw.githubusercontent.com/dawn2766/dsh-gemini-web/main/icon.svg"
 )
 
-var pluginVersion = "0.1.4"
+var pluginVersion = "0.1.5"
 
 // PluginConfig is unmarshaled from plugins.configs.gemini-web in CLIProxyAPI config.yaml.
 type PluginConfig struct {

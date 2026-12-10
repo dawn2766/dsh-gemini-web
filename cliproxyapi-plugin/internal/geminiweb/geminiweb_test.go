@@ -80,6 +80,12 @@ func TestIsApology(t *testing.T) {
 		"服务繁忙，请稍后再试。",
 		"请求过于频繁，请稍后再试。",
 		"网络异常，请稍后重试。",
+		"系统异常，请稍后再试。",
+		"服务器故障，请稍后重试。",
+		"出现错误，请稍后重试。",
+		"服务器繁忙，请稍后再试。",
+		"请求失败，请稍后重试。",
+		"无法生成回复，请稍后重试。",
 		"We're sorry, but we encountered an error.",
 		"I'm having trouble fulfilling your request.",
 		"Something went wrong. Please try again later.",
@@ -120,12 +126,32 @@ func TestIsApology(t *testing.T) {
 		"作为语言模型应用，它无法处理长文本。",
 		"我只是一个文本 AI，不能直接执行命令。",
 		"我无法提供这方面的帮助，因为缺少配置文件。",
+		"我无法帮助你。",
+		"抱歉，我暂时无法帮助你。",
+		"sorrysomething went wrong. try again.",
 		"I seem to be encountering an error. Can I try something else for you? Here is the actual diagnostic summary explaining why the upstream stream failed in detail.",
 	}
 	for _, tc := range negatives {
 		if IsApology(tc) {
 			t.Errorf("IsApology(%q) = true, want false", tc)
 		}
+	}
+
+	for _, prefix := range []string{
+		"Sorry, something went wrong. Please try your ",
+		"I am encountering an error and cannot answer ",
+		"There was an error generating a response. Ple",
+		"I'm sorry, I seem to be encountering an ",
+		"I'm sorry, but I'm unable to process you",
+		"Apologies, I am unable to complete your ",
+		"I'm sorry, I'm having a hard time fulfil",
+	} {
+		if !MayBeApology(prefix) {
+			t.Errorf("MayBeApology(%q) = false, want true", prefix)
+		}
+	}
+	if MayBeApology("Here is the normal answer that starts streaming immediately.") {
+		t.Error("MayBeApology matched normal prose")
 	}
 }
 

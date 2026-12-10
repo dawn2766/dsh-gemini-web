@@ -230,6 +230,12 @@ await check('localized Chinese and English fallback errors are retried instead o
     '服务繁忙，请稍后再试。',
     '请求过于频繁，请稍后再试。',
     '网络异常，请稍后重试。',
+    '系统异常，请稍后再试。',
+    '服务器故障，请稍后重试。',
+    '出现错误，请稍后重试。',
+    '服务器繁忙，请稍后再试。',
+    '请求失败，请稍后重试。',
+    '无法生成回复，请稍后重试。',
     'Something went wrong. Please try again later.',
     'Sorry, something went wrong. Please try your request again.',
     'An unexpected error occurred. Please try again.',
@@ -269,12 +275,35 @@ await check('short normal replies quoting fallback errors or refusals are not mi
     '作为语言模型应用，它无法处理长文本。',
     '我只是一个文本 AI，不能直接执行命令。',
     '我无法提供这方面的帮助，因为缺少配置文件。',
+    '我无法帮助你。',
+    '抱歉，我暂时无法帮助你。',
+    'sorrysomething went wrong. try again.',
     'I seem to be encountering an error. Can I try something else for you? Here is the actual diagnostic summary explaining why the upstream stream failed in detail.',
   ]
   for (const reply of benign) {
     const chunks = await framesOf([[frameWith(reply)]])
     const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
     assert.equal(text, reply, `false positive on benign reply: ${reply}`)
+  }
+})
+
+await check('chunked streaming apology longer than HOLD_BACK does not leak before retry', async () => {
+  const streamedApologies = [
+    ['Sorry, something went wrong. Please try your ', 'Sorry, something went wrong. Please try your request again.'],
+    ['I am encountering an error and cannot answer ', 'I am encountering an error and cannot answer that right now, sorry about this.'],
+    ['There was an error generating a response. Ple', 'There was an error generating a response. Please try again later.'],
+    ["I'm sorry, I seem to be encountering an ", "I'm sorry, I seem to be encountering an error. Can I try something else for you?"],
+    ["I'm sorry, but I'm unable to process you", "I'm sorry, but I'm unable to process your request right now. Please try again later."],
+    ['Apologies, I am unable to complete your ', 'Apologies, I am unable to complete your request right now. Please try again.'],
+    ["I'm sorry, I'm having a hard time fulfil", "I'm sorry, I'm having a hard time fulfilling your request. Can I help you with something else?"],
+  ]
+  for (const [part1, full] of streamedApologies) {
+    const chunks = await framesOf([
+      [frameWith(part1), frameWith(full)],
+      [frameWith('Recovered answer after chunked apology, long enough to stream cleanly.')],
+    ])
+    const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+    assert.equal(text, 'Recovered answer after chunked apology, long enough to stream cleanly.', `leaked chunked apology: ${full}`)
   }
 })
 

@@ -260,7 +260,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if len(upd.Text) < HoldBackChars {
 					return
 				}
-				if (hasTools && MayBeEnvelope(upd.Text)) || IsApology(upd.Text) {
+				if (hasTools && MayBeEnvelope(upd.Text)) || MayBeApology(upd.Text) {
 					return
 				}
 				holding = false
