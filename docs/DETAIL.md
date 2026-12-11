@@ -162,9 +162,10 @@ The site's account pool offers many "cars". Three rules matter:
   `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / `EMPTY` and
   canned-response switches cool for **2 min** (`TRANSIENT_CAR_TTL_MS`), and
   other `SERVER` or entry failures cool for **10 min** (`DEAD_CAR_TTL_MS`). If
-  every usable car is currently in cooldown, the manager falls back to the
-  earliest-expiring car instead of reporting `QUOTA`. Genuine zero usable cars
-  raises non-retryable `QUOTA`.
+  every usable car is currently in cooldown, only soft-cooled cars (transient /
+  dead-car TTLs) participate in earliest-expiring fallback; when every usable
+  car is in 60-min hard cooldown (`QUOTA` / `1061`) or zero usable cars exist,
+  the manager fails fast with non-retryable `QUOTA`.
 
 A different car means a different conversation space, so threads minted under the
 previous one are unreachable and history falls back to text replay. Any re-entry,
@@ -290,9 +291,11 @@ Before surfacing a failure to the harness, `run()` walks a 6-tier recovery ladde
 3. **Transport blip**: `TRANSPORT` retries once on the same car; `TIMEOUT` skips
    same-car retry and switches cars immediately to avoid a second 45–120 s wait.
 4. **Session/auth**: `AUTH` invalidates auth once, re-logs in, and replays.
-5. **Car failover**: `QUOTA` / `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / retryable
-   `SERVER` / `EMPTY` switch cars up to `MAX_CAR_SWITCHES = 3` with typed TTLs
-   (fenced by `invalidate() !== false` so stale sessions never poison a new car).
+5. **Car failover**: `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / retryable `SERVER`
+   / `EMPTY` switch cars up to `MAX_CAR_SWITCHES = 3`, while fast-failing
+   `QUOTA` and account-unavailable `1061` get up to `MAX_FAST_CAR_SWITCHES = 8`
+   switches per turn with typed TTLs (fenced by `invalidate() !== false` so
+   stale sessions never poison a new car).
 6. **Canned fallback/refusal**: at most 1 car switch, then fail fast
    (`retryable: false`).
 

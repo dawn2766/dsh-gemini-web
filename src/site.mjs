@@ -30,8 +30,8 @@ const MODES = { auto: 6, hydrogen: 1, neon: 3 }
 /** Thinking level → `inner[80]` and header slot 15. */
 const LEVELS = { low: 1, medium: 4, high: 2, max: 2 }
 
-/** The site's code for "this account cannot use Gemini right now" — transient. */
-const CODE_TRANSIENT = 1061
+/** The site's code for "this account cannot use Gemini" (account/policy/region blocked on this car). */
+export const CODE_ACCOUNT_UNAVAILABLE = 1061
 
 /** The site's codes for a quota stop on this car (1003 account quota, 1173 model tier quota). */
 const QUOTA_CODES = new Set([1003, 1173])
@@ -154,7 +154,7 @@ function classifyUpstreamError(upstream) {
   if (code === CODE_RATE_LIMIT || code === 429) {
     return new GeminiWebError(`upstream ${code}: ${message}`, CODES.RATE_LIMIT, { retryable: true, upstreamCode: code })
   }
-  if (code === CODE_TRANSIENT || code === CODE_THREAD_DEAD || code === CODE_INTERNAL || (code >= 500 && code < 600)) {
+  if (code === CODE_ACCOUNT_UNAVAILABLE || code === CODE_THREAD_DEAD || code === CODE_INTERNAL || (code >= 500 && code < 600)) {
     return new GeminiWebError(`upstream ${code}: ${message}`, CODES.SERVER, { retryable: true, upstreamCode: code })
   }
   if (code === CODE_BAD_REQUEST) {
@@ -930,7 +930,7 @@ async function pollPendingTurn(session, { conv, resp, language }, signal, option
         if (rpcError.code === 401 || rpcError.code === 403) {
           throw new GeminiWebError(`hNvQHb upstream error ${rpcError.code}`, CODES.AUTH)
         }
-        const transient = rpcError.code === 429 || rpcError.code === CODE_RATE_LIMIT || rpcError.code === CODE_TRANSIENT || (rpcError.code >= 500 && rpcError.code < 600)
+        const transient = rpcError.code === 429 || rpcError.code === CODE_RATE_LIMIT || (rpcError.code >= 500 && rpcError.code < 600)
         if (!transient) return undefined
       }
       if (++consecutiveErrors >= MAX_POLL_ERRORS || Date.now() - startedAt >= pollTimeoutMs) return undefined

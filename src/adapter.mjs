@@ -34,7 +34,7 @@ import { basename, isAbsolute, normalize, resolve } from 'node:path'
 
 import { CODES, GeminiWebError, asFailure } from './failure.mjs'
 import { DOWNLOAD_CONCURRENCY, PRESENT_CALL_ID_PREFIX, buildPresentToolCall, extractReferencedFiles, formatBytes, formatMediaNote, isAttachableMediaType, isZhLocale, mapLimit, mediaTypeForFilename, readLocalMediaFile, readLocalMediaFileDetailed, saveGeneratedMedia, workingDirectoryOf } from './media.mjs'
-import { CODE_BAD_REQUEST, CODE_THREAD_DEAD, buildInner, defaultSiteClient, levelOf, modeOf } from './site.mjs'
+import { CODE_ACCOUNT_UNAVAILABLE, CODE_BAD_REQUEST, CODE_THREAD_DEAD, buildInner, defaultSiteClient, levelOf, modeOf } from './site.mjs'
 import { QUOTA_CAR_TTL_MS, SESSION_TTL_MS, TRANSIENT_CAR_TTL_MS, carCooldownFor } from './session.mjs'
 
 /** Model id prefix; the suffix is the site's own model name. */
@@ -50,8 +50,11 @@ const MODELS = {
 /** How many characters of an answer are held back before any of it streams. */
 const HOLD_BACK = 40
 
-/** Maximum car switches per turn when instances fail (e.g. per-model quota 1173). */
+/** Maximum car switches per turn for slow/transient instance failures. */
 const MAX_CAR_SWITCHES = 3
+
+/** Higher per-turn switch budget for fast-failing dead/quota cars (1061 / QUOTA). */
+const MAX_FAST_CAR_SWITCHES = 8
 
 /**
  * How many times a canned apology is repeated on the same car.
@@ -2024,7 +2027,11 @@ export class GeminiWebAdapter {
             continue
           }
           // 5. Car-scoped: switch car with failure-appropriate cooldown TTL.
-          if (isCarLevelError(error) && carSwitches < MAX_CAR_SWITCHES) {
+          // Fast-failing quota/1061 cars get a larger switch budget so head-of-pool
+          // dead accounts are skipped in one turn without surfacing outer retries.
+          const fastSwitch = error?.code === CODES.QUOTA || error?.upstreamCode === CODE_ACCOUNT_UNAVAILABLE
+          const switchBudget = fastSwitch ? MAX_FAST_CAR_SWITCHES : MAX_CAR_SWITCHES
+          if (isCarLevelError(error) && carSwitches < switchBudget) {
             carSwitches++
             await switchCar(error?.message ?? 'car unavailable', carCooldownFor(error?.code, error?.upstreamCode))
             continue

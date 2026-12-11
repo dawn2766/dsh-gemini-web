@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	MaxCarSwitches = 3
+	MaxCarSwitches     = 3
+	MaxFastCarSwitches = 8
 	ApologyRetries = 1
 	MaxMaskRetries = 3
 	MaxThreadTurns = 200
@@ -349,7 +350,11 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				return nil, err
 			case CodeQuota, CodeRateLimit, CodeTimeout:
 				// TIMEOUT already spent 45-120s; skip same-car retry and switch cars directly.
-				if carSwitches < MaxCarSwitches {
+				limit := MaxCarSwitches
+				if gwErr.Code == CodeQuota {
+					limit = MaxFastCarSwitches
+				}
+				if carSwitches < limit {
 					carSwitches++
 					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
 					forceReplay = true
@@ -363,7 +368,11 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					forceReplay = true
 					continue
 				}
-				if gwErr.Retryable && carSwitches < MaxCarSwitches {
+				limit := MaxCarSwitches
+				if gwErr.UpstreamCode == UpstreamCodeAccountUnavailable {
+					limit = MaxFastCarSwitches
+				}
+				if gwErr.Retryable && carSwitches < limit {
 					carSwitches++
 					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
 					forceReplay = true

@@ -420,4 +420,34 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("got %d, want %d", got, http.StatusGatewayTimeout)
 		}
 	})
+
+	t.Run("CarCooldownFor maps 1061 to QuotaCarTTL and hard-cooled pool fails fast with CodeQuota", func(t *testing.T) {
+		if got := CarCooldownFor(CodeServer, UpstreamCodeAccountUnavailable); got != QuotaCarTTL {
+			t.Fatalf("CarCooldownFor(CodeServer, 1061) = %v, want %v", got, QuotaCarTTL)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/frontend-api/login"):
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "ok", Path: "/"})
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case strings.Contains(r.URL.Path, "/frontend-api/geminiCarpage"):
+				_, _ = w.Write([]byte(`{"data":{"list":[{"carID":"car-a","status":1,"clears_in_usage":0,"isUltra":false},{"carID":"car-b","status":1,"clears_in_usage":0,"isUltra":false}]}}`))
+			default:
+				t.Errorf("unexpected request to %s when all cars are hard-cooled", r.URL.Path)
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		sessions.DropCar("car-a", QuotaCarTTL)
+		sessions.DropCar("car-b", QuotaCarTTL)
+
+		_, err := sessions.Get(context.Background())
+		gwErr, ok := AsError(err)
+		if !ok || gwErr.Code != CodeQuota || gwErr.Retryable {
+			t.Fatalf("got err=%v, want non-retryable CodeQuota", err)
+		}
+	})
 }

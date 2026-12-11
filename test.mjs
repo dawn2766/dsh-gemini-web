@@ -2026,6 +2026,87 @@ await check('upstream 1155 is classified as RATE_LIMIT and switches cars with tr
   assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
 })
 
+await check('all usable cars in hard cooldown fail fast with non-retryable QUOTA', async () => {
+  const entered = []
+  const site = createSiteClient(async (url) => {
+    const address = String(url)
+    if (address.includes('/frontend-api/login')) {
+      return { ok: true, status: 200, headers: new Headers({ 'set-cookie': 'SID=fresh; Path=/' }), text: async () => JSON.stringify({ code: 1 }), body: null }
+    }
+    if (address.includes('/frontend-api/geminiCarpage')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({
+          data: {
+            list: [
+              { carID: 'car-1061-a', status: 1, clears_in_usage: 0, isUltra: false, usage: { five_hour: { remaining_percent: 100 }, weekly: { remaining_percent: 100 } } },
+              { carID: 'car-1061-b', status: 1, clears_in_usage: 0, isUltra: false, usage: { five_hour: { remaining_percent: 100 }, weekly: { remaining_percent: 100 } } },
+            ],
+          },
+        }),
+        body: null,
+      }
+    }
+    if (address.includes('/auth/loginSession')) {
+      entered.push(new URL(address).searchParams.get('carid'))
+      return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ code: 1, data: '/app' }), body: null }
+    }
+    return { ok: true, status: 200, headers: new Headers(), text: async () => '{"SNlM0e":"at-1","FdrFJe":"fsid-1","cfb2h":"bl-1"}', body: null }
+  })
+  const sessions = new SessionManager({
+    site,
+    readAccount: async () => ({ base: 'https://x', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+  })
+  sessions.discardCar('car-1061-a', QUOTA_CAR_TTL_MS)
+  sessions.discardCar('car-1061-b', QUOTA_CAR_TTL_MS)
+  await assert.rejects(
+    () => sessions.rebuild({ force: true }),
+    (err) => err instanceof GeminiWebError && err.code === CODES.QUOTA && err.retryable === false,
+  )
+  assert.deepEqual(entered, [])
+})
+
+await check('upstream 1061 uses fast switch budget (up to 8) and 60-min hard cooldown', async () => {
+  let calls = 0
+  const discarded = []
+  const site = createSiteClient(async () => {
+    calls++
+    if (calls <= 5) {
+      const errorPayload = JSON.stringify([['wrb.fr', null, null, null, null, [1061, '你的账号无法使用 Gemini。（1061）']]])
+      return new Response(`)]}'\n${errorPayload.length}\n${errorPayload}\n`, { status: 200 })
+    }
+    const okPayload = JSON.stringify([['wrb.fr', null, JSON.stringify([null, ['c1', 'r1'], null, null, [['rc1', ['recovered on 6th car']]]])]])
+    return new Response(`)]}'\n${okPayload.length}\n${okPayload}\n`, { status: 200 })
+  })
+  let carIdx = 1
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: `car-${carIdx}`, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => {
+        carIdx++
+        return { base: 'https://x', carId: `car-${carIdx}`, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
+      },
+      warm() {},
+      invalidate() {},
+      discardCar: (carId, ttlMs) => discarded.push({ carId, ttlMs }),
+    },
+    readAccount: async () => ({ language: 'zh-CN' }),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const chunk of adapter.generate({ model: 'gemini-auto', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+    chunks.push(chunk)
+  }
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.equal(text, 'recovered on 6th car')
+  assert.equal(discarded.length, 5)
+  assert.ok(discarded.every((d) => d.ttlMs === QUOTA_CAR_TTL_MS))
+})
+
 await check('listCars paginates when total exceeds first page', async () => {
   const pages = []
   const fakeFetch = async (_url, init) => {

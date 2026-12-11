@@ -24,7 +24,7 @@ const (
 
 	rpcPath = "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
 
-	UpstreamCodeTransient  = 1061
+	UpstreamCodeAccountUnavailable = 1061
 	UpstreamCodeThreadDead = 1097
 	UpstreamCodeRateLimit  = 1155
 	UpstreamCodeInternal   = 13
@@ -1028,7 +1028,7 @@ func classifyUpstreamError(code int, msg string, isER bool) *Error {
 		return &Error{Code: CodeQuota, UpstreamCode: code, Message: msg}
 	case code == UpstreamCodeRateLimit || code == 429:
 		return &Error{Code: CodeRateLimit, UpstreamCode: code, Message: msg, Retryable: true}
-	case code == UpstreamCodeThreadDead || code == UpstreamCodeTransient || code == UpstreamCodeInternal || (code >= 500 && code <= 599):
+	case code == UpstreamCodeThreadDead || code == UpstreamCodeAccountUnavailable || code == UpstreamCodeInternal || (code >= 500 && code <= 599):
 		return &Error{Code: CodeServer, UpstreamCode: code, Message: msg, Retryable: true}
 	case code == UpstreamCodeInvalidArg:
 		return &Error{Code: CodeContextWindowExceeded, UpstreamCode: code, Message: msg}
