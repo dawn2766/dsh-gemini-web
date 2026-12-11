@@ -208,6 +208,23 @@ func TestToolBridgeParseAndSanitize(t *testing.T) {
 	if !ok || calls[0].Arguments["url"] != "https://example.com/api" {
 		t.Fatalf("unwrapped url = %v", calls[0].Arguments["url"])
 	}
+
+	defs := []ToolDef{
+		{Name: "read", Parameters: map[string]any{"required": []any{"file_path"}}},
+		{Name: "pwsh", Parameters: map[string]any{"required": []string{"description", "command"}}},
+		{Name: "list_agents", Parameters: map[string]any{}},
+	}
+	rem := ThreadedToolsReminderFor(defs)
+	if !strings.Contains(rem, "Required args: read(file_path), pwsh(description,command)") || strings.Contains(rem, "list_agents(") {
+		t.Fatalf("unexpected ThreadedToolsReminderFor: %q", rem)
+	}
+	missPrompt := MissingRequiredArgsPrompt([]ParsedToolCall{{Name: "read", Arguments: map[string]any{"path": "a.txt"}}}, defs)
+	if !strings.Contains(missPrompt, "read: missing file_path (required: file_path)") {
+		t.Fatalf("unexpected MissingRequiredArgsPrompt: %q", missPrompt)
+	}
+	if got := MissingRequiredArgsPrompt([]ParsedToolCall{{Name: "read", Arguments: map[string]any{"file_path": "a.txt"}}}, defs); got != "" {
+		t.Fatalf("expected empty MissingRequiredArgsPrompt when satisfied, got %q", got)
+	}
 }
 
 func TestAdapterEndToEndAndFailover(t *testing.T) {

@@ -148,7 +148,7 @@ const INTERNAL_TOOLS = [
  */
 const CANNED_FALLBACK_PATTERNS = [
   // English fallback errors (error phrase + retry prompt)
-  /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:something went wrong(?:\s+while\s+(?:processing|generating)\s+(?:your\s+request|a\s+response))?|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:a\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?[.!?]?$/i,
+  /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:something went wrong(?:\s+while\s+(?:processing|generating)\s+(?:your\s+request|(?:a|the)\s+response))?|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:(?:a|the)\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?[.!?]?$/i,
   // Chinese fallback errors (error phrase + retry prompt)
   /^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|(?:出现|出現|发生|發生|遇到)(?:了)?(?:一[些点點]|一个|一個|未知|内部|內部)?)(?:小)?(?:问题|問題|故障|异常|異常|错误|錯誤)|(?:系统|系統|服务器|伺服器|服务|服務)?(?:出错|出錯)了?|(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))(?:(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:失败|失敗))|(?:暂时|暫時)?(?:无法|無法)(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))|(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務)(?:暂时|暫時)?(?:内部|內部)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤))[，,。！!.\s]*(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?[。！!.?？]?$/,
 ]
@@ -182,6 +182,59 @@ function mayBeEnvelope(text) {
 
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
 const THREADED_TOOLS_REMINDER = 'To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.'
+
+function requiredParamsOf(tool) {
+  const req = tool?.parameters?.required
+  if (!Array.isArray(req)) return []
+  return req.filter((name) => typeof name === 'string' && name.length > 0)
+}
+
+/** Threaded reminder with compact required-argument signatures to prevent long-context schema drift. */
+function threadedToolsReminder(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return THREADED_TOOLS_REMINDER
+  const sigs = []
+  for (const tool of tools) {
+    const req = requiredParamsOf(tool)
+    if (tool?.name && req.length > 0) sigs.push(`${tool.name}(${req.join(',')})`)
+  }
+  return sigs.length === 0 ? THREADED_TOOLS_REMINDER : `${THREADED_TOOLS_REMINDER}\nRequired args: ${sigs.join(', ')}`
+}
+
+/** Summarize any parsed tool calls missing required schema properties, or '' if all satisfy them. */
+function missingRequiredArgs(calls, tools) {
+  if (!Array.isArray(calls) || calls.length === 0 || !Array.isArray(tools) || tools.length === 0) return ''
+  const reqMap = new Map()
+  for (const tool of tools) {
+    const req = requiredParamsOf(tool)
+    if (tool?.name && req.length > 0) reqMap.set(tool.name, req)
+  }
+  if (reqMap.size === 0) return ''
+  const seen = new Set()
+  const issues = []
+  for (const call of calls) {
+    const req = reqMap.get(call.name)
+    if (!req) continue
+    let obj
+    try {
+      obj = JSON.parse(call.arguments)
+    } catch {
+      continue
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue
+    const missing = req.filter((key) => obj[key] === undefined || obj[key] === null)
+    if (missing.length === 0) continue
+    const entry = `${call.name}: missing ${missing.join(', ')} (required: ${req.join(', ')})`
+    if (!seen.has(entry)) {
+      seen.add(entry)
+      issues.push(entry)
+    }
+  }
+  return issues.join('; ')
+}
+
+function missingArgsRetryPrompt(summary) {
+  return `Your previous tool_calls omitted required argument(s): ${summary}. Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object using the exact required property names.`
+}
 
 /**
  * Concise host-environment alignment sent once at the tail of `head` for non-auxiliary turns.
@@ -538,7 +591,7 @@ function freshToolBlocks(results, toolNames = new Map()) {
  * @param {boolean} [hasTools] - whether tools are offered on this turn.
  * @returns {string} the prompt body.
  */
-function promptOf(messages, head, threaded, hasTools = false) {
+function promptOf(messages, head, threaded, tools = false) {
   const fresh = freshOf(messages)
   const rest = fresh.filter((message) => message.role !== 'system' && message.role !== 'tool' && !isDeveloperMessage(message))
   const results = fresh.filter((message) => message.role === 'tool')
@@ -549,7 +602,8 @@ function promptOf(messages, head, threaded, hasTools = false) {
   if (threaded) {
     const parts = [...toolBlocks, ...current === '' ? [] : [current]]
     const body = parts.join('\n\n')
-    return hasTools ? `${THREADED_TOOLS_REMINDER}\n\n${body}` : body
+    const hasTools = Array.isArray(tools) ? tools.length > 0 : Boolean(tools)
+    return hasTools ? `${threadedToolsReminder(Array.isArray(tools) ? tools : undefined)}\n\n${body}` : body
   }
   const lines = replayLines(messages)
   const sections = []
@@ -1904,7 +1958,7 @@ export class GeminiWebAdapter {
       if (threaded && pendingThreadedPrompt !== undefined) {
         raw = pendingThreadedPrompt
       } else {
-        raw = promptOf(options.messages, head, threaded, hasTools)
+        raw = promptOf(options.messages, head, threaded, offeredTools)
         if (!threaded && internalExchanges.length > 0) {
           raw = `${raw}\n\n${formatInternalExchanges(internalExchanges, false)}`
         }
@@ -1986,6 +2040,7 @@ export class GeminiWebAdapter {
       let internalLimitWarned = false
       let malformedRetried = false
       let invalidUrlRetried = false
+      let missingArgsRetried = false
       for (;;) {
         let turn
         try {
@@ -2143,6 +2198,28 @@ export class GeminiWebAdapter {
           holding = true
           continue
         }
+        const missingArgsSummary = roundStreamedText.length === 0
+          && !hasMedia
+          && hasTools
+          && turnCalls !== undefined
+          && !missingArgsRetried
+          && turn.conv
+          && turn.resp
+          ? missingRequiredArgs(turnCalls, offeredTools)
+          : ''
+        if (missingArgsSummary !== '') {
+          missingArgsRetried = true
+          this.options.log?.(`retrying tool_calls with missing required args once (${missingArgsSummary})`)
+          thread = { conv: turn.conv, resp: turn.resp }
+          threaded = true
+          pendingThreadedPrompt = missingArgsRetryPrompt(missingArgsSummary)
+          images = []
+          uploadedFor = undefined
+          emittedRawLen = 0
+          emittedRawPrefix = ''
+          holding = true
+          continue
+        }
         if (internalTools.length === 0 || turnCalls === undefined) return turn
         const internalCalls = turnCalls.filter((call) => internalToolNames.has(call.name))
         if (internalCalls.length === 0) return turn
@@ -2163,7 +2240,7 @@ export class GeminiWebAdapter {
           if (turn.conv && turn.resp) {
             thread = { conv: turn.conv, resp: turn.resp }
             threaded = true
-            pendingThreadedPrompt = `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(limitExchanges, true)}`
+            pendingThreadedPrompt = `${threadedToolsReminder(offeredTools)}\n\n${formatInternalExchanges(limitExchanges, true)}`
             images = []
             uploadedFor = undefined
           } else {
@@ -2305,7 +2382,7 @@ export class GeminiWebAdapter {
         } else if (turn.conv && turn.resp) {
           thread = { conv: turn.conv, resp: turn.resp }
           threaded = true
-          pendingThreadedPrompt = `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(roundExchanges, true)}`
+          pendingThreadedPrompt = `${threadedToolsReminder(offeredTools)}\n\n${formatInternalExchanges(roundExchanges, true)}`
           images = newFiles
           uploadedFor = undefined
         } else {
@@ -2334,6 +2411,7 @@ export class GeminiWebAdapter {
         threadReset = false
         malformedRetried = false
         invalidUrlRetried = false
+        missingArgsRetried = false
       }
     }
 

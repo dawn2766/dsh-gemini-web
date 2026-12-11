@@ -193,7 +193,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			respID = activeThread.Resp
 			freshText, atts := formatFreshMessages(nonSys)
 			if len(tools) > 0 {
-				promptText = ThreadedToolsReminder + "\n\n" + freshText
+				promptText = ThreadedToolsReminderFor(tools) + "\n\n" + freshText
 			} else {
 				promptText = freshText
 			}
@@ -431,6 +431,10 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				}
 			} else if hasCalls && HasInvalidURLPlaceholder(parsedCalls) && !strings.Contains(promptText, "[invalid URL]") {
 				retryPrompt = InvalidURLRetryPrompt
+			} else if hasCalls {
+				if p := MissingRequiredArgsPrompt(parsedCalls, tools); p != "" {
+					retryPrompt = p
+				}
 			}
 			if retryPrompt != "" {
 				if retryRes, rerr := a.Client.StreamGenerate(ctx, StreamGenerateRequest{

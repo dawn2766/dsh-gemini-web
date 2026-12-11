@@ -404,3 +404,86 @@ func HasInvalidURLPlaceholder(calls []ParsedToolCall) bool {
 	}
 	return false
 }
+
+func requiredParamsOf(params map[string]any) []string {
+	if params == nil {
+		return nil
+	}
+	switch raw := params["required"].(type) {
+	case []string:
+		out := make([]string, 0, len(raw))
+		for _, s := range raw {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// ThreadedToolsReminderFor returns ThreadedToolsReminder plus compact required-argument signatures.
+func ThreadedToolsReminderFor(tools []ToolDef) string {
+	var sigs []string
+	for _, t := range tools {
+		if req := requiredParamsOf(t.Parameters); t.Name != "" && len(req) > 0 {
+			sigs = append(sigs, t.Name+"("+strings.Join(req, ",")+")")
+		}
+	}
+	if len(sigs) == 0 {
+		return ThreadedToolsReminder
+	}
+	return ThreadedToolsReminder + "\nRequired args: " + strings.Join(sigs, ", ")
+}
+
+// MissingRequiredArgsPrompt returns a one-shot corrective prompt if any parsed tool call
+// omits a required parameter from tools, or "" when all required parameters are present.
+func MissingRequiredArgsPrompt(calls []ParsedToolCall, tools []ToolDef) string {
+	if len(calls) == 0 || len(tools) == 0 {
+		return ""
+	}
+	reqMap := make(map[string][]string, len(tools))
+	for _, t := range tools {
+		if req := requiredParamsOf(t.Parameters); t.Name != "" && len(req) > 0 {
+			reqMap[t.Name] = req
+		}
+	}
+	if len(reqMap) == 0 {
+		return ""
+	}
+	seen := make(map[string]bool)
+	var issues []string
+	for _, c := range calls {
+		req := reqMap[c.Name]
+		if len(req) == 0 {
+			continue
+		}
+		var missing []string
+		for _, k := range req {
+			if v, ok := c.Arguments[k]; !ok || v == nil {
+				missing = append(missing, k)
+			}
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		entry := c.Name + ": missing " + strings.Join(missing, ", ") + " (required: " + strings.Join(req, ", ") + ")"
+		if !seen[entry] {
+			seen[entry] = true
+			issues = append(issues, entry)
+		}
+	}
+	if len(issues) == 0 {
+		return ""
+	}
+	return `Your previous tool_calls omitted required argument(s): ` + strings.Join(issues, "; ") + `. Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object using the exact required property names.`
+}

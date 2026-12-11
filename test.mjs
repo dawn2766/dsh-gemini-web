@@ -276,6 +276,7 @@ await check('localized Chinese and English fallback errors are retried instead o
     '请求失败，请稍后重试。',
     '无法生成回复，请稍后重试。',
     'Something went wrong. Please try again later.',
+    'Something went wrong while generating the response. Please try again.',
     'Sorry, something went wrong. Please try your request again.',
     'An unexpected error occurred. Please try again.',
     'There was an error generating a response. Please try again later.',
@@ -1177,6 +1178,60 @@ await check('a malformed tool_calls envelope retries once with corrective feedba
     () => framesOf([[frameWith(truncated)], [frameWith(truncated)]], { tools: [{ name: 'edit' }] }),
     (error) => error.code === CODES.MALFORMED && error.retryable === true,
   )
+})
+
+await check('threaded turns include compact required-arg signatures and missing required args trigger one corrective retry', async () => {
+  const tools = [
+    { name: 'read', parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } },
+    { name: 'pwsh', parameters: { type: 'object', properties: { description: { type: 'string' }, command: { type: 'string' } }, required: ['description', 'command'] } },
+    { name: 'list_agents', parameters: { type: 'object', properties: {} } },
+  ]
+  const prompts = []
+  const logs = []
+  let turnIdx = 0
+  const replies = [
+    'First answer long enough to establish thread cleanly without holding back.',
+    '{"tool_calls":[{"name":"read","arguments":{"path":"README.md"}}]}',
+    '{"tool_calls":[{"name":"read","arguments":{"file_path":"README.md"}}]}',
+  ]
+  const site = {
+    streamTurn: async (_session, payload) => {
+      prompts.push(String(payload?.inner?.[0]?.[0] ?? ''))
+      const text = replies[turnIdx++]
+      return { text, steps: [], conv: 'c-args', resp: `r-${turnIdx}`, media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {},
+      invalidate() {},
+      rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    log: (msg) => logs.push(msg),
+  })
+  const history = [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', tools, messages: history })) {}
+  history.push(
+    { role: 'assistant', content: [{ type: 'text', text: replies[0] }] },
+    { role: 'user', content: [{ type: 'text', text: 'read readme' }] },
+  )
+  const second = []
+  for await (const c of adapter.generate({ model: 'gemini-neon', tools, messages: history })) {
+    second.push(c)
+  }
+  assert.equal(prompts.length, 3)
+  assert.ok(prompts[1].includes('Required args: read(file_path), pwsh(description,command)'), 'threaded reminder lists required args')
+  assert.ok(!prompts[1].includes('list_agents('), 'tools without required args are omitted from reminder')
+  assert.ok(prompts[2].includes('read: missing file_path (required: file_path)'), 'corrective retry names missing required arg')
+  assert.ok(logs.some((line) => line.includes('retrying tool_calls with missing required args once')), 'diagnostic log emitted')
+  const call = second.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.ok(call !== undefined, 'recovered tool call emitted')
+  assert.deepEqual(JSON.parse(call.block.arguments), { file_path: 'README.md' })
 })
 
 await check('upstream 1097 resets only the dead thread without discarding the car', async () => {
