@@ -75,6 +75,8 @@ var (
 	bardErrorInfoRE = regexp.MustCompile(`BardErrorInfo[^\[]*\[(\d+)[^"]*"([^"]+)"`)
 )
 
+const maxFrameBytes = 16 * 1024 * 1024
+
 // FrameScanner incrementally extracts top-level balanced JSON arrays from
 // Gemini-Web's StreamGenerate response stream (ignoring unreliable length prefixes).
 type FrameScanner struct {
@@ -102,6 +104,14 @@ func (s *FrameScanner) Push(chunk string) [][]any {
 			continue
 		}
 
+		if s.buf.Len() >= maxFrameBytes {
+			s.buf.Reset()
+			s.active = false
+			s.depth = 0
+			s.inString = false
+			s.escaped = false
+			continue
+		}
 		s.buf.WriteByte(c)
 		if s.inString {
 			if s.escaped {

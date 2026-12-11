@@ -149,6 +149,10 @@ export async function readLocalMediaFileDetailed(entry, signal) {
       return { ok: false, error: `size (${formatBytes(info.size)}) exceeds ${formatBytes(MAX_UPLOAD_FILE_BYTES)} limit` }
     }
     const buf = await readFile(entry.path, signal === undefined ? undefined : { signal })
+    if (buf.byteLength === 0) return { ok: false, error: 'file is empty' }
+    if (buf.byteLength > MAX_UPLOAD_FILE_BYTES) {
+      return { ok: false, error: `size (${formatBytes(buf.byteLength)}) exceeds ${formatBytes(MAX_UPLOAD_FILE_BYTES)} limit` }
+    }
     return {
       ok: true,
       file: {
@@ -259,9 +263,9 @@ export function workingDirectoryOf(system, messages, fallbackDir) {
   if (Array.isArray(messages)) {
     for (let i = messages.length - 1; i >= 0; i--) {
       const message = messages[i]
-      if (message?.role === 'assistant') continue
+      if (message?.role !== 'user') continue
       const text = messageText(message)
-      const isReminder = message?.role === 'user' && text.trimStart().startsWith('<system-reminder>')
+      const isReminder = text.trimStart().startsWith('<system-reminder>')
       const patterns = isReminder ? [RE_CHANGE_CWD, RE_SYSTEM_CWD] : [RE_CHANGE_CWD]
       const found = lastCwdIn(text, patterns)
       if (found !== undefined) return { cwd: found, isWorkspace: true }

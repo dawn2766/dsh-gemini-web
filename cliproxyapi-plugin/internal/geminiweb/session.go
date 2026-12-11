@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -64,6 +65,7 @@ type SessionSnapshot struct {
 // SessionManager owns login cookies, car selection, cooldowns, and single-flight builds.
 type SessionManager struct {
 	mu            sync.Mutex
+	saveMu        sync.Mutex
 	client        *SiteClient
 	cfg           AccountConfig
 	snapshotPath  string
@@ -130,17 +132,25 @@ func (m *SessionManager) Get(ctx context.Context) (*SessionSnapshot, error) {
 	// never aborts concurrent waiters joining the same single-flight build,
 	// while bounding total build duration to avoid leaked goroutines.
 	go func() {
+		var sess *SessionSnapshot
+		var err error
+		defer func() {
+			if rec := recover(); rec != nil {
+				sess = nil
+				err = &Error{Code: CodeServer, Message: fmt.Sprintf("session build panic: %v", rec)}
+			}
+			m.mu.Lock()
+			flight.sess = sess
+			flight.err = err
+			close(flight.done)
+			if m.inFlight == flight {
+				m.inFlight = nil
+			}
+			m.mu.Unlock()
+		}()
 		buildCtx, buildCancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 		defer buildCancel()
-		sess, err := m.buildSession(buildCtx, gen)
-		m.mu.Lock()
-		flight.sess = sess
-		flight.err = err
-		close(flight.done)
-		if m.inFlight == flight {
-			m.inFlight = nil
-		}
-		m.mu.Unlock()
+		sess, err = m.buildSession(buildCtx, gen)
 	}()
 
 	select {
@@ -160,11 +170,27 @@ func (m *SessionManager) UpdateCookies(carID string, cookies []string) {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.session != nil && m.session.CarID == carID {
+	var snap *SessionSnapshot
+	if m.session != nil && m.session.CarID == carID && !cookiesEqual(m.session.Cookies, cookies) {
 		m.session.Cookies = append([]string(nil), cookies...)
-		m.saveSnapshotLocked()
+		snap = cloneSnapshot(m.session)
 	}
+	m.mu.Unlock()
+	if snap != nil {
+		m.saveSnapshot(snap)
+	}
+}
+
+func cookiesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Invalidate drops the current session; if dropAuth is true, login cookies are also discarded.
@@ -442,13 +468,22 @@ func (m *SessionManager) loadSnapshotLocked() {
 }
 
 func (m *SessionManager) saveSnapshotLocked() {
-	if strings.TrimSpace(m.snapshotPath) == "" || m.session == nil {
+	if m.session == nil {
 		return
 	}
-	raw, err := json.MarshalIndent(m.session, "", "  ")
+	m.saveSnapshot(cloneSnapshot(m.session))
+}
+
+func (m *SessionManager) saveSnapshot(snap *SessionSnapshot) {
+	if strings.TrimSpace(m.snapshotPath) == "" || snap == nil {
+		return
+	}
+	raw, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return
 	}
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
 	_ = os.MkdirAll(filepath.Dir(m.snapshotPath), 0o700)
 	tmpPath := m.snapshotPath + ".tmp"
 	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {

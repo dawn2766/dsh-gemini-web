@@ -57,6 +57,7 @@ import "C"
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"unsafe"
@@ -87,7 +88,13 @@ func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_a
 }
 
 //export cliproxyPluginCall
-func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t, response *C.cliproxy_buffer) C.int {
+func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t, response *C.cliproxy_buffer) (rc C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			writeResponse(response, abiErrorEnvelope("panic", fmt.Sprintf("plugin panic: %v", r), http.StatusInternalServerError, false))
+			rc = 0
+		}
+	}()
 	if response != nil {
 		response.ptr = nil
 		response.len = 0

@@ -255,6 +255,9 @@ type SiteClient struct {
 // NewSiteClient creates a SiteClient with an optional proxy URL.
 func NewSiteClient(proxyURL string) (*SiteClient, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
 	if strings.TrimSpace(proxyURL) != "" {
 		u, err := url.Parse(strings.TrimSpace(proxyURL))
 		if err != nil {
@@ -296,7 +299,7 @@ func (c *SiteClient) doWithRetry(ctx context.Context, buildReq func(context.Cont
 				_ = resp.Body.Close()
 				cancel()
 				lastErr = &Error{Code: CodeServer, HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("HTTP %d", resp.StatusCode), Retryable: true}
-				if !sleepCtx(ctx, time.Duration(attempt+1)*300*time.Millisecond) {
+				if !sleepCtx(ctx, jitteredDelay(time.Duration(attempt+1)*300*time.Millisecond)) {
 					return nil, ctx.Err()
 				}
 				continue
@@ -315,12 +318,32 @@ func (c *SiteClient) doWithRetry(ctx context.Context, buildReq func(context.Cont
 		}
 		lastErr = &Error{Code: code, Message: err.Error(), Retryable: true, Cause: err}
 		if attempt+1 < tries {
-			if !sleepCtx(ctx, time.Duration(attempt+1)*300*time.Millisecond) {
+			if !sleepCtx(ctx, jitteredDelay(time.Duration(attempt+1)*300*time.Millisecond)) {
 				return nil, ctx.Err()
 			}
 		}
 	}
 	return nil, lastErr
+}
+
+func jitteredDelay(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	// ±20% jitter using crypto-backed randomReqID to avoid retry thundering herds.
+	factor := 0.8 + float64(randomReqID()%401)/1000.0
+	return time.Duration(float64(base) * factor)
+}
+
+func readBoundedBody(ctx context.Context, r io.Reader, limit int64, what string) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &Error{Code: CodeTransport, Message: fmt.Sprintf("%s body read failed: %v", what, err), Retryable: true, Cause: err}
+	}
+	return body, nil
 }
 
 type cancelReadCloser struct {
@@ -372,7 +395,10 @@ func (c *SiteClient) Login(ctx context.Context, base, userToken, password string
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	body, rerr := readBoundedBody(ctx, resp.Body, 256*1024, "login")
+	if rerr != nil {
+		return nil, rerr
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, classifyHTTPError(resp.StatusCode, string(body), "login", false, false)
 	}
@@ -417,8 +443,11 @@ func (c *SiteClient) ListCars(ctx context.Context, base string, cookies []string
 		if err != nil {
 			return nil, err
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		body, rerr := readBoundedBody(ctx, resp.Body, 2*1024*1024, "car list")
 		_ = resp.Body.Close()
+		if rerr != nil {
+			return nil, rerr
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, classifyHTTPError(resp.StatusCode, string(body), "car list", false, false)
 		}
@@ -482,7 +511,10 @@ func (c *SiteClient) EnterCar(ctx context.Context, base string, cookies []string
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	body, rerr := readBoundedBody(ctx, resp.Body, 256*1024, "enter car")
+	if rerr != nil {
+		return nil, rerr
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, classifyHTTPError(resp.StatusCode, string(body), "enter car", false, false)
 	}
@@ -640,7 +672,10 @@ func (c *SiteClient) UploadMedia(ctx context.Context, base string, cookies []str
 		return UploadedAttachment{}, err
 	}
 	defer resp2.Body.Close()
-	body2, _ := io.ReadAll(io.LimitReader(resp2.Body, 64*1024))
+	body2, rerr := readBoundedBody(ctx, resp2.Body, 64*1024, "upload finalize")
+	if rerr != nil {
+		return UploadedAttachment{}, rerr
+	}
 	if resp2.StatusCode < 200 || resp2.StatusCode >= 300 {
 		return UploadedAttachment{}, classifyHTTPError(resp2.StatusCode, string(body2), "upload finalize", false, false)
 	}
@@ -837,8 +872,10 @@ func (c *SiteClient) StreamGenerate(ctx context.Context, req StreamGenerateReque
 
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)
 	buf := make([]byte, 16*1024)
+	stallTimer := time.AfterFunc(StallTimeout, cancelStream)
+	defer stallTimer.Stop()
 	for {
-		stallTimer := time.AfterFunc(StallTimeout, cancelStream)
+		stallTimer.Reset(StallTimeout)
 		n, rerr := reader.Read(buf)
 		stallTimer.Stop()
 		if n > 0 {

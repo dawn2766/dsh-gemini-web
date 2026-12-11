@@ -203,6 +203,49 @@ function abortErrorOf(signal, fallback) {
   return signal?.reason ?? fallback ?? new DOMException('The operation was aborted.', 'AbortError')
 }
 
+/** Extract underlying transport cause (e.g. ECONNRESET / UND_ERR_SOCKET) when fetch collapses it to "fetch failed". */
+function causeDetail(error) {
+  const msg = error?.message ?? 'unknown'
+  const cause = error?.cause
+  const detail = cause?.code ?? cause?.message
+  return detail && !msg.includes(String(detail)) ? `${msg} (${detail})` : msg
+}
+
+/** Read a non-streaming response body as UTF-8 text with an idle timeout and abort handling. */
+async function readTextWithTimeout(response, what, signal, timeoutMs = BODY_READ_IDLE_MS) {
+  if (signal?.aborted) throw abortErrorOf(signal)
+  if (response.body === null || typeof response.body?.getReader !== 'function') {
+    return response.text()
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  let idle = false
+  const onAbort = () => { void reader.cancel().catch(() => {}) }
+  signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    for (;;) {
+      const timer = setTimeout(() => { idle = true; void reader.cancel().catch(() => {}) }, timeoutMs)
+      let outcome
+      try { outcome = await reader.read() } finally { clearTimeout(timer) }
+      if (signal?.aborted) throw abortErrorOf(signal)
+      if (idle) throw new GeminiWebError(`${what} body read stalled for ${timeoutMs}ms`, CODES.TIMEOUT, { retryable: true })
+      if (outcome.done) break
+      text += decoder.decode(outcome.value, { stream: true })
+    }
+    text += decoder.decode()
+    return text
+  } catch (error) {
+    if (error instanceof GeminiWebError) throw error
+    if (signal?.aborted) throw abortErrorOf(signal, error)
+    if (idle) throw new GeminiWebError(`${what} body read stalled for ${timeoutMs}ms`, CODES.TIMEOUT, { retryable: true })
+    throw new GeminiWebError(`${what} body read failed: ${causeDetail(error)}`, CODES.TRANSPORT, { cause: error, retryable: true })
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+    reader.releaseLock?.()
+  }
+}
+
 function sleep(ms, signal) {
   if (signal?.aborted) return Promise.reject(abortErrorOf(signal))
   return new Promise((resolve, reject) => {
@@ -274,14 +317,17 @@ export async function request(url, init = {}, options = {}) {
       if (init.signal?.aborted) throw abortErrorOf(init.signal, error)
       const timedOut = controller.signal.aborted
       last = new GeminiWebError(
-        timedOut ? `site timed out after ${timeoutMs}ms` : `site unreachable: ${error?.message ?? 'unknown'}`,
+        timedOut ? `site timed out after ${timeoutMs}ms` : `site unreachable: ${causeDetail(error)}`,
         timedOut ? CODES.TIMEOUT : CODES.TRANSPORT,
         { cause: error, retryable: true },
       )
     } finally {
       clearTimeout(timer)
     }
-    if (attempt < tries - 1) await sleep(300 * (attempt + 1), init.signal)
+    if (attempt < tries - 1) {
+      const delay = Math.round(300 * (attempt + 1) * (0.8 + Math.random() * 0.4))
+      await sleep(delay, init.signal)
+    }
   }
   throw last
 }
@@ -315,8 +361,8 @@ const cookieHeader = (cookies) => cookies.join('; ')
  * @param {string} what - what was being read, for the message.
  * @returns {Promise<any>} the parsed body.
  */
-async function jsonOf(response, what) {
-  const body = await response.text()
+async function jsonOf(response, what, signal) {
+  const body = await readTextWithTimeout(response, what, signal)
   if (!response.ok) throw classifyHttpError(response.status, body, what)
   try {
     return JSON.parse(body)
@@ -341,7 +387,7 @@ export async function login(base, account, signal, options) {
     headers: { 'content-type': 'application/json', 'user-agent': UA },
     body: JSON.stringify({ userToken: account.userToken, password: account.password }),
   }, requestOptions(options))
-  const body = await jsonOf(response, 'login')
+  const body = await jsonOf(response, 'login', signal)
   // The site answers 200 with a code for a wrong password, so a status check
   // alone would report success and then fail on the first RPC.
   if (body?.code !== 1) throw new GeminiWebError(`login rejected: ${body?.msg ?? 'no reason given'}`, CODES.AUTH)
@@ -393,7 +439,7 @@ export async function getProfile(base, cookies, signal, options) {
     signal,
     headers: { 'user-agent': UA, cookie: cookieHeader(cookies) },
   }, requestOptions(options))
-  const body = await jsonOf(response, 'profile')
+  const body = await jsonOf(response, 'profile', signal)
   if (body?.code !== undefined && body.code !== 1 && body.code !== 200) {
     const detail = String(body?.msg ?? body?.message ?? '')
     if (isAuthPayload(body.code, detail)) {
@@ -424,7 +470,7 @@ export async function listCars(base, cookies, signal, options) {
       headers: { 'content-type': 'application/json', 'user-agent': UA, cookie: cookieHeader(cookies) },
       body: JSON.stringify({ page, size: pageSize }),
     }, reqOpts)
-    const body = await jsonOf(response, 'car list')
+    const body = await jsonOf(response, 'car list', signal)
     const list = Array.isArray(body?.data?.list) ? body.data.list : []
     if (list.length === 0 && body?.code !== undefined && body.code !== 1 && body.code !== 200) {
       const detail = String(body?.msg ?? body?.message ?? '')
@@ -488,7 +534,7 @@ export async function enterCar(base, cookies, carId, carType, signal, options) {
     { signal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
     requestOptions(options),
   )
-  const body = await jsonOf(response, `enter car ${carId}`)
+  const body = await jsonOf(response, `enter car ${carId}`, signal)
   // Success answers {"code":1,"data":"/app"}; a refusal answers code 0 with a
   // reason, and that reason is the only thing that says which car to avoid.
   if (body?.code !== 1) {
@@ -536,11 +582,14 @@ export async function pageTokens(base, cookies, signal, options) {
     const decoder = new TextDecoder()
     let windowBuf = ''
     let idle = false
+    const onAbort = () => { void reader.cancel().catch(() => {}) }
+    signal?.addEventListener('abort', onAbort, { once: true })
     try {
       for (;;) {
         const timer = setTimeout(() => { idle = true; void reader.cancel().catch(() => {}) }, BODY_READ_IDLE_MS)
         let outcome
         try { outcome = await reader.read() } finally { clearTimeout(timer) }
+        if (signal?.aborted) throw abortErrorOf(signal)
         if (idle) throw new GeminiWebError(`app shell read stalled for ${BODY_READ_IDLE_MS}ms`, CODES.TIMEOUT, { retryable: true })
         const { done, value } = outcome
         if (done) break
@@ -553,7 +602,13 @@ export async function pageTokens(base, cookies, signal, options) {
         if (windowBuf.length > 512) windowBuf = windowBuf.slice(-512)
       }
       if (!tokens.at || !tokens.fsid || !tokens.bl) scanTokens(windowBuf + decoder.decode())
+    } catch (error) {
+      if (error instanceof GeminiWebError) throw error
+      if (signal?.aborted) throw abortErrorOf(signal, error)
+      if (idle) throw new GeminiWebError(`app shell read stalled for ${BODY_READ_IDLE_MS}ms`, CODES.TIMEOUT, { retryable: true })
+      throw new GeminiWebError(`app shell read failed: ${causeDetail(error)}`, CODES.TRANSPORT, { cause: error, retryable: true })
     } finally {
+      signal?.removeEventListener('abort', onAbort)
       reader.releaseLock?.()
     }
   } else {
@@ -619,7 +674,7 @@ export async function uploadImage(base, cookies, image, signal, fetchImpl) {
     },
     body: image.data,
   }, { ...reqOpts, tries: 2, timeoutMs: uploadTimeoutMs })
-  const blob = (await done.text()).trim()
+  const blob = (await readTextWithTimeout(done, 'image upload', signal)).trim()
   if (!done.ok) throw classifyHttpError(done.status, blob, 'image upload')
   if (!blob.startsWith('/')) {
     throw new GeminiWebError(`image upload failed (HTTP ${done.status}): ${blob.slice(0, 160)}`, CODES.SERVER)
@@ -917,7 +972,7 @@ async function pollPendingTurn(session, { conv, resp, language }, signal, option
       await response.body?.cancel?.().catch(() => {})
       throw new GeminiWebError('hNvQHb returned HTML instead of RPC response (session may have expired)', CODES.AUTH)
     }
-    const raw = await response.text()
+    const raw = await readTextWithTimeout(response, 'hNvQHb', signal)
     let parsed
     let rpcError
     const scan = createFrameScanner((frame) => {
@@ -997,7 +1052,7 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
     body,
   }, { tries: 1, timeoutMs: headerTimeoutMs, returnServerError: true, ...fetchImpl ? { fetch: fetchImpl } : {} })
   if (!response.ok) {
-    const body = await response.text().catch(() => '')
+    const body = await readTextWithTimeout(response, 'StreamGenerate', signal).catch(() => '')
     throw classifyHttpError(response.status, body, 'StreamGenerate', { checkFilter: true, checkOverflow: true })
   }
   const rawType = String(response.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase()
@@ -1114,9 +1169,10 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
     if (idle) throw new GeminiWebError(`upstream stream stalled for ${STALL_MS}ms`, CODES.TIMEOUT, { retryable: true })
     // A cancelled reader surfaces whatever the socket did; the turn is unusable
     // either way, so a reset leaves as a retryable transport failure.
-    throw new GeminiWebError(`stream broke: ${error?.message ?? 'unknown'}`, CODES.TRANSPORT, { cause: error, retryable: true })
+    throw new GeminiWebError(`stream broke: ${causeDetail(error)}`, CODES.TRANSPORT, { cause: error, retryable: true })
   } finally {
     signal?.removeEventListener('abort', onAbort)
+    reader.releaseLock?.()
   }
   if (signal?.aborted) throw abortErrorOf(signal)
   if (idle) throw new GeminiWebError(`upstream stream stalled for ${STALL_MS}ms`, CODES.TIMEOUT, { retryable: true })
@@ -1334,6 +1390,11 @@ async function readBoundedBytes(response, maxBytes, signal) {
       }
       chunks.push(value)
     }
+  } catch (error) {
+    if (error instanceof GeminiWebError) throw error
+    if (signal?.aborted) throw abortErrorOf(signal, error)
+    if (idle) throw new GeminiWebError(`media download stalled for ${BODY_READ_IDLE_MS}ms`, CODES.TIMEOUT, { retryable: true })
+    throw new GeminiWebError(`media download failed: ${causeDetail(error)}`, CODES.TRANSPORT, { cause: error, retryable: true })
   } finally {
     signal?.removeEventListener('abort', onAbort)
     reader.releaseLock?.()

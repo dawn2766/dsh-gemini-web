@@ -59,7 +59,7 @@ export class GeminiWebError extends Error {
   /**
    * @param {string} message - what failed, in words.
    * @param {string} code - a {@link CODES} value, or a `HTTP_<status>` code.
-   * @param {{ cause?: unknown, retryable?: boolean, refusedWords?: string[] }} [options] - failure detail.
+   * @param {{ cause?: unknown, retryable?: boolean, upstreamCode?: number, refusedWords?: string[] }} [options] - failure detail.
    */
   constructor(message, code, options = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause })

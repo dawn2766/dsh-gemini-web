@@ -279,11 +279,38 @@ export class SessionManager {
    */
   restoreSession(snapshot) {
     if (snapshot === undefined || this.current !== undefined) return false
+    if (typeof snapshot.at === 'number' && Date.now() - snapshot.at >= SESSION_TTL_MS) return false
     this.current = snapshot
     this.carId = snapshot.carId
     this.discardStored = false
     if (snapshot.carId !== undefined) this.rejectedCars.delete(snapshot.carId)
     return true
+  }
+
+  /** Read and validate that a complete account is configured. */
+  async _requireAccount() {
+    const account = await this.options.readAccount()
+    if (account === undefined
+      || account.base.length === 0
+      || account.userToken.length === 0
+      || account.password.length === 0) {
+      throw new GeminiWebError('no site account is configured; enter the site address, user name and password in Settings → Gemini-Web', CODES.CONFIG)
+    }
+    return account
+  }
+
+  /** Run an authenticated site call, retrying once via single-flight login on AUTH failure. */
+  async _withAuthRetry(account, signal, fn) {
+    let { cookies, fresh } = await this._authCookiesFor(account, signal)
+    try {
+      return await fn(cookies)
+    } catch (error) {
+      if (fresh || error?.code !== CODES.AUTH || signal?.aborted) throw error
+      this.authCookies = undefined
+      this.authAt = 0
+      cookies = await this._login(account, signal)
+      return fn(cookies)
+    }
   }
 
   /** Single-flight login shared across concurrent callers (e.g. listAvailableCars + getPlanInfo). */
@@ -350,26 +377,8 @@ export class SessionManager {
    * @returns {Promise<Array<{ carId: string, fiveHourRemaining: number | null, weeklyRemaining: number | null, cooldownUntil: number | null }>>}
    */
   async listAvailableCars(signal) {
-    const account = await this.options.readAccount()
-    if (account === undefined
-      || account.base.length === 0
-      || account.userToken.length === 0
-      || account.password.length === 0) {
-      throw new GeminiWebError('no site account is configured; enter the site address, user name and password in Settings → Gemini-Web', CODES.CONFIG)
-    }
-    let { cookies, fresh } = await this._authCookiesFor(account, signal)
-    let allCars
-    try {
-      allCars = await this.site.listCars(account.base, cookies, signal)
-    } catch (error) {
-      if (fresh || error?.code !== CODES.AUTH || signal?.aborted) throw error
-      this.authCookies = undefined
-      this.authAt = 0
-      cookies = await this.site.login(account.base, account, signal)
-      this.authCookies = cookies
-      this.authAt = Date.now()
-      allCars = await this.site.listCars(account.base, cookies, signal)
-    }
+    const account = await this._requireAccount()
+    const allCars = await this._withAuthRetry(account, signal, (cookies) => this.site.listCars(account.base, cookies, signal))
     this.deadCars()
     const now = Date.now()
     const pct = (meter) => {
@@ -396,31 +405,13 @@ export class SessionManager {
    * @returns {Promise<{ expireTime: string | null, active: boolean, isLongTerm: boolean, tier: 'Ultra' | 'Pro' | null } | null>}
    */
   async getPlanInfo(signal, { force = false } = {}) {
-    const account = await this.options.readAccount()
-    if (account === undefined
-      || account.base.length === 0
-      || account.userToken.length === 0
-      || account.password.length === 0) {
-      throw new GeminiWebError('no site account is configured; enter the site address, user name and password in Settings → Gemini-Web', CODES.CONFIG)
-    }
+    const account = await this._requireAccount()
     if (typeof this.site.getProfile !== 'function') return null
     const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
     if (!force && this.accountKey === key && this.plan !== undefined && Date.now() - this.planAt < PLAN_TTL_MS) {
       return this.plan
     }
-    let { cookies, fresh } = await this._authCookiesFor(account, signal)
-    let plan
-    try {
-      plan = await this.site.getProfile(account.base, cookies, signal, { tries: 2 })
-    } catch (error) {
-      if (fresh || error?.code !== CODES.AUTH || signal?.aborted) throw error
-      this.authCookies = undefined
-      this.authAt = 0
-      cookies = await this.site.login(account.base, account, signal)
-      this.authCookies = cookies
-      this.authAt = Date.now()
-      plan = await this.site.getProfile(account.base, cookies, signal, { tries: 2 })
-    }
+    const plan = await this._withAuthRetry(account, signal, (cookies) => this.site.getProfile(account.base, cookies, signal, { tries: 2 }))
     if (plan !== null) {
       this.plan = plan
       this.planAt = Date.now()
@@ -442,36 +433,15 @@ export class SessionManager {
     const target = typeof carId === 'string' ? carId.trim() : ''
     if (target.length === 0) throw new GeminiWebError('carId is required', CODES.CONFIG)
     if (this.live && this.current?.carId === target) return /** @type {Snapshot} */ (this.current)
-    const account = await this.options.readAccount()
-    if (account === undefined
-      || account.base.length === 0
-      || account.userToken.length === 0
-      || account.password.length === 0) {
-      throw new GeminiWebError('no site account is configured; enter the site address, user name and password in Settings → Gemini-Web', CODES.CONFIG)
-    }
+    const account = await this._requireAccount()
     // Advance generation so an in-flight background rebuild cannot overwrite this explicit selection.
     const gen = ++this.generation
-    let { cookies, fresh } = await this._authCookiesFor(account, signal)
     const enterTarget = async (jar) => {
       const snapshot = await this.enter(account, jar, target, signal, gen)
       if (gen === this.generation) this.rejectedCars.delete(target)
       return snapshot
     }
-    try {
-      return await enterTarget(cookies)
-    } catch (error) {
-      if (fresh || error?.code !== CODES.AUTH || signal?.aborted) throw error
-      if (gen === this.generation) {
-        this.authCookies = undefined
-        this.authAt = 0
-      }
-      cookies = await this.site.login(account.base, account, signal)
-      if (gen === this.generation) {
-        this.authCookies = cookies
-        this.authAt = Date.now()
-      }
-      return enterTarget(cookies)
-    }
+    return this._withAuthRetry(account, signal, enterTarget)
   }
 
   /**
@@ -528,13 +498,7 @@ export class SessionManager {
    * @returns {Promise<Snapshot>} the session.
    */
   async build(force = false, signal, gen = this.generation) {
-    const account = await this.options.readAccount()
-    if (account === undefined
-      || account.base.length === 0
-      || account.userToken.length === 0
-      || account.password.length === 0) {
-      throw new GeminiWebError('no site account is configured; enter the site address, user name and password in Settings → Gemini-Web', CODES.CONFIG)
-    }
+    const account = await this._requireAccount()
     const hash = credHash(account.password)
     const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
     // A changed account, password, origin, or car type invalidates what is held.

@@ -1499,7 +1499,7 @@ async function attachmentsOf(messages, threaded, { readImage, readFile, readLoca
       return image === undefined ? undefined : { ...image, name: item.attachment?.name }
     }
     if (item.kind === 'file') {
-      const file = await readFile(item.attachment)
+      const file = await readFile(item.attachment, signal)
       return file === undefined ? undefined : { ...file, name: file.name ?? item.attachment?.name }
     }
     return readLocalFile(item.ref, signal, log)
@@ -1535,7 +1535,7 @@ async function resolveAttachMediaCall(call, { cwd, readLocalFile, signal, log })
   const truncated = cleaned.length > MAX_ATTACH_MEDIA_FILES
   const batch = cleaned.slice(0, MAX_ATTACH_MEDIA_FILES)
   const seen = new Set()
-  const files = []
+  const pending = []
   const errors = []
   for (const rawPath of batch) {
     const isWinAbs = /^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith('\\\\')
@@ -1561,21 +1561,24 @@ async function resolveAttachMediaCall(call, { cwd, readLocalFile, signal, log })
       }
       continue
     }
+    pending.push({ rawPath, resolved, name, mediaType })
+  }
+  const loaded = await mapLimit(pending, IO_CONCURRENCY, async ({ rawPath, resolved, name, mediaType }) => {
     if (typeof readLocalFile === 'function') {
-      const loaded = await readLocalFile({ path: resolved, name, mediaType }, signal, log)
-      if (loaded === undefined) {
-        errors.push(`"${rawPath}": could not read file`)
-      } else {
-        files.push({ ...loaded, name: loaded.name ?? name, path: resolved })
-      }
-    } else {
-      const outcome = await readLocalMediaFileDetailed({ path: resolved, name, mediaType }, signal)
-      if (!outcome.ok) {
-        errors.push(`"${rawPath}": ${outcome.error}`)
-      } else {
-        files.push({ ...outcome.file, path: resolved })
-      }
+      const file = await readLocalFile({ path: resolved, name, mediaType }, signal, log)
+      return file === undefined
+        ? { error: `"${rawPath}": could not read file` }
+        : { file: { ...file, name: file.name ?? name, path: resolved } }
     }
+    const outcome = await readLocalMediaFileDetailed({ path: resolved, name, mediaType }, signal)
+    return outcome.ok
+      ? { file: { ...outcome.file, path: resolved } }
+      : { error: `"${rawPath}": ${outcome.error}` }
+  })
+  const files = []
+  for (const item of loaded) {
+    if (item.error !== undefined) errors.push(item.error)
+    else if (item.file !== undefined) files.push(item.file)
   }
   const lines = []
   if (files.length > 0) {
@@ -1626,9 +1629,10 @@ export class GeminiWebAdapter {
   /**
    * The retry policy this route asks for.
    *
-   * The site's failures are mostly its own flakiness, so transport and server
-   * failures are worth repeating; quota and auth are not. Two retries is the
-   * measured ceiling: observed failures recovered on the first repetition.
+   * The site's failures are mostly its own flakiness or proxy-level outages
+   * (`site unreachable: fetch failed`), so transport and server failures get
+   * 20 outer retries with capped exponential backoff (~2.5 min window) while
+   * quota and auth fail fast.
    *
    * The backoff fields are **flat**, matching what the registry's own
    * `resolveRetryPolicy()` returns: it validates the nested `backoff` object a
@@ -1642,7 +1646,7 @@ export class GeminiWebAdapter {
   providerRetryPolicy(_provider) {
     return {
       mode: 'normal',
-      maxRetries: 10,
+      maxRetries: 20,
       retryableCodes: ['EMPTY_RESPONSE', 'MALFORMED_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
       initialDelayMs: 500,
       maxDelayMs: 10_000,
@@ -2051,12 +2055,35 @@ export class GeminiWebAdapter {
       }
     }
 
-    /** Whether an error is instance/car-scoped and recoverable by switching cars. */
+    /** Whether an error is instance/car-scoped and recoverable by switching cars.
+     *  CODES.TRANSPORT is site/network-scoped (e.g. proxy unreachable / fetch failed):
+     *  switching cars would needlessly poison healthy cars and destroy upstream threads.
+     */
     const isCarLevelError = (error) => (error?.code === CODES.SERVER && error?.retryable !== false)
       || error?.code === CODES.QUOTA
       || error?.code === CODES.RATE_LIMIT
       || error?.code === CODES.TIMEOUT
-      || error?.code === CODES.TRANSPORT
+
+    /** Abort-aware short sleep for transient transport jitter before same-car retry. */
+    const sleepBrief = (ms) => new Promise((resolve, reject) => {
+      if (turnSignal.aborted) { reject(turnSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')); return }
+      const timer = setTimeout(() => { turnSignal.removeEventListener('abort', onAbort); resolve() }, ms)
+      const onAbort = () => { clearTimeout(timer); reject(turnSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')) }
+      turnSignal.addEventListener('abort', onAbort, { once: true })
+    })
+
+    /** Advance into a threaded follow-up turn, resetting attachment replay and stream cursors. */
+    const continueThreaded = (turn, prompt, nextImages = []) => {
+      thread = { conv: turn.conv, resp: turn.resp }
+      threaded = true
+      pendingThreadedPrompt = prompt
+      images = nextImages
+      attachmentsFullReplay = false
+      uploadedFor = undefined
+      emittedRawLen = 0
+      emittedRawPrefix = ''
+      holding = true
+    }
 
     /**
      * Rebuild the session on a different car after a car-shaped failure.
@@ -2130,10 +2157,12 @@ export class GeminiWebAdapter {
             await resetThread()
             continue
           }
-          // 3. Fast transport blip: retry once on the same healthy car/thread.
+          // 3. Fast transport blip: brief jittered pause then retry once on the same healthy car/thread.
+          // Further TRANSPORT errors bubble to outer providerRetryPolicy (maxRetries: 20) without poisoning cars.
           // TIMEOUT already waited 45-120s, so skip same-car retry and switch directly.
           if (error?.code === CODES.TRANSPORT && !sameCarRetried) {
             sameCarRetried = true
+            await sleepBrief(Math.round(400 + Math.random() * 400))
             continue
           }
           // 4. Session/auth-scoped: heal expired login/session once.
@@ -2244,14 +2273,7 @@ export class GeminiWebAdapter {
           const raw = turn.text.trim()
           const preview = raw.length <= 240 ? raw : `${raw.slice(0, 120)} ... ${raw.slice(-120)}`
           this.options.log?.(`retrying malformed tool_calls envelope once (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
-          thread = { conv: turn.conv, resp: turn.resp }
-          threaded = true
-          pendingThreadedPrompt = turn.text.includes(INVALID_URL_TOKEN) ? INVALID_URL_RETRY_PROMPT : MALFORMED_ENVELOPE_RETRY_PROMPT
-          images = []
-          uploadedFor = undefined
-          emittedRawLen = 0
-          emittedRawPrefix = ''
-          holding = true
+          continueThreaded(turn, turn.text.includes(INVALID_URL_TOKEN) ? INVALID_URL_RETRY_PROMPT : MALFORMED_ENVELOPE_RETRY_PROMPT)
           continue
         }
         if (
@@ -2268,14 +2290,7 @@ export class GeminiWebAdapter {
           invalidUrlRetried = true
           const names = [...new Set(turnCalls.filter((call) => call.arguments.includes(INVALID_URL_TOKEN)).map((call) => call.name))].join(', ')
           this.options.log?.(`retrying tool_calls corrupted by upstream ${INVALID_URL_TOKEN} once (${names})`)
-          thread = { conv: turn.conv, resp: turn.resp }
-          threaded = true
-          pendingThreadedPrompt = INVALID_URL_RETRY_PROMPT
-          images = []
-          uploadedFor = undefined
-          emittedRawLen = 0
-          emittedRawPrefix = ''
-          holding = true
+          continueThreaded(turn, INVALID_URL_RETRY_PROMPT)
           continue
         }
         const missingArgsSummary = roundStreamedText.length === 0
@@ -2290,14 +2305,7 @@ export class GeminiWebAdapter {
         if (missingArgsSummary !== '') {
           missingArgsRetried = true
           this.options.log?.(`retrying tool_calls with missing required args once (${missingArgsSummary})`)
-          thread = { conv: turn.conv, resp: turn.resp }
-          threaded = true
-          pendingThreadedPrompt = missingArgsRetryPrompt(missingArgsSummary)
-          images = []
-          uploadedFor = undefined
-          emittedRawLen = 0
-          emittedRawPrefix = ''
-          holding = true
+          continueThreaded(turn, missingArgsRetryPrompt(missingArgsSummary))
           continue
         }
         if (internalTools.length === 0 || turnCalls === undefined) return turn
@@ -2318,17 +2326,14 @@ export class GeminiWebAdapter {
           }))
           internalExchanges.push(...limitExchanges)
           if (turn.conv && turn.resp) {
-            thread = { conv: turn.conv, resp: turn.resp }
-            threaded = true
-            pendingThreadedPrompt = `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(limitExchanges, true)}`
-            images = []
-            uploadedFor = undefined
+            continueThreaded(turn, `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(limitExchanges, true)}`)
           } else {
             thread = undefined
             threaded = false
             pendingThreadedPrompt = undefined
             uploadedFor = undefined
             images = await collectAttachments()
+            attachmentsFullReplay = true
           }
           if (roundStreamedText.length > 0) {
             committedText = streamedText
@@ -2431,8 +2436,10 @@ export class GeminiWebAdapter {
               } catch (error) {
                 if (turnSignal.aborted) throw error
                 switchFailed = true
-                this.options.sessions.restoreSession?.(prevSession)
-                session = prevSession
+                const restored = this.options.sessions.restoreSession?.(prevSession)
+                session = restored === false
+                  ? (this.options.sessions.current ?? await this.options.sessions.ensure(turnSignal))
+                  : prevSession
                 roundExchanges.push({
                   call,
                   isError: true,
@@ -2472,17 +2479,14 @@ export class GeminiWebAdapter {
             attachmentsFullReplay = true
           }
         } else if (turn.conv && turn.resp) {
-          thread = { conv: turn.conv, resp: turn.resp }
-          threaded = true
-          pendingThreadedPrompt = `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(roundExchanges, true)}`
-          images = newFiles
-          uploadedFor = undefined
+          continueThreaded(turn, `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(roundExchanges, true)}`, newFiles)
         } else {
           thread = undefined
           threaded = false
           pendingThreadedPrompt = undefined
           uploadedFor = undefined
           images = await collectAttachments()
+          attachmentsFullReplay = true
         }
         if (roundStreamedText.length > 0) {
           committedText = streamedText

@@ -625,19 +625,22 @@ window.__ModuleLoader__.load({
       const planLoadRef = React.useRef(undefined)
       const aliveRef = React.useRef(true)
 
-      /** Put the Host's answer on the page. */
-      const adopt = React.useCallback((body, preserveInputs = false) => {
+      /** Put the Host's answer on the page without clobbering unrelated unsaved form inputs. */
+      const adopt = React.useCallback((body, scope = 'all') => {
         if (body?.ok !== true) return false
         const next = pickState(body)
         setState(next)
-        if (!preserveInputs) {
+        const mode = scope === true ? 'none' : scope === false ? 'all' : scope
+        if (mode === 'all' || mode === 'account') {
           setBase(next.base)
           setUserToken(next.userToken)
           setPassword('')
+        }
+        if (mode === 'all' || mode === 'limits') {
           setContextWindow(String(next.contextWindow))
           setMaxTokens(String(next.maxTokens))
-          dirtyRef.current = false
         }
+        if (mode === 'all') dirtyRef.current = false
         return true
       }, [])
 
@@ -721,7 +724,7 @@ window.__ModuleLoader__.load({
 
       /** Run one Host operation with the shared busy/error handling. */
       const run = async (operation, payload, onOk, onErr) => {
-        if (busyRef.current) return
+        if (busyRef.current || switchingCarRef.current) return
         busyRef.current = true
         setBusy(operation)
         if (onErr === undefined) {
@@ -746,7 +749,7 @@ window.__ModuleLoader__.load({
             ;(onErr ?? setError)(body)
             return
           }
-          adopt(body)
+          adopt(body, operation === 'saveLimits' ? 'limits' : 'account')
           onOk?.()
         } finally {
           busyRef.current = false
@@ -896,10 +899,10 @@ window.__ModuleLoader__.load({
           notice === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'ok', role: 'status' }, t(notice)),
           h('div', { className: 'gmw-actions' },
             h('button', {
-              type: 'submit', className: 'gmw-btn gmw-btnPrimary', disabled: busy !== undefined,
+              type: 'submit', className: 'gmw-btn gmw-btnPrimary', disabled: busy !== undefined || switchingCar !== undefined,
             }, busy === 'save' ? t('saving') : t('save')),
             h('button', {
-              type: 'button', className: 'gmw-btn', disabled: busy !== undefined || !configured,
+              type: 'button', className: 'gmw-btn', disabled: busy !== undefined || switchingCar !== undefined || !configured,
               onClick: () => void run('test', {}, () => {
                 setNotice('statusOk')
                 setCarsNotice(undefined)
@@ -908,7 +911,7 @@ window.__ModuleLoader__.load({
             }, busy === 'test' ? t('testing') : t('test')),
             configured
               ? h('button', {
-                  type: 'button', className: 'gmw-btn gmw-btnDanger', disabled: busy !== undefined,
+                  type: 'button', className: 'gmw-btn gmw-btnDanger', disabled: busy !== undefined || switchingCar !== undefined,
                   onClick: () => void run('forget', {}, () => {
                     carsLoadRef.current?.abort()
                     planLoadRef.current?.abort()

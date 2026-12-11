@@ -322,6 +322,18 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		})
 		if err != nil {
 			if emittedText != "" {
+				if gwErr, ok := AsError(err); ok {
+					switch gwErr.Code {
+					case CodeAuth:
+						a.Sessions.InvalidateIf(sess.CarID, true)
+					case CodeQuota, CodeRateLimit, CodeEmpty:
+						a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+					case CodeServer:
+						if gwErr.Retryable {
+							a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+						}
+					}
+				}
 				return nil, err
 			}
 			gwErr, ok := AsError(err)
@@ -406,15 +418,13 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			case CodeTransport:
 				if !transRetried {
 					transRetried = true
+					if !sleepCtx(ctx, jitteredDelay(500*time.Millisecond)) {
+						return nil, ctx.Err()
+					}
 					continue
 				}
-				if carSwitches < MaxCarSwitches {
-					carSwitches++
-					transRetried = false
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(CodeTransport, 0))
-					forceReplay = true
-					continue
-				}
+				// Site/network-level transport failure: do not poison healthy cars;
+				// surface retryable TRANSPORT to the host retry layer.
 				return nil, err
 			case CodeEmpty:
 				if activeThread != nil && !threadDead {
@@ -484,6 +494,8 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					streamRes = retryRes
 					a.Sessions.UpdateCookies(sess.CarID, streamRes.Cookies)
 					parsedCalls, hasCalls = ParseToolCalls(streamRes.Text, allowedTools, 0)
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
 				}
 			}
 		}

@@ -214,7 +214,7 @@ sentence.
    fails fast (`retryable: false`) without poisoning that car: `>= 300 KiB`
    replays raise `CONTEXT_WINDOW_EXCEEDED` (triggering compaction), refusals
    raise `CONTENT_REFUSED`, and fallbacks raise non-retryable `UNKNOWN` (outside
-   `providerRetryPolicy.retryableCodes`, avoiding 10× outer retries). Broken or
+   `providerRetryPolicy.retryableCodes`, avoiding 20× outer retries). Broken or
    `[invalid URL]`-corrupted tool envelopes get a one-shot corrective retry in
    the same thread.
 3. **First 40 characters held back.** Both the envelope and the refusal are
@@ -291,20 +291,24 @@ Before surfacing a failure to the harness, `run()` walks a 6-tier recovery ladde
    malformed or `[invalid URL]`-corrupted tool envelopes retry once in-thread.
 2. **Thread-scoped**: `1097`, threaded `3`, or threaded empty/canned responses
    call `resetThread()` once on the same car without discarding it.
-3. **Transport blip**: `TRANSPORT` retries once on the same car; `TIMEOUT` skips
-   same-car retry and switches cars immediately to avoid a second 45–120 s wait.
+3. **Transport blip**: `TRANSPORT` pauses briefly (400–800 ms jittered) and
+   retries once on the same healthy car/thread without discarding cars; sustained
+   site/network outages (`site unreachable: fetch failed`) bubble to the outer
+   retry policy without poisoning healthy cars. `TIMEOUT` skips same-car retry
+   and switches cars immediately to avoid a second 45–120 s wait.
 4. **Session/auth**: `AUTH` invalidates auth once, re-logs in, and replays.
-5. **Car failover**: `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / retryable `SERVER`
-   / `EMPTY` switch cars up to `MAX_CAR_SWITCHES = 3`, while fast-failing
-   `QUOTA` and account-unavailable `1061` get a separate `MAX_FAST_CAR_SWITCHES = 12`
+5. **Car failover**: `RATE_LIMIT` / `TIMEOUT` / retryable `SERVER` / `EMPTY`
+   switch cars up to `MAX_CAR_SWITCHES = 3`, while fast-failing `QUOTA` and
+   account-unavailable `1061` get a separate `MAX_FAST_CAR_SWITCHES = 12`
    switches per turn with typed TTLs (fenced by `invalidate() !== false` so
    stale sessions never poison a new car).
 6. **Canned fallback/refusal**: at most 1 car switch, then fail fast
    (`retryable: false`).
 
-Above this, `providerRetryPolicy` asks for `maxRetries: 10` over
+Above this, `providerRetryPolicy` asks for `maxRetries: 20` over
 `EMPTY_RESPONSE/MALFORMED_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT` with a
-500 ms→10 s backoff and `jitterRatio: 0.2`.
+500 ms→10 s backoff and `jitterRatio: 0.2` (~2.5 min total recovery window for
+intermittent proxy/network outages).
 
 The backoff fields are returned **flat** (`initialDelayMs`, `maxDelayMs`,
 `jitterRatio` beside `mode`/`maxRetries`), not nested under `backoff`. A config file's
