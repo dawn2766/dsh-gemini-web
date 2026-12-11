@@ -489,7 +489,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("CarCooldownFor maps 1061 to QuotaCarTTL and hard-cooled pool fails fast with CodeQuota", func(t *testing.T) {
+	t.Run("CarCooldownFor maps 1061 to QuotaCarTTL and an all-cooled pool probes the earliest-expiring car", func(t *testing.T) {
 		if got := CarCooldownFor(CodeServer, UpstreamCodeAccountUnavailable); got != QuotaCarTTL {
 			t.Fatalf("CarCooldownFor(CodeServer, 1061) = %v, want %v", got, QuotaCarTTL)
 		}
@@ -500,8 +500,13 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 				_, _ = w.Write([]byte(`{"code":1}`))
 			case strings.Contains(r.URL.Path, "/frontend-api/geminiCarpage"):
 				_, _ = w.Write([]byte(`{"data":{"list":[{"carID":"car-a","status":1,"clears_in_usage":0,"isUltra":false},{"carID":"car-b","status":1,"clears_in_usage":0,"isUltra":false}]}}`))
+			case strings.Contains(r.URL.Path, "/auth/loginSession"):
+				w.Header().Add("Set-Cookie", "car="+r.URL.Query().Get("carid")+"; Path=/")
+				_, _ = w.Write([]byte(`{"code":1,"data":"/app"}`))
+			case strings.Contains(r.URL.Path, "/app/"):
+				_, _ = w.Write([]byte(`<html>"SNlM0e":"at_tok","FdrFJe":"fsid_tok","cfb2h":"bl_tok"</html>`))
 			default:
-				t.Errorf("unexpected request to %s when all cars are hard-cooled", r.URL.Path)
+				t.Errorf("unexpected request to %s", r.URL.Path)
 				w.WriteHeader(http.StatusInternalServerError)
 			}
 		}))
@@ -509,13 +514,14 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 
 		client, _ := NewSiteClient("")
 		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
-		sessions.DropCar("car-a", QuotaCarTTL)
+		sessions.DropCar("car-a", QuotaCarTTL*2)
 		sessions.DropCar("car-b", QuotaCarTTL)
 
-		_, err := sessions.Get(context.Background())
-		gwErr, ok := AsError(err)
-		if !ok || gwErr.Code != CodeQuota || gwErr.Retryable {
-			t.Fatalf("got err=%v, want non-retryable CodeQuota", err)
+		// The site still lists both as usable, so the earliest-expiring one is entered and
+		// its own answer decides: a local 60-min cooldown is not proof of exhaustion.
+		snap, err := sessions.Get(context.Background())
+		if err != nil || snap.CarID != "car-b" {
+			t.Fatalf("expected probe of the earliest-expiring cooled car, got snap=%+v err=%v", snap, err)
 		}
 	})
 

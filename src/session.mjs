@@ -184,8 +184,6 @@ export class SessionManager {
     this.controller = new AbortController()
     /** Cars recently found dead, with when, so a rebuild skips them. */
     this.rejectedCars = new Map()
-    /** Cars in hard cooldown (QUOTA / 1061) that must not be pulled back on all-cooled fallback. */
-    this.hardCooldownCars = new Set()
     /** Cached Gemini subscription plan summary from `/frontend-api/getme`. */
     this.plan = undefined
     /** Timestamp when {@link plan} was fetched. */
@@ -265,8 +263,6 @@ export class SessionManager {
     if (carId === undefined) return
     if (this.carId === carId) this.carId = undefined
     this.rejectedCars.set(carId, Date.now() + ttlMs)
-    if (ttlMs >= QUOTA_CAR_TTL_MS) this.hardCooldownCars.add(carId)
-    else this.hardCooldownCars.delete(carId)
   }
 
   /**
@@ -274,7 +270,6 @@ export class SessionManager {
    */
   clearRejectedCars() {
     this.rejectedCars.clear()
-    this.hardCooldownCars.clear()
   }
 
   /**
@@ -287,10 +282,7 @@ export class SessionManager {
     this.current = snapshot
     this.carId = snapshot.carId
     this.discardStored = false
-    if (snapshot.carId !== undefined) {
-      this.rejectedCars.delete(snapshot.carId)
-      this.hardCooldownCars.delete(snapshot.carId)
-    }
+    if (snapshot.carId !== undefined) this.rejectedCars.delete(snapshot.carId)
     return true
   }
 
@@ -330,7 +322,6 @@ export class SessionManager {
       this.planAt = 0
       this.discardStored = true
       this.rejectedCars.clear()
-      this.hardCooldownCars.clear()
     }
     this.accountKey = key
     if (this.authCookies !== undefined && Date.now() - this.authAt < SESSION_TTL_MS) {
@@ -463,10 +454,7 @@ export class SessionManager {
     let { cookies, fresh } = await this._authCookiesFor(account, signal)
     const enterTarget = async (jar) => {
       const snapshot = await this.enter(account, jar, target, signal, gen)
-      if (gen === this.generation) {
-        this.rejectedCars.delete(target)
-        this.hardCooldownCars.delete(target)
-      }
+      if (gen === this.generation) this.rejectedCars.delete(target)
       return snapshot
     }
     try {
@@ -501,7 +489,6 @@ export class SessionManager {
     this.plan = undefined
     this.planAt = 0
     this.rejectedCars.clear()
-    this.hardCooldownCars.clear()
     this.loginPending = undefined
   }
 
@@ -560,7 +547,6 @@ export class SessionManager {
       this.planAt = 0
       this.discardStored = true
       this.rejectedCars.clear()
-      this.hardCooldownCars.clear()
     }
     this.accountKey = key
 
@@ -641,20 +627,13 @@ export class SessionManager {
     }
     let candidates = usable.filter((car) => !dead.has(car.carID))
     if (candidates.length === 0) {
-      // Only soft-cooled cars (transient rate-limit/timeout/server) are eligible
-      // for earliest-expiring fallback. Hard-cooled cars (QUOTA / 1061) stay out
-      // so an exhausted or blocked pool fails fast instead of looping 44 times.
+      // The site still lists these cars as usable, so a local cooldown may only order the
+      // pool, never veto it: retry the earliest-expiring ones and let the site decide.
       candidates = usable
-        .filter((car) => !rejected.has(car.carID) && !this.hardCooldownCars.has(car.carID))
+        .filter((car) => !rejected.has(car.carID))
         .sort((a, b) => (this.rejectedCars.get(a.carID) ?? 0) - (this.rejectedCars.get(b.carID) ?? 0))
-      if (candidates.length === 0) {
-        const allHard = usable.every((car) => this.hardCooldownCars.has(car.carID))
-        if (allHard) {
-          throw new GeminiWebError(`all ${usable.length} usable cars are exhausted or unavailable (quota/1061 cooldown)`, CODES.QUOTA)
-        }
-        throw new GeminiWebError('every usable car was refused', CODES.SERVER)
-      }
-      this.options.log?.(`all ${usable.length} usable cars are in local cooldown; retrying earliest-expiring soft-cooled cars`)
+      if (candidates.length === 0) throw new GeminiWebError('every usable car was refused', CODES.SERVER)
+      this.options.log?.(`all ${usable.length} usable cars are in local cooldown; retrying the earliest-expiring ones`)
     }
     let lastError
     for (const car of candidates.slice(0, MAX_CAR_ATTEMPTS)) {
@@ -682,10 +661,7 @@ export class SessionManager {
   deadCars() {
     const now = Date.now()
     for (const [carId, until] of this.rejectedCars) {
-      if (until <= now) {
-        this.rejectedCars.delete(carId)
-        this.hardCooldownCars.delete(carId)
-      }
+      if (until <= now) this.rejectedCars.delete(carId)
     }
     return new Set(this.rejectedCars.keys())
   }

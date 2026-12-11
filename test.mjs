@@ -2083,7 +2083,7 @@ await check('upstream 1155 is classified as RATE_LIMIT and switches cars with tr
   assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
 })
 
-await check('all usable cars in hard cooldown fail fast with non-retryable QUOTA', async () => {
+await check('all usable cars in local cooldown are probed instead of failing from local memory', async () => {
   const entered = []
   const site = createSiteClient(async (url) => {
     const address = String(url)
@@ -2117,16 +2117,16 @@ await check('all usable cars in hard cooldown fail fast with non-retryable QUOTA
     readAccount: async () => ({ base: 'https://x', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
     writeSnapshot: async () => {},
   })
-  sessions.discardCar('car-1061-a', QUOTA_CAR_TTL_MS)
+  sessions.discardCar('car-1061-a', QUOTA_CAR_TTL_MS + 60_000)
   sessions.discardCar('car-1061-b', QUOTA_CAR_TTL_MS)
-  await assert.rejects(
-    () => sessions.rebuild({ force: true }),
-    (err) => err instanceof GeminiWebError && err.code === CODES.QUOTA && err.retryable === false,
-  )
-  assert.deepEqual(entered, [])
+  // The site still lists both as usable, so the earliest-expiring one is entered and its
+  // own answer decides: a local 60-min cooldown is not proof that the pool is exhausted.
+  const snap = await sessions.rebuild({ force: true })
+  assert.equal(snap.carId, 'car-1061-b')
+  assert.deepEqual(entered, ['car-1061-b'])
 })
 
-await check('upstream 1061 uses fast switch budget (up to 8) and 60-min hard cooldown', async () => {
+await check('upstream 1061 uses fast switch budget (up to 12) and 60-min cooldown', async () => {
   let calls = 0
   const discarded = []
   const site = createSiteClient(async () => {

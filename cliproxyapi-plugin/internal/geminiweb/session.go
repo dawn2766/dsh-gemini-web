@@ -70,16 +70,11 @@ type SessionManager struct {
 	session       *SessionSnapshot
 	authCookies   []string
 	authAt        time.Time
-	cooldowns     map[string]cooldownEntry
+	cooldowns     map[string]time.Time
 	generation    uint64
 	hasEntered    bool
 	inFlight      *inFlightBuild
 	OnRebuild     func()
-}
-
-type cooldownEntry struct {
-	until time.Time
-	hard  bool
 }
 
 type inFlightBuild struct {
@@ -99,7 +94,7 @@ func NewSessionManager(client *SiteClient, cfg AccountConfig, snapshotPath strin
 		client:       client,
 		cfg:          cfg,
 		snapshotPath: snapshotPath,
-		cooldowns:    make(map[string]cooldownEntry),
+		cooldowns:    make(map[string]time.Time),
 	}
 	m.loadSnapshotLocked()
 	return m
@@ -201,7 +196,7 @@ func (m *SessionManager) DropCar(carID string, ttl time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if carID != "" {
-		m.cooldowns[carID] = cooldownEntry{until: time.Now().Add(ttl), hard: ttl >= QuotaCarTTL}
+		m.cooldowns[carID] = time.Now().Add(ttl)
 	}
 	if m.session != nil && m.session.CarID == carID {
 		m.generation++
@@ -373,21 +368,16 @@ func (m *SessionManager) pickCandidates(ctx context.Context, base string, authCo
 
 	m.mu.Lock()
 	active := make([]string, 0, len(usable))
-	softCooled := make([]struct {
+	cooled := make([]struct {
 		id    string
 		until time.Time
 	}, 0)
-	hardCount := 0
 	for _, car := range usable {
-		if entry, ok := m.cooldowns[car.CarID]; ok && entry.until.After(now) {
-			if entry.hard {
-				hardCount++
-			} else {
-				softCooled = append(softCooled, struct {
-					id    string
-					until time.Time
-				}{id: car.CarID, until: entry.until})
-			}
+		if until, ok := m.cooldowns[car.CarID]; ok && until.After(now) {
+			cooled = append(cooled, struct {
+				id    string
+				until time.Time
+			}{id: car.CarID, until: until})
 			continue
 		}
 		delete(m.cooldowns, car.CarID)
@@ -406,14 +396,13 @@ func (m *SessionManager) pickCandidates(ctx context.Context, base string, authCo
 	if len(active) > 0 {
 		return active, nil
 	}
-	if len(softCooled) == 0 && hardCount > 0 {
-		return nil, &Error{Code: CodeQuota, Message: "all usable gemini-web cars are exhausted or unavailable (quota/1061 cooldown)"}
-	}
-	sort.Slice(softCooled, func(i, j int) bool {
-		return softCooled[i].until.Before(softCooled[j].until)
+	// The site still lists these cars as usable, so a local cooldown may only order the
+	// pool, never veto it: retry the earliest-expiring ones and let the site decide.
+	sort.Slice(cooled, func(i, j int) bool {
+		return cooled[i].until.Before(cooled[j].until)
 	})
-	out := make([]string, len(softCooled))
-	for i, c := range softCooled {
+	out := make([]string, len(cooled))
+	for i, c := range cooled {
 		out[i] = c.id
 	}
 	return out, nil
@@ -421,7 +410,7 @@ func (m *SessionManager) pickCandidates(ctx context.Context, base string, authCo
 
 func (m *SessionManager) markCooldown(carID string, ttl time.Duration) {
 	m.mu.Lock()
-	m.cooldowns[carID] = cooldownEntry{until: time.Now().Add(ttl), hard: ttl >= QuotaCarTTL}
+	m.cooldowns[carID] = time.Now().Add(ttl)
 	m.mu.Unlock()
 }
 

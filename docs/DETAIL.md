@@ -161,11 +161,11 @@ The site's account pool offers many "cars". Three rules matter:
   account-unavailable `1061` cool for **60 min** (`QUOTA_CAR_TTL_MS`),
   `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / `EMPTY` and
   canned-response switches cool for **2 min** (`TRANSIENT_CAR_TTL_MS`), and
-  other `SERVER` or entry failures cool for **10 min** (`DEAD_CAR_TTL_MS`). If
-  every usable car is currently in cooldown, only soft-cooled cars (transient /
-  dead-car TTLs) participate in earliest-expiring fallback; when every usable
-  car is in 60-min hard cooldown (`QUOTA` / `1061`) or zero usable cars exist,
-  the manager fails fast with non-retryable `QUOTA`.
+  other `SERVER` or entry failures cool for **10 min** (`DEAD_CAR_TTL_MS`). A
+  cooldown only orders the pool, it never vetoes it: when every usable car is
+  cooled, the earliest-expiring ones are retried and the site's own answer
+  decides. Only the site reporting zero usable cars fails with non-retryable
+  `QUOTA`.
 
 A different car means a different conversation space, so threads minted under the
 previous one are unreachable and history falls back to text replay. Any re-entry,
