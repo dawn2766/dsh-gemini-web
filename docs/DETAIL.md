@@ -293,7 +293,7 @@ Before surfacing a failure to the harness, `run()` walks a 6-tier recovery ladde
 4. **Session/auth**: `AUTH` invalidates auth once, re-logs in, and replays.
 5. **Car failover**: `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / retryable `SERVER`
    / `EMPTY` switch cars up to `MAX_CAR_SWITCHES = 3`, while fast-failing
-   `QUOTA` and account-unavailable `1061` get up to `MAX_FAST_CAR_SWITCHES = 8`
+   `QUOTA` and account-unavailable `1061` get a separate `MAX_FAST_CAR_SWITCHES = 12`
    switches per turn with typed TTLs (fenced by `invalidate() !== false` so
    stale sessions never poison a new car).
 6. **Canned fallback/refusal**: at most 1 car switch, then fail fast

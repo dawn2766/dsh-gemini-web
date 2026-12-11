@@ -166,3 +166,18 @@ func TestModelRouteClaimsGeminiWebModels(t *testing.T) {
 		t.Error("registration must advertise model_router")
 	}
 }
+
+func TestDecodeChatRequestSplitsModelLevelSuffix(t *testing.T) {
+	req, err := decodeChatRequest(rpcExecutorRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model:   "gemini-hydrogen(high)",
+			Payload: []byte(`{"model":"gemini-hydrogen(high)","messages":[{"role":"user","content":"hi"}]}`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("decodeChatRequest error: %v", err)
+	}
+	if req.Model != "gemini-hydrogen" || req.ReasoningEffort != "high" {
+		t.Fatalf("got model=%q effort=%q, want gemini-hydrogen / high", req.Model, req.ReasoningEffort)
+	}
+}

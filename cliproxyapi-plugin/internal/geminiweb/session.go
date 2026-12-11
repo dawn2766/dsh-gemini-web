@@ -72,7 +72,9 @@ type SessionManager struct {
 	authAt        time.Time
 	cooldowns     map[string]cooldownEntry
 	generation    uint64
+	hasEntered    bool
 	inFlight      *inFlightBuild
+	OnRebuild     func()
 }
 
 type cooldownEntry struct {
@@ -130,9 +132,12 @@ func (m *SessionManager) Get(ctx context.Context) (*SessionSnapshot, error) {
 	m.mu.Unlock()
 
 	// Detach shared build from the first caller's cancel so one client abort
-	// never aborts concurrent waiters joining the same single-flight build.
+	// never aborts concurrent waiters joining the same single-flight build,
+	// while bounding total build duration to avoid leaked goroutines.
 	go func() {
-		sess, err := m.buildSession(context.WithoutCancel(ctx), gen)
+		buildCtx, buildCancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+		defer buildCancel()
+		sess, err := m.buildSession(buildCtx, gen)
 		m.mu.Lock()
 		flight.sess = sess
 		flight.err = err
@@ -176,7 +181,7 @@ func (m *SessionManager) Invalidate(dropAuth bool) {
 func (m *SessionManager) InvalidateIf(expectedCarID string, dropAuth bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if expectedCarID != "" && m.session != nil && m.session.CarID != expectedCarID {
+	if expectedCarID != "" && (m.session == nil || m.session.CarID != expectedCarID) {
 		return false
 	}
 	m.generation++
@@ -251,50 +256,103 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*Session
 		}
 	}
 
-	var lastErr error
-	attempted := 0
-	for _, carID := range candidates {
-		if attempted >= MaxCarAttempts {
-			break
-		}
-		attempted++
-		carCookies, err := m.client.EnterCar(ctx, cfg.Base, authCookies, carID, cfg.CarType)
-		if err != nil {
-			lastErr = err
-			if gwErr, ok := AsError(err); ok && gwErr.Code == CodeAuth {
-				m.Invalidate(true)
-				return nil, err
+	tryEnter := func(cands []string, cookies []string) (*SessionSnapshot, error, bool) {
+		var lastErr error
+		attempted := 0
+		for _, carID := range cands {
+			if attempted >= MaxCarAttempts {
+				break
 			}
-			m.markCooldown(carID, DeadCarTTL)
-			continue
-		}
-		tokens, fullCookies, err := m.client.ScrapeTokens(ctx, cfg.Base, carCookies)
-		if err != nil {
-			lastErr = err
-			if gwErr, ok := AsError(err); ok && gwErr.Code == CodeAuth {
-				m.Invalidate(true)
-				return nil, err
+			attempted++
+			carCookies, err := m.client.EnterCar(ctx, cfg.Base, cookies, carID, cfg.CarType)
+			if err != nil {
+				lastErr = err
+				if gwErr, ok := AsError(err); ok {
+					if gwErr.Code == CodeAuth {
+						return nil, err, true
+					}
+					m.markCooldown(carID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+				} else {
+					m.markCooldown(carID, DeadCarTTL)
+				}
+				continue
 			}
-			m.markCooldown(carID, DeadCarTTL)
-			continue
+			tokens, fullCookies, err := m.client.ScrapeTokens(ctx, cfg.Base, carCookies)
+			if err != nil {
+				lastErr = err
+				if gwErr, ok := AsError(err); ok {
+					if gwErr.Code == CodeAuth {
+						return nil, err, true
+					}
+					m.markCooldown(carID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+				} else {
+					m.markCooldown(carID, DeadCarTTL)
+				}
+				continue
+			}
+			m.mu.Lock()
+			createdAt := m.authAt
+			if createdAt.IsZero() {
+				createdAt = time.Now()
+			}
+			sess := &SessionSnapshot{
+				Base:        cfg.Base,
+				UserToken:   cfg.UserToken,
+				CarType:     cfg.CarType,
+				CredHash:    CredHash(cfg.Password),
+				CarID:       carID,
+				Cookies:     fullCookies,
+				Tokens:      tokens,
+				CreatedAtMs: createdAt.UnixMilli(),
+			}
+			var onRebuild func()
+			if m.generation == gen {
+				wasEntered := m.hasEntered
+				m.session = sess
+				m.hasEntered = true
+				m.saveSnapshotLocked()
+				if wasEntered {
+					onRebuild = m.OnRebuild
+				}
+			}
+			m.mu.Unlock()
+			if onRebuild != nil {
+				onRebuild()
+			}
+			return sess, nil, false
 		}
-		sess := &SessionSnapshot{
-			Base:      cfg.Base,
-			UserToken: cfg.UserToken,
-			CarType:   cfg.CarType,
-			CredHash:  CredHash(cfg.Password),
-			CarID:     carID,
-			Cookies:   fullCookies,
-			Tokens:      tokens,
-			CreatedAtMs: time.Now().UnixMilli(),
-		}
-		m.mu.Lock()
-		if m.generation == gen {
-			m.session = sess
-			m.saveSnapshotLocked()
-		}
-		m.mu.Unlock()
+		return nil, lastErr, false
+	}
+
+	sess, lastErr, authFailed := tryEnter(candidates, authCookies)
+	if sess != nil {
 		return sess, nil
+	}
+	if authFailed && authFresh {
+		// Re-login once if cached auth cookies expired during EnterCar/ScrapeTokens.
+		cookies, lerr := m.client.Login(ctx, cfg.Base, cfg.UserToken, cfg.Password)
+		if lerr != nil {
+			m.Invalidate(true)
+			return nil, lerr
+		}
+		authCookies = cookies
+		m.mu.Lock()
+		m.authCookies = append([]string(nil), cookies...)
+		m.authAt = time.Now()
+		m.mu.Unlock()
+		var perr error
+		candidates, perr = m.pickCandidates(ctx, cfg.Base, authCookies, "")
+		if perr != nil {
+			return nil, perr
+		}
+		sess, lastErr, authFailed = tryEnter(candidates, authCookies)
+		if sess != nil {
+			return sess, nil
+		}
+	}
+	if authFailed {
+		m.Invalidate(true)
+		return nil, lastErr
 	}
 	if lastErr != nil {
 		return nil, lastErr
@@ -389,6 +447,7 @@ func (m *SessionManager) loadSnapshotLocked() {
 		return
 	}
 	m.session = &snap
+	m.hasEntered = true
 	m.authCookies = append([]string(nil), snap.Cookies...)
 	m.authAt = time.UnixMilli(snap.CreatedAtMs)
 }
@@ -402,7 +461,14 @@ func (m *SessionManager) saveSnapshotLocked() {
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(m.snapshotPath), 0o700)
-	_ = os.WriteFile(m.snapshotPath, raw, 0o600)
+	tmpPath := m.snapshotPath + ".tmp"
+	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, m.snapshotPath); err != nil {
+		_ = os.WriteFile(m.snapshotPath, raw, 0o600)
+		_ = os.Remove(tmpPath)
+	}
 }
 
 func cloneSnapshot(s *SessionSnapshot) *SessionSnapshot {

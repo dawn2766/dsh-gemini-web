@@ -198,6 +198,9 @@ func AnswerOf(cand []any) string {
 	}
 	cleaned := artifactURLRE.ReplaceAllString(raw, "")
 	cleaned = multiNewlineRE.ReplaceAllString(cleaned, "\n\n")
+	if strings.TrimSpace(cleaned) == "" {
+		return ""
+	}
 	return cleaned
 }
 

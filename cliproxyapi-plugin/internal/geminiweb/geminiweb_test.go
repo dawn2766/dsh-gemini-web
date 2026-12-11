@@ -518,4 +518,55 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("got err=%v, want non-retryable CodeQuota", err)
 		}
 	})
+
+	t.Run("matchThread rejects diverged last assistant message and computeThreadKey isolates conversations per user", func(t *testing.T) {
+		a := NewAdapter(nil, nil, "zh-CN")
+		msgs1 := []ChatMessage{{Role: "user", Content: "topic A"}}
+		k1 := computeThreadKey("alice", msgs1)
+		k2 := computeThreadKey("alice", []ChatMessage{{Role: "user", Content: "topic B"}})
+		if k1 == k2 {
+			t.Fatalf("expected distinct thread keys for different conversations of same user, both got %q", k1)
+		}
+		headHash := hashString("head")
+		a.saveThread(k1, "car-1", "c1", "r1", headHash, msgs1, &ChatResult{Content: "original reply"})
+
+		goodNext := []ChatMessage{
+			{Role: "user", Content: "topic A"},
+			{Role: "assistant", Content: "original reply"},
+			{Role: "user", Content: "follow up"},
+		}
+		if got := a.matchThread(k1, "car-1", headHash, goodNext); got == nil {
+			t.Fatal("expected matchThread to succeed on matching assistant reply")
+		}
+
+		editedNext := []ChatMessage{
+			{Role: "user", Content: "topic A"},
+			{Role: "assistant", Content: "edited reply"},
+			{Role: "user", Content: "follow up"},
+		}
+		if got := a.matchThread(k1, "car-1", headHash, editedNext); got != nil {
+			t.Fatalf("expected matchThread to reject diverged assistant reply, got %+v", got)
+		}
+	})
+
+	t.Run("RepairJSON preserves string commas, fixes unescaped inner quotes, and objectSlices skips unbalanced brace", func(t *testing.T) {
+		raw := `{"tool_calls":[{"name":"write","arguments":{"code":"arr = [1, 2, ]; say \"hi\"","cmd":"echo "hello" world",},}],}`
+		repaired := RepairJSON(raw)
+		calls, ok := ParseToolCalls(repaired, map[string]bool{"write": true}, 0)
+		if !ok || len(calls) != 1 {
+			t.Fatalf("ParseToolCalls(%s) failed: ok=%v calls=%+v", repaired, ok, calls)
+		}
+		if got, _ := calls[0].Arguments["code"].(string); got != `arr = [1, 2, ]; say "hi"` {
+			t.Fatalf("code arg corrupted: %q", got)
+		}
+		if got, _ := calls[0].Arguments["cmd"].(string); got != `echo "hello" world` {
+			t.Fatalf("cmd arg = %q, want %q", got, `echo "hello" world`)
+		}
+
+		withLeading := `note { unbalanced then {"tool_calls":[{"name":"read","arguments":{"path":"a.txt"}}]}`
+		calls2, ok2 := ParseToolCalls(withLeading, map[string]bool{"read": true}, 0)
+		if !ok2 || len(calls2) != 1 || calls2[0].Name != "read" {
+			t.Fatalf("expected unbalanced leading brace to not block later envelope, got ok=%v calls=%+v", ok2, calls2)
+		}
+	})
 }

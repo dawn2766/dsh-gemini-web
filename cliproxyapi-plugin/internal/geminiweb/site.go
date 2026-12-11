@@ -441,6 +441,9 @@ func (c *SiteClient) ListCars(ctx context.Context, base string, cookies []string
 			if parsed.Code == 401 || parsed.Code == 403 || authMsgRE.MatchString(msg) {
 				return nil, &Error{Code: CodeAuth, UpstreamCode: parsed.Code, Message: msg}
 			}
+			if parsed.Code == 429 {
+				return nil, &Error{Code: CodeRateLimit, UpstreamCode: parsed.Code, Message: msg, Retryable: true}
+			}
 			return nil, &Error{Code: CodeServer, UpstreamCode: parsed.Code, Message: msg, Retryable: true}
 		}
 		all = append(all, parsed.Data.List...)
@@ -997,7 +1000,7 @@ func classifyHTTPError(status int, body, what string, checkFilter, checkOverflow
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return &Error{Code: CodeAuth, HTTPStatus: status, Message: fmt.Sprintf("%s unauthorized (HTTP %d)", what, status)}
 	}
-	if checkOverflow && (status == http.StatusRequestEntityTooLarge || (status == http.StatusBadRequest && contextOverflowRE.MatchString(body))) {
+	if checkOverflow && (status == http.StatusRequestEntityTooLarge || ((status == http.StatusBadRequest || status >= 500) && contextOverflowRE.MatchString(body))) {
 		return &Error{Code: CodeContextWindowExceeded, HTTPStatus: status, Message: snippet}
 	}
 	if status == http.StatusTooManyRequests {

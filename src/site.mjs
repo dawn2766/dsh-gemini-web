@@ -123,7 +123,7 @@ function classifyHttpError(status, body, what, { checkFilter = false, checkOverf
   if (status === 401 || status === 403) {
     return new GeminiWebError(`${what} unauthorized (HTTP ${status})${snippet}`, CODES.AUTH)
   }
-  if (checkOverflow && (status === 413 || (status === 400 && isContextOverflowText(body)))) {
+  if (checkOverflow && (status === 413 || ((status === 400 || status >= 500) && isContextOverflowText(body)))) {
     return new GeminiWebError(`${what} payload/context exceeded (HTTP ${status})${snippet}`, CODES.CONTEXT_WINDOW_EXCEEDED)
   }
   if (status === 429) {
@@ -170,6 +170,9 @@ function isContextOverflowText(text) {
 
 /** How long a body may stay silent before the turn is treated as lost. */
 const STALL_MS = 90_000
+
+/** Idle read timeout for bounded non-streaming body reads (app shell HTML, media downloads). */
+const BODY_READ_IDLE_MS = 30_000
 
 /** Default polling interval while Gemini finishes rendering a video or audio track (HTTP 206). */
 const MEDIA_POLL_MS = 5_000
@@ -260,7 +263,7 @@ export async function request(url, init = {}, options = {}) {
         signal: init.signal === undefined ? controller.signal : AbortSignal.any([init.signal, controller.signal]),
       })
       // A 5xx is the site failing, not answering; a 4xx is an answer.
-      if (response.status < 500) return response
+      if (response.status < 500 || (options.returnServerError === true && attempt === tries - 1)) return response
       await response.body?.cancel?.().catch(() => {})
       last = new GeminiWebError(`site returned HTTP ${response.status}`, CODES.SERVER, { retryable: true })
     } catch (error) {
@@ -528,9 +531,14 @@ export async function pageTokens(base, cookies, signal, options) {
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let windowBuf = ''
+    let idle = false
     try {
       for (;;) {
-        const { done, value } = await reader.read()
+        const timer = setTimeout(() => { idle = true; void reader.cancel().catch(() => {}) }, BODY_READ_IDLE_MS)
+        let outcome
+        try { outcome = await reader.read() } finally { clearTimeout(timer) }
+        if (idle) throw new GeminiWebError(`app shell read stalled for ${BODY_READ_IDLE_MS}ms`, CODES.TIMEOUT, { retryable: true })
+        const { done, value } = outcome
         if (done) break
         windowBuf += decoder.decode(value, { stream: true })
         if (scanTokens(windowBuf)) {
@@ -983,7 +991,7 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
       'x-goog-ext-73010990-jspb': '[0,0,0]',
     },
     body,
-  }, { tries: 1, timeoutMs: headerTimeoutMs, ...fetchImpl ? { fetch: fetchImpl } : {} })
+  }, { tries: 1, timeoutMs: headerTimeoutMs, returnServerError: true, ...fetchImpl ? { fetch: fetchImpl } : {} })
   if (!response.ok) {
     const body = await response.text().catch(() => '')
     throw classifyHttpError(response.status, body, 'StreamGenerate', { checkFilter: true, checkOverflow: true })
@@ -1289,7 +1297,7 @@ function shouldAttachCookies(target, base) {
 }
 
 /** Read a bounded binary response body so a runaway stream cannot exhaust memory. */
-async function readBoundedBytes(response, maxBytes) {
+async function readBoundedBytes(response, maxBytes, signal) {
   const lengthHeader = Number(response.headers.get('content-length'))
   if (Number.isFinite(lengthHeader) && lengthHeader > maxBytes) {
     await response.body?.cancel?.().catch(() => {})
@@ -1303,9 +1311,17 @@ async function readBoundedBytes(response, maxBytes) {
   const reader = response.body.getReader()
   const chunks = []
   let total = 0
+  let idle = false
+  const onAbort = () => { void reader.cancel().catch(() => {}) }
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      const timer = setTimeout(() => { idle = true; void reader.cancel().catch(() => {}) }, BODY_READ_IDLE_MS)
+      let outcome
+      try { outcome = await reader.read() } finally { clearTimeout(timer) }
+      if (signal?.aborted) throw abortErrorOf(signal)
+      if (idle) throw new GeminiWebError(`media download stalled for ${BODY_READ_IDLE_MS}ms`, CODES.TIMEOUT, { retryable: true })
+      const { done, value } = outcome
       if (done) break
       total += value.byteLength
       if (total > maxBytes) {
@@ -1315,6 +1331,7 @@ async function readBoundedBytes(response, maxBytes) {
       chunks.push(value)
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort)
     reader.releaseLock?.()
   }
   const out = new Uint8Array(total)
@@ -1403,7 +1420,7 @@ export async function downloadMedia(session, item, signal, options = {}) {
         await response.body?.cancel?.().catch(() => {})
         throw new GeminiWebError('media download returned HTML instead of binary data (session may have expired)', CODES.AUTH)
       }
-      const data = await readBoundedBytes(response, maxBytes)
+      const data = await readBoundedBytes(response, maxBytes, signal)
       if (data.byteLength === 0) {
         throw new GeminiWebError('media download returned empty body', CODES.EMPTY)
       }

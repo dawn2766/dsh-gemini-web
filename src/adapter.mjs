@@ -54,7 +54,7 @@ const HOLD_BACK = 40
 const MAX_CAR_SWITCHES = 3
 
 /** Higher per-turn switch budget for fast-failing dead/quota cars (1061 / QUOTA). */
-const MAX_FAST_CAR_SWITCHES = 8
+const MAX_FAST_CAR_SWITCHES = 12
 
 /**
  * How many times a canned apology is repeated on the same car.
@@ -238,7 +238,10 @@ function mayBeEnvelope(text) {
   if (trimmed.startsWith('{')) return true
   if (!trimmed.startsWith('```')) return false
   const nl = trimmed.indexOf('\n')
-  if (nl < 0) return true
+  if (nl < 0) {
+    const lang = trimmed.slice(3).trim().toLowerCase()
+    return lang === '' || 'json'.startsWith(lang)
+  }
   const lang = trimmed.slice(3, nl).trim().toLowerCase()
   return lang === '' || lang === 'json'
 }
@@ -390,10 +393,11 @@ function mayBeApology(text) {
 function maskWords(text, words) {
   let out = text
   for (const word of words) {
-    if (word.length === 0) continue
+    const chars = [...word]
+    if (chars.length < 2) continue
     // A zero-width space after every character: still one word to the model,
     // never a match for the filter's byte-level patterns.
-    const respelled = [...word].join('\u200b')
+    const respelled = chars.join('\u200b')
     out = out.split(word).join(respelled)
   }
   return out
@@ -544,6 +548,11 @@ function assistantDigestOf(text, calls = []) {
     hash.update(`tc:${call?.name ?? ''}:${String(call?.arguments ?? '')}\u0000`)
   }
   return hash.digest('hex').slice(0, 32)
+}
+
+/** Deterministic digest of the prompt head (tools preamble + system prompt). */
+function headDigest(head) {
+  return createHash('sha256').update(String(head ?? '')).digest('hex').slice(0, 32)
 }
 
 /** Digest of a stored assistant message for last-turn continuity verification. */
@@ -1772,6 +1781,7 @@ export class GeminiWebAdapter {
       isAuxiliary ? '' : HOST_ENVIRONMENT_NOTE,
       isAuxiliary ? '' : MARKDOWN_LINK_NOTE,
     ].filter(Boolean).join('\n\n')
+    const headHash = headDigest(head)
     const key = this.threadKey(options.messages, options.sessionId)
     const fresh = freshOf(options.messages)
     if (
@@ -1797,10 +1807,9 @@ export class GeminiWebAdapter {
         this.threads.delete(key)
         this.threads.set(key, {
           ...prev,
-          head,
+          headDigest: headHash,
           inputDigest: historyDigest(options.messages),
           assistantDigest: assistantDigestOf(summary),
-          messages: options.messages.length,
           at: Date.now(),
         })
       }
@@ -1813,8 +1822,10 @@ export class GeminiWebAdapter {
 
     const resolvedCwd = workingDirectoryOf(systemText, options.messages, this.options.mediaDir)
     let session = await this.options.sessions.ensure(turnSignal)
-    let thread = isAuxiliary ? undefined : this.threadOf(key, head, options.messages, options.provider, session.carId)
+    let thread = isAuxiliary ? undefined : this.threadOf(key, headHash, options.messages, options.provider, session.carId, session.epoch)
     let threaded = thread !== undefined
+    let attachmentsFullReplay = !threaded
+    let mixedSwitched = false
     const queuedAttachments = !isAuxiliary && this.pendingAttachments.has(key)
       ? this.pendingAttachments.get(key)
       : []
@@ -2034,7 +2045,10 @@ export class GeminiWebAdapter {
       threaded = false
       pendingThreadedPrompt = undefined
       uploadedFor = undefined
-      images = await collectAttachments()
+      if (!attachmentsFullReplay) {
+        images = await collectAttachments()
+        attachmentsFullReplay = true
+      }
     }
 
     /** Whether an error is instance/car-scoped and recoverable by switching cars. */
@@ -2061,7 +2075,10 @@ export class GeminiWebAdapter {
       session = dropped === false
         ? await this.options.sessions.ensure(turnSignal)
         : await this.options.sessions.rebuild({ signal: turnSignal })
-      images = await collectAttachments()
+      if (!attachmentsFullReplay) {
+        images = await collectAttachments()
+        attachmentsFullReplay = true
+      }
     }
 
     /**
@@ -2076,6 +2093,7 @@ export class GeminiWebAdapter {
     const run = async () => {
       let healed = false
       let carSwitches = 0
+      let fastCarSwitches = 0
       let sameCarRetried = false
       let apologySwitched = false
       let threadReset = false
@@ -2097,7 +2115,7 @@ export class GeminiWebAdapter {
           if (!nothingShown) throw error
           // 1. Request-fixable: respell flagged words in place.
           if (error?.code === CODES.CONTENT_REFUSED && maskRetries < MAX_MASK_RETRIES) {
-            const newly = (error.refusedWords ?? []).filter((word) => word.length > 0 && !masked.has(word))
+            const newly = (error.refusedWords ?? []).filter((word) => [...word].length >= 2 && !masked.has(word))
             if (newly.length > 0) {
               maskRetries++
               for (const word of newly) masked.add(word)
@@ -2131,11 +2149,17 @@ export class GeminiWebAdapter {
           // Fast-failing quota/1061 cars get a larger switch budget so head-of-pool
           // dead accounts are skipped in one turn without surfacing outer retries.
           const fastSwitch = error?.code === CODES.QUOTA || error?.upstreamCode === CODE_ACCOUNT_UNAVAILABLE
-          const switchBudget = fastSwitch ? MAX_FAST_CAR_SWITCHES : MAX_CAR_SWITCHES
-          if (isCarLevelError(error) && carSwitches < switchBudget) {
-            carSwitches++
-            await switchCar(error?.message ?? 'car unavailable', carCooldownFor(error?.code, error?.upstreamCode))
-            continue
+          if (isCarLevelError(error)) {
+            if (fastSwitch && fastCarSwitches < MAX_FAST_CAR_SWITCHES) {
+              fastCarSwitches++
+              await switchCar(error?.message ?? 'car unavailable', carCooldownFor(error?.code, error?.upstreamCode))
+              continue
+            }
+            if (!fastSwitch && carSwitches < MAX_CAR_SWITCHES) {
+              carSwitches++
+              await switchCar(error?.message ?? 'car unavailable', carCooldownFor(error?.code, error?.upstreamCode))
+              continue
+            }
           }
           throw error
         }
@@ -2351,6 +2375,7 @@ export class GeminiWebAdapter {
               continue
             }
             internalCarSwitches++
+            const prevSession = session
             const prevCarId = session.carId
             if (requestedCarId !== undefined && typeof this.options.sessions.selectCar === 'function') {
               try {
@@ -2360,7 +2385,10 @@ export class GeminiWebAdapter {
                 threaded = false
                 pendingThreadedPrompt = undefined
                 uploadedFor = undefined
-                images = await collectAttachments()
+                if (!attachmentsFullReplay) {
+                  images = await collectAttachments()
+                  attachmentsFullReplay = true
+                }
                 roundExchanges.push({
                   call,
                   isError: false,
@@ -2394,6 +2422,8 @@ export class GeminiWebAdapter {
               } catch (error) {
                 if (turnSignal.aborted) throw error
                 switchFailed = true
+                this.options.sessions.restoreSession?.(prevSession)
+                session = prevSession
                 roundExchanges.push({
                   call,
                   isError: true,
@@ -2412,6 +2442,7 @@ export class GeminiWebAdapter {
             }
           }
           mixedExternalCalls = externalCalls
+          mixedSwitched = switched
           return turn
         }
         internalExchanges.push(...roundExchanges)
@@ -2419,14 +2450,18 @@ export class GeminiWebAdapter {
           if (newFiles.length > 0) {
             uploadedFor = undefined
             images = await collectAttachments()
+            attachmentsFullReplay = true
           }
         } else if (switchFailed) {
-          session = await this.options.sessions.ensure(turnSignal)
+          if (session === undefined) session = await this.options.sessions.ensure(turnSignal)
           thread = undefined
           threaded = false
           pendingThreadedPrompt = undefined
           uploadedFor = undefined
-          images = await collectAttachments()
+          if (!attachmentsFullReplay || newFiles.length > 0) {
+            images = await collectAttachments()
+            attachmentsFullReplay = true
+          }
         } else if (turn.conv && turn.resp) {
           thread = { conv: turn.conv, resp: turn.resp }
           threaded = true
@@ -2605,17 +2640,19 @@ export class GeminiWebAdapter {
     }
     yield { type: 'finish', reason }
 
-    if (!isAuxiliary && result.conv !== undefined && result.resp !== undefined) {
+    const currentEpoch = this.options.sessions.current?.epoch
+    const sessionStillLive = currentEpoch === undefined || session.epoch === undefined || currentEpoch === session.epoch
+    if (!isAuxiliary && !mixedSwitched && sessionStillLive && result.conv !== undefined && result.resp !== undefined) {
       const prev = this.threads.get(key)
       this.threads.delete(key)
       this.threads.set(key, {
         conv: result.conv,
         resp: result.resp,
-        head,
+        headDigest: headHash,
         carId: session.carId,
+        sessionEpoch: session.epoch,
         inputDigest: historyDigest(options.messages),
         assistantDigest: assistantDigestOf(emittedText, emittedCalls ?? []),
-        messages: options.messages.length,
         turns: threaded ? (prev?.turns ?? 0) + 1 : 1,
         at: Date.now(),
       })
@@ -2662,23 +2699,20 @@ export class GeminiWebAdapter {
    * @param {string} [carId] - current car id.
    * @returns {{ conv: string, resp: string } | undefined} the upstream ids.
    */
-  threadOf(key, head, messages, provider, carId) {
+  threadOf(key, headHash, messages, provider, carId, sessionEpoch) {
     const thread = this.threads.get(key)
     if (thread === undefined) return undefined
     if (
-      thread.head !== head
+      thread.headDigest !== headHash
       || thread.turns >= MAX_THREAD_TURNS
       || Date.now() - thread.at > SESSION_TTL_MS
       || (carId !== undefined && thread.carId !== undefined && thread.carId !== carId)
+      || (sessionEpoch !== undefined && thread.sessionEpoch !== undefined && thread.sessionEpoch !== sessionEpoch)
     ) {
       this.threads.delete(key)
       return undefined
     }
     if (Array.isArray(messages)) {
-      if (messages.length < thread.messages) {
-        this.threads.delete(key)
-        return undefined
-      }
       if (thread.inputDigest !== undefined) {
         const lastAssistantIdx = messages.findLastIndex((message) => message.role === 'assistant')
         if (lastAssistantIdx < 0) {

@@ -15,10 +15,11 @@ import (
 
 const (
 	MaxCarSwitches     = 3
-	MaxFastCarSwitches = 8
+	MaxFastCarSwitches = 12
 	ApologyRetries = 1
 	MaxMaskRetries = 3
-	MaxThreadTurns = 200
+	MaxThreadTurns   = 200
+	MaxCachedThreads = 200
 
 	DefaultContextWindow = 400000
 	DefaultMaxTokens     = 128000
@@ -115,7 +116,7 @@ type threadEntry struct {
 	CarID          string
 	Conv           string
 	Resp           string
-	Head           string
+	HeadHash       string
 	MsgCount       int
 	HistoryHash    string
 	LastAssistHash string
@@ -138,12 +139,23 @@ func NewAdapter(client *SiteClient, sessions *SessionManager, language string) *
 	if strings.TrimSpace(language) == "" {
 		language = "zh-CN"
 	}
-	return &Adapter{
+	a := &Adapter{
 		Client:   client,
 		Sessions: sessions,
 		Language: language,
 		threads:  make(map[string]*threadEntry),
 	}
+	if sessions != nil {
+		sessions.OnRebuild = a.ClearThreads
+	}
+	return a
+}
+
+// ClearThreads forgets every cached upstream conversation.
+func (a *Adapter) ClearThreads() {
+	a.mu.Lock()
+	clear(a.threads)
+	a.mu.Unlock()
 }
 
 // Complete runs a full Gemini-Web turn with session healing, car failover, and tool parsing.
@@ -155,10 +167,12 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 	tools, allowedTools := normalizeTools(req.Tools)
 	sysPrompt, nonSys := splitSystemAndMessages(req.Messages)
 	head := buildHead(tools, sysPrompt)
+	headHash := hashString(head)
 	threadKey := computeThreadKey(req.User, nonSys)
 
 	var (
 		carSwitches     = 0
+		fastCarSwitches = 0
 		authRetried     = false
 		transRetried    = false
 		threadDead      = false
@@ -182,7 +196,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 
 		var activeThread *threadEntry
 		if !forceReplay && threadKey != "" {
-			activeThread = a.matchThread(threadKey, sess.CarID, head, nonSys)
+			activeThread = a.matchThread(threadKey, sess.CarID, headHash, nonSys)
 		}
 
 		var promptText string
@@ -348,13 +362,17 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					continue
 				}
 				return nil, err
-			case CodeQuota, CodeRateLimit, CodeTimeout:
-				// TIMEOUT already spent 45-120s; skip same-car retry and switch cars directly.
-				limit := MaxCarSwitches
-				if gwErr.Code == CodeQuota {
-					limit = MaxFastCarSwitches
+			case CodeQuota:
+				if fastCarSwitches < MaxFastCarSwitches {
+					fastCarSwitches++
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+					forceReplay = true
+					continue
 				}
-				if carSwitches < limit {
+				return nil, err
+			case CodeRateLimit, CodeTimeout:
+				// TIMEOUT already spent 45-120s; skip same-car retry and switch cars directly.
+				if carSwitches < MaxCarSwitches {
 					carSwitches++
 					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
 					forceReplay = true
@@ -368,11 +386,16 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					forceReplay = true
 					continue
 				}
-				limit := MaxCarSwitches
 				if gwErr.UpstreamCode == UpstreamCodeAccountUnavailable {
-					limit = MaxFastCarSwitches
+					if fastCarSwitches < MaxFastCarSwitches {
+						fastCarSwitches++
+						a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+						forceReplay = true
+						continue
+					}
+					return nil, err
 				}
-				if gwErr.Retryable && carSwitches < limit {
+				if gwErr.Retryable && carSwitches < MaxCarSwitches {
 					carSwitches++
 					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
 					forceReplay = true
@@ -413,11 +436,12 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 
 		a.Sessions.UpdateCookies(sess.CarID, streamRes.Cookies)
 
-		// Check tool calls before flushing held-back text.
+		// Check tool calls before flushing held-back text; once prose has streamed,
+		// do not hijack the turn into tool_calls and double-emit.
 		var parsedCalls []ParsedToolCall
 		var hasCalls bool
-		if hasTools {
-			parsedCalls, hasCalls = ParseToolCalls(streamRes.Text, allowedTools, len(emittedText))
+		if hasTools && emittedText == "" {
+			parsedCalls, hasCalls = ParseToolCalls(streamRes.Text, allowedTools, 0)
 		}
 
 		// One-shot corrective retry on broken tool envelope or [invalid URL] redaction.
@@ -429,7 +453,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				} else {
 					retryPrompt = MalformedEnvelopeRetryPrompt
 				}
-			} else if hasCalls && HasInvalidURLPlaceholder(parsedCalls) && !strings.Contains(promptText, "[invalid URL]") {
+			} else if hasCalls && HasInvalidURLPlaceholder(parsedCalls) && !contextMentionsInvalidURL(sysPrompt, nonSys) {
 				retryPrompt = InvalidURLRetryPrompt
 			} else if hasCalls {
 				if p := MissingRequiredArgsPrompt(parsedCalls, tools); p != "" {
@@ -576,7 +600,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 
 		if threadKey != "" && streamRes.Conv != "" && streamRes.Resp != "" {
-			a.saveThread(threadKey, sess.CarID, streamRes.Conv, streamRes.Resp, head, nonSys, result)
+			a.saveThread(threadKey, sess.CarID, streamRes.Conv, streamRes.Resp, headHash, nonSys, result)
 		}
 		return result, nil
 	}
@@ -615,7 +639,7 @@ func splitSystemAndMessages(msgs []ChatMessage) (string, []ChatMessage) {
 	for _, m := range msgs {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		if role == "system" || role == "developer" {
-			text, _ := extractMessageContent(m.Content)
+			text, _ := extractTextAndAttachmentCount(m.Content)
 			if strings.TrimSpace(text) != "" {
 				sysParts = append(sysParts, strings.TrimSpace(text))
 			}
@@ -624,6 +648,55 @@ func splitSystemAndMessages(msgs []ChatMessage) (string, []ChatMessage) {
 		rest = append(rest, m)
 	}
 	return strings.Join(sysParts, "\n\n"), rest
+}
+
+func extractTextAndAttachmentCount(content any) (string, int) {
+	switch v := content.(type) {
+	case nil:
+		return "", 0
+	case string:
+		return v, 0
+	case []any:
+		var texts []string
+		attCount := 0
+		for _, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := m["type"].(string)
+			switch typ {
+			case "text", "input_text":
+				if s, ok := m["text"].(string); ok && s != "" {
+					texts = append(texts, s)
+				}
+			case "image_url", "input_image":
+				attCount++
+			}
+		}
+		return strings.Join(texts, "\n"), attCount
+	default:
+		raw, _ := json.Marshal(v)
+		return string(raw), 0
+	}
+}
+
+func contextMentionsInvalidURL(sysPrompt string, msgs []ChatMessage) bool {
+	if strings.Contains(sysPrompt, "[invalid URL]") {
+		return true
+	}
+	for _, m := range msgs {
+		text, _ := extractTextAndAttachmentCount(m.Content)
+		if strings.Contains(text, "[invalid URL]") {
+			return true
+		}
+		for _, tc := range m.ToolCalls {
+			if strings.Contains(tc.Function.Arguments, "[invalid URL]") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func buildHead(tools []ToolDef, sysPrompt string) string {
@@ -792,18 +865,28 @@ func formatFreshMessages(msgs []ChatMessage) (string, []RawAttachment) {
 	return strings.Join(lines, "\n\n"), atts
 }
 
+func hashString(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])[:32]
+}
+
 func computeThreadKey(user string, msgs []ChatMessage) string {
-	if strings.TrimSpace(user) != "" {
-		return "user:" + strings.TrimSpace(user)
-	}
+	firstHash := ""
 	for _, m := range msgs {
 		if strings.ToLower(strings.TrimSpace(m.Role)) == "user" {
-			text, _ := extractMessageContent(m.Content)
-			sum := sha256.Sum256([]byte(text))
-			return hex.EncodeToString(sum[:])[:32]
+			text, attCount := extractTextAndAttachmentCount(m.Content)
+			firstHash = hashString(fmt.Sprintf("%s\x00%d", text, attCount))
+			break
 		}
 	}
-	return ""
+	u := strings.TrimSpace(user)
+	if u != "" {
+		if firstHash != "" {
+			return "user:" + u + ":" + firstHash
+		}
+		return "user:" + u
+	}
+	return firstHash
 }
 
 func hashMessages(msgs []ChatMessage) string {
@@ -812,20 +895,35 @@ func hashMessages(msgs []ChatMessage) string {
 	return hex.EncodeToString(sum[:])[:32]
 }
 
-func (a *Adapter) matchThread(key, carID, head string, msgs []ChatMessage) *threadEntry {
+func hashAssistantMessage(m ChatMessage) string {
+	text, _ := extractTextAndAttachmentCount(m.Content)
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(text))
+	for _, tc := range m.ToolCalls {
+		b.WriteByte(0)
+		b.WriteString(tc.Function.Name)
+		b.WriteByte(0)
+		b.WriteString(tc.Function.Arguments)
+	}
+	return hashString(b.String())
+}
+
+func (a *Adapter) matchThread(key, carID, headHash string, msgs []ChatMessage) *threadEntry {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	entry, ok := a.threads[key]
 	if !ok {
 		return nil
 	}
-	if entry.CarID != carID || entry.Head != head || entry.Turns >= MaxThreadTurns || time.Since(entry.UpdatedAt) > SessionTTL {
+	if entry.CarID != carID || entry.HeadHash != headHash || entry.Turns >= MaxThreadTurns || time.Since(entry.UpdatedAt) > SessionTTL {
+		delete(a.threads, key)
 		return nil
 	}
 	if len(msgs) <= entry.MsgCount {
+		delete(a.threads, key)
 		return nil
 	}
-	// Verify prior history prefix matches the messages seen when the thread was saved.
+	// Verify prior history prefix and last assistant message match the saved thread.
 	lastAssist := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "assistant" {
@@ -834,15 +932,21 @@ func (a *Adapter) matchThread(key, carID, head string, msgs []ChatMessage) *thre
 		}
 	}
 	if lastAssist < 0 || lastAssist != entry.MsgCount {
+		delete(a.threads, key)
 		return nil
 	}
 	if hashMessages(msgs[:lastAssist]) != entry.HistoryHash {
+		delete(a.threads, key)
+		return nil
+	}
+	if entry.LastAssistHash != "" && hashAssistantMessage(msgs[lastAssist]) != entry.LastAssistHash {
+		delete(a.threads, key)
 		return nil
 	}
 	return entry
 }
 
-func (a *Adapter) saveThread(key, carID, conv, respID, head string, msgs []ChatMessage, res *ChatResult) {
+func (a *Adapter) saveThread(key, carID, conv, respID, headHash string, msgs []ChatMessage, res *ChatResult) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	turns := 1
@@ -855,14 +959,14 @@ func (a *Adapter) saveThread(key, carID, conv, respID, head string, msgs []ChatM
 		CarID:          carID,
 		Conv:           conv,
 		Resp:           respID,
-		Head:           head,
+		HeadHash:       headHash,
 		MsgCount:       len(msgs),
 		HistoryHash:    hashMessages(msgs),
-		LastAssistHash: hashMessages([]ChatMessage{assistMsg}),
+		LastAssistHash: hashAssistantMessage(assistMsg),
 		Turns:          turns,
 		UpdatedAt:      now,
 	}
-	if len(a.threads) > MaxThreadTurns {
+	if len(a.threads) > MaxCachedThreads {
 		var oldestKey string
 		var oldestAt time.Time
 		for k, e := range a.threads {
@@ -875,7 +979,7 @@ func (a *Adapter) saveThread(key, carID, conv, respID, head string, msgs []ChatM
 				oldestAt = e.UpdatedAt
 			}
 		}
-		if len(a.threads) > MaxThreadTurns && oldestKey != "" {
+		if len(a.threads) > MaxCachedThreads && oldestKey != "" {
 			delete(a.threads, oldestKey)
 		}
 	}
@@ -897,12 +1001,12 @@ func estimateTextTokens(s string) int {
 func estimateContextTokens(head string, msgs []ChatMessage) int {
 	bytes := len(head)
 	for _, m := range msgs {
-		text, atts := extractMessageContent(m.Content)
+		text, attCount := extractTextAndAttachmentCount(m.Content)
 		bytes += len(text) + 16
 		for _, tc := range m.ToolCalls {
 			bytes += len(tc.Function.Name) + len(tc.Function.Arguments) + 16
 		}
-		bytes += len(atts) * 1024
+		bytes += attCount * 1024
 	}
 	if bytes == 0 {
 		return 0

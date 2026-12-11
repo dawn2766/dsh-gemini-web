@@ -371,7 +371,7 @@ export function apply(ctx, config) {
   const updateAccount = async (mutate) => {
     const seam = credentialsOf(ctx)
     if (seam === undefined) throw Object.assign(new Error('no credential store'), { code: 'no-credentials' })
-    cacheVersion++
+    const version = ++cacheVersion
     cached = undefined
     const next = await seam.modifyRecord(recordKeyFor(seam, RECORD_ID), async (record) => {
       const document = mutate(readDocument(record, defaults))
@@ -379,8 +379,7 @@ export function apply(ctx, config) {
       return { kind: 'grant', payload: document }
     })
     const resolved = next === undefined ? undefined : readDocument(next, defaults)
-    cacheVersion++
-    cached = resolved
+    if (version === cacheVersion) cached = resolved
     return resolved
   }
 

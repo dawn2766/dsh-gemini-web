@@ -190,6 +190,10 @@ export class SessionManager {
     this.plan = undefined
     /** Timestamp when {@link plan} was fetched. */
     this.planAt = 0
+    /** Single-flight login promise shared across concurrent callers. */
+    this.loginPending = undefined
+    /** Monotonic counter incremented on every enter() so same-car rebuilds are distinguishable. */
+    this.sessionEpoch = 0
   }
 
   /** Whether a held session is still young enough to trust. */
@@ -274,6 +278,40 @@ export class SessionManager {
   }
 
   /**
+   * Restore a previously held session when an explicit car switch finds no alternative car.
+   * @param {Snapshot | undefined} snapshot - previous session to reinstate.
+   * @returns {boolean} whether the session was restored.
+   */
+  restoreSession(snapshot) {
+    if (snapshot === undefined || this.current !== undefined) return false
+    this.current = snapshot
+    this.carId = snapshot.carId
+    this.discardStored = false
+    if (snapshot.carId !== undefined) {
+      this.rejectedCars.delete(snapshot.carId)
+      this.hardCooldownCars.delete(snapshot.carId)
+    }
+    return true
+  }
+
+  /** Single-flight login shared across concurrent callers (e.g. listAvailableCars + getPlanInfo). */
+  _login(account, signal) {
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+    if (this.controller.signal.aborted) return Promise.reject(this.controller.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+    if (this.loginPending !== undefined) return raceSignal(this.loginPending, signal)
+    const task = this.site.login(account.base, account, this.controller.signal).then((cookies) => {
+      this.authCookies = cookies
+      this.authAt = Date.now()
+      return cookies
+    }).finally(() => {
+      if (this.loginPending === task) this.loginPending = undefined
+    })
+    task.catch(() => {})
+    this.loginPending = task
+    return raceSignal(task, signal)
+  }
+
+  /**
    * Obtain reusable login cookies for the current account without disturbing an
    * active session.
    * @param {object} account - configured account.
@@ -310,9 +348,7 @@ export class SessionManager {
       this.authAt = stored.at
       return { cookies: stored.cookies, fresh: false }
     }
-    const cookies = await this.site.login(account.base, account, signal)
-    this.authCookies = cookies
-    this.authAt = Date.now()
+    const cookies = await this._login(account, signal)
     return { cookies, fresh: true }
   }
 
@@ -466,6 +502,7 @@ export class SessionManager {
     this.planAt = 0
     this.rejectedCars.clear()
     this.hardCooldownCars.clear()
+    this.loginPending = undefined
   }
 
   /**
@@ -536,15 +573,16 @@ export class SessionManager {
       && stored.carType === account.carType
       && stored.credHash === hash
       && Date.now() - stored.at < SESSION_TTL_MS) {
+      const adopted = { ...stored, epoch: ++this.sessionEpoch }
       if (gen === this.generation) {
-        this.current = stored
-        this.carId = stored.carId
-        this.authCookies = stored.cookies
-        this.authAt = stored.at
+        this.current = adopted
+        this.carId = adopted.carId
+        this.authCookies = adopted.cookies
+        this.authAt = adopted.at
         this.hasEntered = true
       }
-      this.options.log?.(`session adopted from the last run (car ${stored.carId})`)
-      return stored
+      this.options.log?.(`session adopted from the last run (car ${adopted.carId})`)
+      return adopted
     }
 
     // Reuse the existing login cookie when switching cars so we avoid creating
@@ -564,11 +602,7 @@ export class SessionManager {
     }
 
     // Nothing usable persisted (or forced refresh / expired login): one login, then a car.
-    const loginCookies = await this.site.login(account.base, account, signal)
-    if (gen === this.generation) {
-      this.authCookies = loginCookies
-      this.authAt = Date.now()
-    }
+    const loginCookies = await this._login(account, signal)
     return this.enterWithFallback(account, loginCookies, rejected, signal, gen)
   }
 
@@ -592,7 +626,7 @@ export class SessionManager {
         return await this.enter(account, cookies, wanted, signal, gen)
       } catch (error) {
         if (shouldStop(error)) throw error
-        this.discardCar(wanted)
+        this.discardCar(wanted, carCooldownFor(error?.code, error?.upstreamCode))
         dead.add(wanted)
         rejected.add(wanted)
         this.options.log?.(`car ${wanted} refused: ${error?.message ?? 'unknown'}`)
@@ -629,7 +663,7 @@ export class SessionManager {
       } catch (error) {
         lastError = error
         if (shouldStop(error)) throw error
-        this.discardCar(car.carID)
+        this.discardCar(car.carID, carCooldownFor(error?.code, error?.upstreamCode))
         rejected.add(car.carID)
         this.options.log?.(`car ${car.carID} refused: ${error?.message ?? 'unknown'}`)
       }
@@ -678,6 +712,7 @@ export class SessionManager {
       cookies: all,
       tokens,
       at: this.authAt > 0 ? this.authAt : Date.now(),
+      epoch: ++this.sessionEpoch,
     }
     if (gen !== this.generation) return snapshot
     const wasEntered = this.hasEntered

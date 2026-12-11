@@ -26,7 +26,7 @@ const (
 	pluginLogo   = "https://raw.githubusercontent.com/dawn2766/dsh-gemini-web/main/icon.svg"
 )
 
-var pluginVersion = "0.1.11"
+var pluginVersion = "0.1.12"
 
 // PluginConfig is unmarshaled from plugins.configs.gemini-web in CLIProxyAPI config.yaml.
 type PluginConfig struct {
@@ -304,13 +304,19 @@ func handleModelRoute(request []byte) []byte {
 	})
 }
 
+// splitModelLevel separates an optional "(level)" thinking suffix from a model id.
+func splitModelLevel(model string) (string, string) {
+	name := strings.TrimSpace(model)
+	if i := strings.Index(name, "("); i > 0 && strings.HasSuffix(name, ")") {
+		return strings.TrimSpace(name[:i]), strings.TrimSpace(name[i+1 : len(name)-1])
+	}
+	return name, ""
+}
+
 // isGeminiWebModel reports whether model (optionally with a "(level)" thinking
 // suffix) is one of the models served by this plugin.
 func isGeminiWebModel(model string) bool {
-	name := strings.TrimSpace(model)
-	if i := strings.Index(name, "("); i > 0 && strings.HasSuffix(name, ")") {
-		name = name[:i]
-	}
+	name, _ := splitModelLevel(model)
 	for _, m := range Models() {
 		if strings.EqualFold(name, m.ID) {
 			return true
@@ -382,6 +388,11 @@ func decodeChatRequest(rpcReq rpcExecutorRequest) (geminiweb.ChatRequest, error)
 	if strings.TrimSpace(rpcReq.Model) != "" {
 		chatReq.Model = strings.TrimSpace(rpcReq.Model)
 	}
+	baseModel, suffixLevel := splitModelLevel(chatReq.Model)
+	chatReq.Model = baseModel
+	if suffixLevel != "" && strings.TrimSpace(chatReq.ReasoningEffort) == "" {
+		chatReq.ReasoningEffort = suffixLevel
+	}
 	if chatReq.Model == "" {
 		chatReq.Model = "gemini-auto"
 	}
@@ -402,7 +413,9 @@ func (r *Runtime) handleExecute(request []byte) []byte {
 		return abiErrorEnvelope(pluginabi.ErrorCodeRequestScoped, err.Error(), http.StatusBadRequest, false)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	r.wg.Add(1)
+	defer r.wg.Done()
+	ctx, cancel := context.WithTimeout(r.streamBaseContext(), 5*time.Minute)
 	defer cancel()
 
 	res, err := adapter.Complete(ctx, chatReq, geminiweb.StreamCallbacks{})
@@ -443,7 +456,9 @@ func (r *Runtime) handleExecuteStream(request []byte) []byte {
 	}
 
 	// Fallback synchronous chunked response if host did not supply a StreamID.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	r.wg.Add(1)
+	defer r.wg.Done()
+	ctx, cancel := context.WithTimeout(r.streamBaseContext(), 5*time.Minute)
 	defer cancel()
 	var chunks []pluginapi.ExecutorStreamChunk
 	streamID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
@@ -485,8 +500,12 @@ func (r *Runtime) runAsyncStream(streamID string, adapter *geminiweb.Adapter, ch
 	completionID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	created := time.Now().Unix()
 	roleSent := false
+	emitFailed := false
 
 	emit := func(payload []byte) {
+		if emitFailed {
+			return
+		}
 		reqBytes, err := json.Marshal(rpcStreamEmitRequest{
 			StreamID: streamID,
 			Payload:  payload,
@@ -495,6 +514,7 @@ func (r *Runtime) runAsyncStream(streamID string, adapter *geminiweb.Adapter, ch
 			return
 		}
 		if _, err := r.hostCaller(pluginabi.MethodHostStreamEmit, reqBytes); err != nil {
+			emitFailed = true
 			cancel()
 		}
 	}

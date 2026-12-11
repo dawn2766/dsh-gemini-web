@@ -4526,6 +4526,191 @@ await check('listCars throws retryable SERVER on non-AUTH error payload instead 
   )
 })
 
+await check('switch_car failure restores previous session and informs the model instead of double-throwing', async () => {
+  let restored = false
+  const prevSession = { base: 'https://x', carId: 'car-only', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }
+  let activeSession = prevSession
+  let calls = 0
+  const prompts = []
+  const site = {
+    streamTurn: async (session, payload) => {
+      calls++
+      prompts.push(payload.inner[0][0])
+      if (calls === 1) {
+        return {
+          text: JSON.stringify({ tool_calls: [{ name: 'switch_car', arguments: { reason: 'quota' } }] }),
+          steps: [], conv: 'c-1', resp: 'r-1', media: [],
+        }
+      }
+      assert.equal(session.carId, 'car-only')
+      return { text: 'No other car is available right now.', steps: [], conv: 'c-2', resp: 'r-2', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      get current() { return activeSession },
+      ensure: async () => activeSession,
+      warm() {},
+      invalidate() { activeSession = undefined; return true },
+      discardCar() {},
+      restoreSession(snap) { restored = true; activeSession = snap; return true },
+      rebuild: async () => { throw new GeminiWebError('all 1 usable cars are exhausted', CODES.QUOTA) },
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const tools = [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }]
+  const chunks = []
+  for await (const c of adapter.generate({
+    model: 'gemini-neon',
+    tools,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'draw' }] }],
+  })) chunks.push(c)
+  assert.equal(restored, true)
+  assert.equal(calls, 2)
+  assert.ok(prompts[1].includes('Could not switch to another car'))
+  assert.equal(chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')?.block?.text, 'No other car is available right now.')
+})
+
+await check('mixed switch_car + external tool does not bind old car conv/resp to the new car', async () => {
+  let activeCar = 'car-1'
+  let epoch = 1
+  const seenConvs = []
+  let calls = 0
+  const site = {
+    streamTurn: async (session, payload) => {
+      calls++
+      seenConvs.push({ carId: session.carId, conv: payload.inner?.[2]?.[0] })
+      if (calls === 1) {
+        return {
+          text: JSON.stringify({
+            tool_calls: [
+              { name: 'switch_car', arguments: { reason: 'quota' } },
+              { name: 'read', arguments: { path: 'a.txt' } },
+            ],
+          }),
+          steps: [], conv: 'conv-from-car-1', resp: 'resp-from-car-1', media: [],
+        }
+      }
+      return { text: 'Read finished on car-2.', steps: [], conv: 'conv-from-car-2', resp: 'resp-from-car-2', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      get current() { return { base: 'https://x', carId: activeCar, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch } },
+      ensure: async () => ({ base: 'https://x', carId: activeCar, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch }),
+      warm() {},
+      invalidate() { return true },
+      discardCar() {},
+      rebuild: async () => {
+        activeCar = 'car-2'
+        epoch++
+        adapter.clearThreads()
+        return { base: 'https://x', carId: activeCar, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch }
+      },
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const tools = [{ name: 'read', description: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } }]
+  const u1 = { role: 'user', content: [{ type: 'text', text: 'check a.txt' }] }
+  const firstChunks = []
+  for await (const c of adapter.generate({ sessionId: 'mix-1', model: 'gemini-neon', tools, messages: [u1] })) firstChunks.push(c)
+  const tc = firstChunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.equal(tc?.name, 'read')
+  const msgs2 = [
+    u1,
+    { role: 'assistant', content: [{ type: 'tool-call', id: tc.id, name: 'read', arguments: tc.arguments }] },
+    { role: 'tool', toolCallId: tc.id, content: [{ type: 'text', text: 'hello' }] },
+  ]
+  for await (const _ of adapter.generate({ sessionId: 'mix-1', model: 'gemini-neon', tools, messages: msgs2 })) {}
+  assert.deepEqual(seenConvs, [
+    { carId: 'car-1', conv: undefined },
+    { carId: 'car-2', conv: undefined },
+  ])
+})
+
+await check('pruning ephemeral timestamps or developer notices preserves threaded continuation', async () => {
+  const seenConvs = []
+  let calls = 0
+  const site = {
+    streamTurn: async (_session, payload) => {
+      calls++
+      seenConvs.push(payload.inner?.[2]?.[0])
+      return { text: calls === 1 ? 'First reply' : 'Second reply', steps: [], conv: 'c-keep', resp: `r-${calls}`, media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      current: { base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 },
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }),
+      warm() {},
+      invalidate() { return true },
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const u1 = { role: 'user', content: [{ type: 'text', text: 'hello' }] }
+  const ts1 = { role: 'user', content: [{ type: 'text', text: 'Time sampled while preparing turn 1: 2026-01-01' }] }
+  const ts2 = { role: 'user', content: [{ type: 'text', text: 'Time sampled while preparing turn 2: 2026-01-01' }] }
+  const dev = { role: 'developer', content: [{ type: 'text', text: 'internal notice' }] }
+  for await (const _ of adapter.generate({ sessionId: 'prune-1', model: 'gemini-neon', messages: [ts1, dev, ts2, u1] })) {}
+  // Turn 2: DSH stripped ts1, ts2, and dev, so messages.length (3) < previous messages.length (4).
+  const msgs2 = [
+    u1,
+    { role: 'assistant', content: [{ type: 'text', text: 'First reply' }] },
+    { role: 'user', content: [{ type: 'text', text: 'follow up' }] },
+  ]
+  for await (const _ of adapter.generate({ sessionId: 'prune-1', model: 'gemini-neon', messages: msgs2 })) {}
+  assert.deepEqual(seenConvs, [undefined, 'c-keep'])
+})
+
+await check('fast quota switches use separate budget (up to 12) and do not exhaust slow car switches', async () => {
+  let calls = 0
+  let carIdx = 1
+  const site = createSiteClient(async () => {
+    calls++
+    if (calls <= 10) return upstreamResponse([errorFrame(1173, '已达到用量上限。（1173）')])
+    if (calls === 11) return upstreamResponse([errorFrame(1155, 'rate limited')])
+    return upstreamResponse([frameWith('recovered after 10 quota + 1 rate limit')])
+  })
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: `car-${carIdx}`, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => {
+        carIdx++
+        return { base: 'https://x', carId: `car-${carIdx}`, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
+      },
+      warm() {},
+      invalidate() { return true },
+      discardCar() {},
+    },
+    readAccount: async () => ({ language: 'zh-CN' }),
+    readImage: async () => undefined,
+  })
+  let text = ''
+  for await (const chunk of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+    if (chunk.type === 'text-delta') text += chunk.text
+  }
+  assert.equal(text, 'recovered after 10 quota + 1 rate limit')
+  assert.equal(calls, 12)
+})
+
+await check('streamTurn classifies HTTP 500 context-overflow body as CONTEXT_WINDOW_EXCEEDED', async () => {
+  const site = createSiteClient(async () => new Response('request entity too large: context length exceeded', { status: 500 }))
+  await assert.rejects(
+    () => site.streamTurn(
+      { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { inner: buildInner('hello', undefined, { mode: 6, level: 0, language: 'en-US' }), mode: 6, level: 0, language: 'en-US' },
+    ),
+    (err) => err instanceof GeminiWebError && err.code === CODES.CONTEXT_WINDOW_EXCEEDED,
+  )
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

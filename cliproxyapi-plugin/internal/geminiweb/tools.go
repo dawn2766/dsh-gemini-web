@@ -40,7 +40,6 @@ var (
 	brokenEnvelopeRE = regexp.MustCompile(`(?s)^\s*(?:` + "```" + `(?:json)?\s*)?\{\s*(?:"tool_calls"\s*:|"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:)`) 
 	fencedBlockRE    = regexp.MustCompile(`(?s)` + "```" + `(?:json)?\s*\n(.*?)\n?` + "```")
 	mdAutoLinkRE     = regexp.MustCompile(`\[([^\]]+)\]\((https?://[^)\s]+)\)`)
-	trailingCommaRE  = regexp.MustCompile(`,(\s*[}\]])`)
 )
 
 // ToolsPreamble builds the prompt head instructing Gemini-Web how to emit tool calls.
@@ -103,98 +102,213 @@ type objSlice struct {
 
 func objectSlices(text string) []objSlice {
 	var out []objSlice
-	depth := 0
-	start := -1
-	inStr := false
-	esc := false
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if start < 0 {
-			if c == '{' {
-				start = i
-				depth = 1
-				inStr = false
-				esc = false
-			}
-			continue
-		}
-		if inStr {
-			if esc {
-				esc = false
+	for idx := strings.IndexByte(text, '{'); idx >= 0; {
+		depth := 0
+		inStr := false
+		esc := false
+		closed := -1
+		for cursor := idx; cursor < len(text); cursor++ {
+			c := text[cursor]
+			if inStr {
+				if esc {
+					esc = false
+				} else if c == '\\' {
+					esc = true
+				} else if c == '"' {
+					inStr = false
+				}
 				continue
 			}
-			if c == '\\' {
-				esc = true
-			} else if c == '"' {
-				inStr = false
+			switch c {
+			case '"':
+				inStr = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					out = append(out, objSlice{start: idx, end: cursor + 1, raw: text[idx : cursor+1]})
+					closed = cursor
+				}
 			}
-			continue
-		}
-		switch c {
-		case '"':
-			inStr = true
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				out = append(out, objSlice{start: start, end: i + 1, raw: text[start : i+1]})
-				start = -1
+			if closed >= 0 {
+				break
 			}
 		}
+		nextFrom := idx + 1
+		if closed >= 0 {
+			nextFrom = closed + 1
+		}
+		if nextFrom >= len(text) {
+			break
+		}
+		rel := strings.IndexByte(text[nextFrom:], '{')
+		if rel < 0 {
+			break
+		}
+		idx = nextFrom + rel
 	}
 	return out
 }
 
-// RepairJSON fixes common LLM JSON glitches (raw newlines/tabs, lone backslashes,
-// trailing commas) inside JSON payloads.
+func nextNonWS(s string, from int) int {
+	i := from
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		i++
+	}
+	return i
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func looksLikeObjectKey(s string, quoteIdx int) bool {
+	for p := quoteIdx + 1; p < len(s); p++ {
+		c := s[p]
+		if c == '\\' {
+			p++
+			continue
+		}
+		if c == '\n' || c == '\r' {
+			return false
+		}
+		if c == '"' {
+			j := nextNonWS(s, p+1)
+			return j < len(s) && s[j] == ':'
+		}
+	}
+	return false
+}
+
+// RepairJSON fixes common LLM JSON glitches (unescaped inner double quotes,
+// raw newlines/tabs, lone backslashes, and trailing commas outside strings).
 func RepairJSON(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw) + 16)
-	inStr := false
-	esc := false
+	var stack []byte
+	expect := "value"
 	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if !inStr {
-			if c == '"' {
-				inStr = true
+		ch := raw[i]
+		if ch == '"' {
+			var parent byte
+			if len(stack) > 0 {
+				parent = stack[len(stack)-1]
 			}
-			b.WriteByte(c)
+			isKey := parent == '{' && expect == "key"
+			b.WriteByte('"')
+			i++
+			for ; i < len(raw); i++ {
+				c := raw[i]
+				if c == '\\' {
+					validEscape := false
+					if i+1 < len(raw) {
+						next := raw[i+1]
+						switch next {
+						case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+							validEscape = true
+						case 'u':
+							if i+5 < len(raw) && isHexDigit(raw[i+2]) && isHexDigit(raw[i+3]) && isHexDigit(raw[i+4]) && isHexDigit(raw[i+5]) {
+								validEscape = true
+							}
+						}
+					}
+					if validEscape {
+						b.WriteByte('\\')
+						b.WriteByte(raw[i+1])
+						i++
+					} else {
+						// Escape lone backslashes (e.g. Windows paths \U, regex \d, \.) so json.Unmarshal succeeds.
+						b.WriteString("\\\\")
+					}
+					continue
+				}
+				if c == '\n' {
+					b.WriteString("\\n")
+					continue
+				}
+				if c == '\r' {
+					b.WriteString("\\r")
+					continue
+				}
+				if c == '\t' {
+					b.WriteString("\\t")
+					continue
+				}
+				if c == '"' {
+					j := nextNonWS(raw, i+1)
+					closes := false
+					if isKey {
+						closes = j < len(raw) && raw[j] == ':'
+					} else if parent == '{' {
+						if j >= len(raw) {
+							closes = true
+						} else if raw[j] == '}' {
+							k := nextNonWS(raw, j+1)
+							closes = k >= len(raw) || raw[k] == '}' || raw[k] == ']' || raw[k] == ','
+						} else if raw[j] == ',' {
+							k := nextNonWS(raw, j+1)
+							closes = k < len(raw) && (raw[k] == '}' || (raw[k] == '"' && looksLikeObjectKey(raw, k)))
+						}
+					} else if parent == '[' {
+						closes = j >= len(raw) || raw[j] == ']' || raw[j] == ','
+					} else {
+						closes = j >= len(raw)
+					}
+					if closes {
+						b.WriteByte('"')
+						break
+					}
+					b.WriteString("\\\"")
+					continue
+				}
+				b.WriteByte(c)
+			}
+			if isKey {
+				expect = "colon"
+			} else if parent == '{' {
+				expect = "comma"
+			}
 			continue
 		}
-		if esc {
-			switch c {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u':
-				b.WriteByte('\\')
-				b.WriteByte(c)
-			default:
-				// Double-escape lone invalid backslashes (e.g. Windows paths).
-				b.WriteString("\\\\")
-				b.WriteByte(c)
+		switch ch {
+		case '{':
+			stack = append(stack, '{')
+			expect = "key"
+			b.WriteByte(ch)
+		case '[':
+			stack = append(stack, '[')
+			expect = "value"
+			b.WriteByte(ch)
+		case '}', ']':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
 			}
-			esc = false
-			continue
-		}
-		switch c {
-		case '\\':
-			esc = true
-		case '"':
-			inStr = false
-			b.WriteByte(c)
-		case '\n':
-			b.WriteString("\\n")
-		case '\r':
-			b.WriteString("\\r")
-		case '\t':
-			b.WriteString("\\t")
+			if len(stack) > 0 && stack[len(stack)-1] == '{' {
+				expect = "comma"
+			} else {
+				expect = "value"
+			}
+			b.WriteByte(ch)
+		case ':':
+			expect = "value"
+			b.WriteByte(ch)
+		case ',':
+			j := nextNonWS(raw, i+1)
+			if j < len(raw) && (raw[j] == '}' || raw[j] == ']') {
+				continue
+			}
+			if len(stack) > 0 && stack[len(stack)-1] == '{' {
+				expect = "key"
+			} else {
+				expect = "value"
+			}
+			b.WriteByte(ch)
 		default:
-			b.WriteByte(c)
+			b.WriteByte(ch)
 		}
 	}
-	if esc {
-		b.WriteString("\\\\")
-	}
-	return trailingCommaRE.ReplaceAllString(b.String(), "$1")
+	return b.String()
 }
 
 func unmarshalLooseObject(raw string) (map[string]any, bool) {
