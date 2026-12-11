@@ -467,12 +467,12 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		if hasTools && emittedText == "" && streamRes.Conv != "" && streamRes.Resp != "" {
 			var retryPrompt string
 			if !hasCalls && LooksLikeBrokenEnvelope(streamRes.Text) {
-				if strings.Contains(streamRes.Text, "[invalid URL]") {
+				if strings.Contains(streamRes.Text, "[invalid URL]") || strings.Contains(streamRes.Text, "/search?q=") {
 					retryPrompt = InvalidURLRetryPrompt
 				} else {
 					retryPrompt = MalformedEnvelopeRetryPrompt
 				}
-			} else if hasCalls && HasInvalidURLPlaceholder(parsedCalls) && !contextMentionsInvalidURL(sysPrompt, nonSys) {
+			} else if hasCalls && HasCorruptedToolArgs(parsedCalls, latestDirectUserText(nonSys)) {
 				retryPrompt = InvalidURLRetryPrompt
 			} else if hasCalls {
 				if p := MissingRequiredArgsPrompt(parsedCalls, tools); p != "" {
@@ -702,22 +702,23 @@ func extractTextAndAttachmentCount(content any) (string, int) {
 	}
 }
 
-func contextMentionsInvalidURL(sysPrompt string, msgs []ChatMessage) bool {
-	if strings.Contains(sysPrompt, "[invalid URL]") {
-		return true
-	}
-	for _, m := range msgs {
-		text, _ := extractTextAndAttachmentCount(m.Content)
-		if strings.Contains(text, "[invalid URL]") {
-			return true
+func latestDirectUserText(msgs []ChatMessage) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) != "user" {
+			continue
 		}
-		for _, tc := range m.ToolCalls {
-			if strings.Contains(tc.Function.Arguments, "[invalid URL]") {
-				return true
-			}
+		text, _ := extractTextAndAttachmentCount(msgs[i].Content)
+		trimmed := strings.TrimLeft(text, " \t\r\n")
+		if trimmed == "" || strings.HasPrefix(trimmed, "<system-reminder>") {
+			continue
 		}
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "time sampled while preparing turn ") || strings.HasPrefix(lower, "background subagent ") {
+			continue
+		}
+		return trimmed
 	}
-	return false
+	return ""
 }
 
 func buildHead(tools []ToolDef, sysPrompt string) string {

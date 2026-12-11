@@ -20,7 +20,7 @@ const (
 
 	MalformedEnvelopeRetryPrompt = `Your previous response attempted a tool call but was not valid JSON. Reply with ONLY a valid JSON object matching {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} with properly escaped backslashes (\\), quotes (\"), and newlines (\n), or answer in plain prose.`
 
-	InvalidURLRetryPrompt = `Your previous tool call contained a redacted "[invalid URL]" placeholder. Re-emit ONLY the valid {"tool_calls":[...]} JSON object, escaping dots in URLs/hostnames as \u002e and colons as \u003a if needed so the site does not redact them.`
+	InvalidURLRetryPrompt = `Upstream Gemini-Web corrupted a URL, domain, IP, filename, dotted identifier, or angle-bracketed token in your previous tool_calls arguments (replacing it with "[invalid URL]" or a "/search?q=..." link). Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Inside JSON string values, escape "." as \u002e, ":" as \u003a, "<" as \u003c, and ">" as \u003e (for example: Date\u002enow, target\u002eis_file, file\u002emd, \u003cpath\u003apath\u003e, http\u003a//127\u002e0\u002e0\u002e1\u003a7897) so JSON decoding restores the exact original text.`
 )
 
 // ToolDef is a normalized tool definition from OpenAI chat completions.
@@ -508,11 +508,37 @@ func unwrapSearchURL(raw string) (string, bool) {
 	return "", false
 }
 
-// HasInvalidURLPlaceholder reports whether any string in parsed tool calls contains "[invalid URL]".
-func HasInvalidURLPlaceholder(calls []ParsedToolCall) bool {
+func someStringLeaf(v any, pred func(string) bool) bool {
+	switch val := v.(type) {
+	case string:
+		return pred(val)
+	case []any:
+		for _, item := range val {
+			if someStringLeaf(item, pred) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range val {
+			if someStringLeaf(item, pred) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasCorruptedToolArgs reports whether any parsed tool call carries an
+// upstream-injected "[invalid URL]" placeholder or residual "/search?q=" rewrite.
+func HasCorruptedToolArgs(calls []ParsedToolCall, latestUserText string) bool {
+	allowInvalid := strings.Contains(latestUserText, "[invalid URL]")
 	for _, c := range calls {
-		raw, err := json.Marshal(c.Arguments)
-		if err == nil && strings.Contains(string(raw), "[invalid URL]") {
+		if someStringLeaf(c.Arguments, func(s string) bool {
+			if !allowInvalid && strings.Contains(s, "[invalid URL]") {
+				return true
+			}
+			return hasCorruptedSearchURL(s, latestUserText)
+		}) {
 			return true
 		}
 	}

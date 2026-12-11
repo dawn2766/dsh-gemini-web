@@ -4831,6 +4831,108 @@ await check('workingDirectoryOf ignores tool-output cd lines', async () => {
   assert.deepEqual(workingDirectoryOf(system, messages), { cwd: sysDir, isWorkspace: true })
 })
 
+await check('adapter still retries [invalid URL] and /search?q= tool corruption even after earlier subagent/history mentions', async () => {
+  const prompts = []
+  let turnCount = 0
+  const proxySearch = 'https://' + 'gs.proxy.example/gemini/official/search?q='
+  const site = {
+    streamTurn: async (_session, payload) => {
+      prompts.push(payload.inner[0][0])
+      turnCount++
+      if (turnCount === 1) {
+        return {
+          text: JSON.stringify({
+            tool_calls: [
+              {
+                name: 'edit',
+                arguments: {
+                  file_path: 'app/backend/app.py',
+                  old_string: `@app.get("/${proxySearch}path:path")\n    if [invalid URL]_file():`,
+                  new_string: 'ok',
+                },
+              },
+            ],
+          }),
+          steps: [], conv: 'c-edit', resp: 'r-edit-1', media: [],
+        }
+      }
+      return {
+        text: '{"tool_calls":[{"name":"edit","arguments":{"file_path":"app/backend/app.py","old_string":"@app\\u002eget(\"/\\u003cpath\\u003apath\\u003e\")\\n    if target\\u002eis_file():","new_string":"ok"}}]}',
+        steps: [], conv: 'c-edit', resp: 'r-edit-2', media: [],
+      }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {}, invalidate() {},
+      rebuild: async () => ({ base: 'https://chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const c of adapter.generate({
+    model: 'gemini-neon',
+    tools: [{ name: 'edit' }],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Fix backend issues' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Previous note with [invalid URL]' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Background subagent reviewer finished.\nIts closing message: [invalid URL]() failed' }] },
+    ],
+  })) chunks.push(c)
+  assert.equal(prompts.length, 2, 'must retry even when assistant/subagent history contains [invalid URL]')
+  assert.ok(prompts[1].includes('\\u003c'), 'retry prompt includes angle-bracket escape guidance')
+  const call = chunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.deepEqual(JSON.parse(call.block.arguments), {
+    file_path: 'app/backend/app.py',
+    old_string: '@app.get("/<path:path>")\n    if target.is_file():',
+    new_string: 'ok',
+  })
+
+  // Also retry when ONLY a proxy /search?q= rewrite appears (no [invalid URL]).
+  let searchOnlyTurns = 0
+  const site2 = {
+    streamTurn: async () => {
+      searchOnlyTurns++
+      if (searchOnlyTurns === 1) {
+        return {
+          text: JSON.stringify({
+            tool_calls: [{ name: 'edit', arguments: { file_path: 'app.py', old_string: `@app.get("/${proxySearch}path:path")`, new_string: 'ok' } }],
+          }),
+          steps: [], conv: 'c-sq', resp: 'r-sq-1', media: [],
+        }
+      }
+      return {
+        text: '{"tool_calls":[{"name":"edit","arguments":{"file_path":"app.py","old_string":"@app.get(\"/\\u003cpath\\u003apath\\u003e\")","new_string":"ok"}}]}',
+        steps: [], conv: 'c-sq', resp: 'r-sq-2', media: [],
+      }
+    },
+  }
+  const adapter2 = new GeminiWebAdapter({
+    site: site2,
+    sessions: {
+      ensure: async () => ({ base: 'https://chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {}, invalidate() {},
+      rebuild: async () => ({ base: 'https://chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks2 = []
+  for await (const c of adapter2.generate({
+    model: 'gemini-neon',
+    tools: [{ name: 'edit' }],
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Update route in app.py' }] }],
+  })) chunks2.push(c)
+  assert.equal(searchOnlyTurns, 2, 'must retry on residual proxy /search?q= corruption')
+  const call2 = chunks2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.equal(JSON.parse(call2.block.arguments).old_string, '@app.get("/<path:path>")')
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

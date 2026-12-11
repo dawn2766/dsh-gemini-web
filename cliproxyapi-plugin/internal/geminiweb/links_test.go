@@ -86,3 +86,42 @@ func TestStreamSafeLength(t *testing.T) {
 		}
 	}
 }
+
+func TestHasCorruptedToolArgsAndLatestDirectUserText(t *testing.T) {
+	msgs := []ChatMessage{
+		{Role: "user", Content: "Fix backend routes"},
+		{Role: "assistant", Content: "Prior note with [invalid URL]"},
+		{Role: "user", Content: "Background subagent reviewer finished.\n[invalid URL]() failed"},
+		{Role: "user", Content: "<system-reminder>internal [invalid URL]</system-reminder>"},
+	}
+	if got := latestDirectUserText(msgs); got != "Fix backend routes" {
+		t.Fatalf("latestDirectUserText = %q, want %q", got, "Fix backend routes")
+	}
+
+	invCalls := []ParsedToolCall{{
+		Name:      "edit",
+		Arguments: map[string]any{"old_string": "if [invalid URL]_file():"},
+	}}
+	if !HasCorruptedToolArgs(invCalls, latestDirectUserText(msgs)) {
+		t.Fatalf("expected [invalid URL] corruption to be detected")
+	}
+	if HasCorruptedToolArgs(invCalls, "grep for [invalid URL] in code") {
+		t.Fatalf("expected intentional user [invalid URL] mention to skip retry")
+	}
+
+	sqCalls := []ParsedToolCall{{
+		Name:      "edit",
+		Arguments: map[string]any{"old_string": `@app.get("/https://gs.example.com/gemini/official/search?q=path:path")`},
+	}}
+	if !HasCorruptedToolArgs(sqCalls, "Fix backend routes") {
+		t.Fatalf("expected proxy /search?q= corruption to be detected")
+	}
+
+	legitGoogle := []ParsedToolCall{{
+		Name:      "web_fetch",
+		Arguments: map[string]any{"url": "https://www.google.com/search?q=golang+testing"},
+	}}
+	if HasCorruptedToolArgs(legitGoogle, "fetch google search") {
+		t.Fatalf("expected legitimate google search URL not to trigger retry")
+	}
+}

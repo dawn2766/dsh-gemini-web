@@ -305,8 +305,8 @@ const MARKDOWN_LINK_NOTE = 'In Markdown file links, always use forward slashes (
 /** One-shot corrective prompt when the model emits an unparseable or truncated tool_calls envelope. */
 const MALFORMED_ENVELOPE_RETRY_PROMPT = 'Your previous tool_calls JSON was malformed or truncated and could not be parsed. Reply again with ONLY a valid, complete {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n; if a command has complex nested quotes, simplify it or write a script file first.'
 
-/** One-shot corrective prompt when upstream Gemini-Web corrupts tool_calls arguments with `[invalid URL]`. */
-const INVALID_URL_RETRY_PROMPT = 'Upstream Gemini-Web replaced a URL, domain, IP, filename, or dotted identifier in your previous tool_calls arguments with "[invalid URL]". Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Inside JSON string values, escape "." as \\u002e and ":" in "http://"/"https://" as \\u003a (for example: Date\\u002enow, c\\u002epage_num, file\\u002emd, http\\u003a//127\\u002e0\\u002e0\\u002e1:7897) so JSON.parse restores the exact original text.'
+/** One-shot corrective prompt when upstream Gemini-Web corrupts tool_calls arguments with `[invalid URL]` or `/search?q=` rewrites. */
+const INVALID_URL_RETRY_PROMPT = 'Upstream Gemini-Web corrupted a URL, domain, IP, filename, dotted identifier, or angle-bracketed token in your previous tool_calls arguments (replacing it with "[invalid URL]" or a "/search?q=..." link). Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Inside JSON string values, escape "." as \\u002e, ":" as \\u003a, "<" as \\u003c, and ">" as \\u003e (for example: Date\\u002enow, target\\u002eis_file, file\\u002emd, \\u003cpath\\u003apath\\u003e, http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897) so JSON.parse restores the exact original text.'
 
 /**
  * Reasoning efforts the named models accept.
@@ -1382,23 +1382,68 @@ function reconcileRewrittenTail(emitted, candidate) {
   return emitted
 }
 
-/** Whether any parsed tool call carries `[invalid URL]` in its serialized arguments. */
-function hasInvalidUrlInCalls(calls) {
-  return Array.isArray(calls) && calls.some((call) => typeof call?.arguments === 'string' && call.arguments.includes(INVALID_URL_TOKEN))
+/** Latest direct human user message text (ignoring system/assistant/tool history, reminders, and subagent notices). */
+function latestDirectUserText(messages) {
+  for (let i = (messages?.length ?? 0) - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message?.role !== 'user' || isSystemReminder(message) || isEphemeralTimestamp(message)) continue
+    const text = textOf(message).trimStart()
+    if (text.length === 0 || /^Background subagent\b/i.test(text)) continue
+    return text
+  }
+  return ''
 }
 
-/** Whether the incoming request context already mentions literal `[invalid URL]` (avoids false retries). */
-function contextMentionsInvalidUrl(options) {
-  if (typeof options?.system === 'string' && options.system.includes(INVALID_URL_TOKEN)) return true
-  for (const message of options?.messages ?? []) {
-    if (textOf(message).includes(INVALID_URL_TOKEN)) return true
-    if (Array.isArray(message?.content)) {
-      for (const block of message.content) {
-        if (block?.type === 'tool-call' && typeof block.arguments === 'string' && block.arguments.includes(INVALID_URL_TOKEN)) return true
-      }
+/** Whether any string leaf inside a parsed JSON value satisfies `predicate`. */
+function someStringLeaf(value, predicate) {
+  if (typeof value === 'string') return predicate(value)
+  if (Array.isArray(value)) return value.some((item) => someStringLeaf(item, predicate))
+  if (value !== null && typeof value === 'object') {
+    for (const item of Object.values(value)) {
+      if (someStringLeaf(item, predicate)) return true
     }
   }
   return false
+}
+
+/** Whether a decoded string contains a residual upstream-rewritten Google/proxy `/search?q=` link. */
+function hasCorruptedSearchUrl(text, latestUserText, linkOpts) {
+  if (!text.includes('/search?')) return false
+  const { baseOrigin, baseParent } = baseOriginParentOf(linkOpts?.base)
+  for (const match of text.matchAll(RE_BARE_HTTP_URL)) {
+    const url = match[0]
+    const q = extractSearchQuery(url, baseOrigin, baseParent)
+    if (q === undefined) continue
+    if (latestUserText.length > 0 && latestUserText.includes(url)) continue
+    let host = ''
+    try { host = new URL(url).hostname.toLowerCase() } catch { continue }
+    if (!RE_GOOGLE_HOST.test(host) || RE_URI_SCHEME.test(q)) return true
+  }
+  return false
+}
+
+/** Return unique tool names whose parsed arguments were corrupted by upstream `[invalid URL]` or `/search?q=` rewrites. */
+function corruptedToolCallNames(calls, messages, linkOpts) {
+  if (!Array.isArray(calls) || calls.length === 0) return []
+  const latestUser = latestDirectUserText(messages)
+  const allowInvalidToken = latestUser.includes(INVALID_URL_TOKEN)
+  const names = []
+  const seen = new Set()
+  for (const call of calls) {
+    if (typeof call?.arguments !== 'string') continue
+    const hasInvalid = !allowInvalidToken && call.arguments.includes(INVALID_URL_TOKEN)
+    let hasSearch = false
+    if (!hasInvalid && call.arguments.includes('/search?')) {
+      try {
+        hasSearch = someStringLeaf(JSON.parse(call.arguments), (s) => hasCorruptedSearchUrl(s, latestUser, linkOpts))
+      } catch {}
+    }
+    if ((hasInvalid || hasSearch) && !seen.has(call.name)) {
+      seen.add(call.name)
+      names.push(call.name)
+    }
+  }
+  return names
 }
 
 /** Recursively sanitize auto-linkified URLs and rewritten search/local links inside tool call arguments. */
@@ -2273,23 +2318,29 @@ export class GeminiWebAdapter {
           const raw = turn.text.trim()
           const preview = raw.length <= 240 ? raw : `${raw.slice(0, 120)} ... ${raw.slice(-120)}`
           this.options.log?.(`retrying malformed tool_calls envelope once (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
-          continueThreaded(turn, turn.text.includes(INVALID_URL_TOKEN) ? INVALID_URL_RETRY_PROMPT : MALFORMED_ENVELOPE_RETRY_PROMPT)
+          continueThreaded(
+            turn,
+            turn.text.includes(INVALID_URL_TOKEN) || turn.text.includes('/search?q=')
+              ? INVALID_URL_RETRY_PROMPT
+              : MALFORMED_ENVELOPE_RETRY_PROMPT,
+          )
           continue
         }
-        if (
-          roundStreamedText.length === 0
+        const corruptedNames = roundStreamedText.length === 0
           && !hasMedia
           && hasTools
           && turnCalls !== undefined
           && !invalidUrlRetried
           && turn.conv
           && turn.resp
-          && hasInvalidUrlInCalls(turnCalls)
-          && !contextMentionsInvalidUrl(options)
-        ) {
+          ? corruptedToolCallNames(turnCalls, options.messages, linkOptsFor())
+          : []
+        if (corruptedNames.length > 0) {
           invalidUrlRetried = true
-          const names = [...new Set(turnCalls.filter((call) => call.arguments.includes(INVALID_URL_TOKEN)).map((call) => call.name))].join(', ')
-          this.options.log?.(`retrying tool_calls corrupted by upstream ${INVALID_URL_TOKEN} once (${names})`)
+          const reason = turnCalls.some((call) => typeof call?.arguments === 'string' && call.arguments.includes(INVALID_URL_TOKEN))
+            ? INVALID_URL_TOKEN
+            : '/search?q='
+          this.options.log?.(`retrying tool_calls corrupted by upstream ${reason} once (${corruptedNames.join(', ')})`)
           continueThreaded(turn, INVALID_URL_RETRY_PROMPT)
           continue
         }

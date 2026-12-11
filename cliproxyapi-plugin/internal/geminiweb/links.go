@@ -25,6 +25,7 @@ var (
 	searchOperatorRE   = regexp.MustCompile(`(?i)(?:^|\s)(?:site|filetype|inurl|intitle|ext):`)
 	webHostSegRE       = regexp.MustCompile(`(?i)^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|gov|edu|cn|co|uk|de|jp|fr|ru|info|biz|me|tv|cc|xyz)$`)
 	pathSepRE          = regexp.MustCompile(`[\\/]`)
+	bareHTTPURLRE      = regexp.MustCompile("(?i)https?://[^\\s<>()\"'\\]`]+")
 )
 
 // extractSearchQuery returns the single q target of a Google or Gemini-Web proxy
@@ -100,6 +101,31 @@ func isHTTPURL(v string) bool {
 	}
 	u, err := url.Parse(v)
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+}
+
+// hasCorruptedSearchURL reports whether text contains a residual Google/proxy
+// /search?q= rewrite that was not already present in the latest user prompt.
+func hasCorruptedSearchURL(text, latestUserText string) bool {
+	if !strings.Contains(text, "/search?") {
+		return false
+	}
+	for _, rawURL := range bareHTTPURLRE.FindAllString(text, -1) {
+		q := extractSearchQuery(rawURL)
+		if q == "" {
+			continue
+		}
+		if latestUserText != "" && strings.Contains(latestUserText, rawURL) {
+			continue
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			continue
+		}
+		if !googleHostRE.MatchString(strings.ToLower(u.Hostname())) || uriSchemeRE.MatchString(q) {
+			return true
+		}
+	}
+	return false
 }
 
 // RestoreLocalLinks rewrites Markdown link targets that Gemini-Web turned into
