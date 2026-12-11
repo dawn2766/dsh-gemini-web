@@ -270,10 +270,13 @@ is also classified (`AUTH` / `CONTENT_REFUSED` / `CONTEXT_WINDOW_EXCEEDED` /
 `RATE_LIMIT` / `SERVER`) instead of falling through as `EMPTY_RESPONSE`.
 
 Upstream RPC error frames route through `classifyUpstreamError`: overflow and
-content-filter messages take precedence over `401`/`403` (and `er` `400`) → `AUTH`;
-`1003`/`1173` → `QUOTA`; `429`/`1155` → `RATE_LIMIT`; `13`/`1061`/`1097` and `5xx`
-→ retryable `SERVER`; `3` → `CONTEXT_WINDOW_EXCEEDED` (when threaded, `1097` and
-`3` first reset only the thread on the same car before any car switch or fail).
+content-filter messages take precedence over `401`/`403`/`16` (and `er` `400`) → `AUTH`;
+`1003`/`1173` → `QUOTA`; `429`/`1155`/`8` (gRPC `RESOURCE_EXHAUSTED`) → `RATE_LIMIT`;
+`4` (gRPC `DEADLINE_EXCEEDED`) → `TIMEOUT`; `13`/`14`/`1061`/`1097` and `5xx` → retryable
+`SERVER`; `3` → `CONTEXT_WINDOW_EXCEEDED` (when threaded, `1097` and `3` first reset
+only the thread on the same car before any car switch or fail). Any remaining
+unclassified upstream code probes one other car before failing fast as `UNKNOWN`,
+preventing a broken car from self-locking the persisted session.
 
 Cookie jars are merged by cookie **name**, keeping the newer value. Concatenating
 them sent a renewed session cookie twice in one header, and the site reads the

@@ -2276,6 +2276,25 @@ await check('streamTurn classifies batchexecute er frames and JSON gateway error
     ),
     (err) => err.code === CODES.SERVER && isRetryable(err) && err.upstreamCode === 13,
   )
+
+  // Standard gRPC status codes surfaced in wrb.fr error rows (e.g. 8 with BardErrorInfo [1095]).
+  const grpcCases = [
+    { row: ['wrb.fr', null, null, null, null, [8, null, [['type.googleapis.com/assistant.boq.bard.application.BardErrorInfo', [1095]]]]], code: CODES.RATE_LIMIT, retryable: true, upstreamCode: 8 },
+    { row: ['wrb.fr', null, null, null, null, [4]], code: CODES.TIMEOUT, retryable: true, upstreamCode: 4 },
+    { row: ['wrb.fr', null, null, null, null, [14]], code: CODES.SERVER, retryable: true, upstreamCode: 14 },
+    { row: ['wrb.fr', null, null, null, null, [16]], code: CODES.AUTH, retryable: false, upstreamCode: 16 },
+  ]
+  for (const tc of grpcCases) {
+    const body = JSON.stringify([tc.row])
+    const client = createSiteClient(async () => new Response(`)]}'\n${body.length}\n${body}\n`, { status: 200 }))
+    await assert.rejects(
+      () => client.streamTurn(
+        { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+        { prompt: 'hi', model: 'gemini-auto' },
+      ),
+      (err) => err.code === tc.code && isRetryable(err) === tc.retryable && err.upstreamCode === tc.upstreamCode,
+    )
+  }
 })
 
 await check('adapter resets stale thread before discarding car on empty response', async () => {
@@ -4710,6 +4729,63 @@ await check('streamTurn classifies HTTP 500 context-overflow body as CONTEXT_WIN
     ),
     (err) => err instanceof GeminiWebError && err.code === CODES.CONTEXT_WINDOW_EXCEEDED,
   )
+})
+
+await check('unclassified upstream code probes one other car before failing fast without self-locking', async () => {
+  const bare9999 = JSON.stringify([['wrb.fr', null, null, null, null, [9999]]])
+  const makeAdapter = (responder) => {
+    let carIdx = 1
+    const discarded = []
+    const site = createSiteClient(responder)
+    const adapter = new GeminiWebAdapter({
+      site,
+      sessions: {
+        ensure: async () => ({ base: 'https://x', carId: `car-${carIdx}`, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+        rebuild: async () => {
+          carIdx++
+          return { base: 'https://x', carId: `car-${carIdx}`, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
+        },
+        warm() {},
+        invalidate() { return true },
+        discardCar(id, ttl) { discarded.push({ id, ttl }) },
+      },
+      readAccount: async () => ({ language: 'zh-CN' }),
+      readImage: async () => undefined,
+    })
+    return { adapter, discarded }
+  }
+
+  // Case 1: broken car returns unknown code 9999, second car succeeds -> heals & discards car-1.
+  let calls1 = 0
+  const a1 = makeAdapter(async () => {
+    calls1++
+    if (calls1 === 1) return new Response(`)]}'\n${bare9999.length}\n${bare9999}\n`, { status: 200 })
+    return upstreamResponse([frameWith('recovered on healthy car after unknown upstream code')])
+  })
+  let text = ''
+  for await (const chunk of a1.adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+    if (chunk.type === 'text-delta') text += chunk.text
+  }
+  assert.equal(text, 'recovered on healthy car after unknown upstream code')
+  assert.equal(calls1, 2)
+  assert.equal(a1.discarded.length, 1)
+  assert.equal(a1.discarded[0].id, 'car-1')
+
+  // Case 2: both cars return unknown code 9999 -> fails fast as non-retryable UNKNOWN without poisoning car-2.
+  let calls2 = 0
+  const a2 = makeAdapter(async () => {
+    calls2++
+    return new Response(`)]}'\n${bare9999.length}\n${bare9999}\n`, { status: 200 })
+  })
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of a2.adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {}
+    },
+    (err) => err.code === CODES.UNKNOWN && !isRetryable(err) && err.upstreamCode === 9999,
+  )
+  assert.equal(calls2, 2)
+  assert.equal(a2.discarded.length, 1)
+  assert.equal(a2.discarded[0].id, 'car-1')
 })
 
 console.log(`\n${checks} checks passed`)

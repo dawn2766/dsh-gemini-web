@@ -1,6 +1,6 @@
 {
   "name": "@dawn2766/dsh-gemini-web",
-  "version": "2.3.22",
+  "version": "2.3.23",
   "description": "Gemini-Web as a native DeepSeek Harness provider: a Gemini-Web site's models over their own HTTP protocol, with no gateway and no local port.",
   "type": "module",
   "license": "MIT",

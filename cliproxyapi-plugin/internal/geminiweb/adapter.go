@@ -178,6 +178,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		threadDead      = false
 		apologyCount    = 0
 		apologySwitched = false
+		unknownSwitched = false
 		maskRetries     = 0
 		flaggedWords    []string
 		flaggedSet      = make(map[string]bool)
@@ -425,6 +426,14 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
 					a.Sessions.DropCar(sess.CarID, CarCooldownFor(CodeEmpty, 0))
+					forceReplay = true
+					continue
+				}
+				return nil, err
+			case CodeUnknown:
+				if gwErr.UpstreamCode != 0 && !unknownSwitched {
+					unknownSwitched = true
+					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
 					forceReplay = true
 					continue
 				}

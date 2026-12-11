@@ -575,4 +575,23 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("expected unbalanced leading brace to not block later envelope, got ok=%v calls=%+v", ok2, calls2)
 		}
 	})
+
+	t.Run("classifyUpstreamError handles gRPC 4/8/14/16", func(t *testing.T) {
+		cases := []struct {
+			code      int
+			wantCode  ErrorCode
+			retryable bool
+		}{
+			{UpstreamCodeResourceExhausted, CodeRateLimit, true},
+			{UpstreamCodeDeadlineExceeded, CodeTimeout, true},
+			{UpstreamCodeUnavailable, CodeServer, true},
+			{UpstreamCodeUnauthenticated, CodeAuth, false},
+		}
+		for _, tc := range cases {
+			got := classifyUpstreamError(tc.code, "", false)
+			if got.Code != tc.wantCode || got.Retryable != tc.retryable || got.UpstreamCode != tc.code {
+				t.Fatalf("classifyUpstreamError(%d) = %+v, want code=%s retryable=%v", tc.code, got, tc.wantCode, tc.retryable)
+			}
+		}
+	})
 }

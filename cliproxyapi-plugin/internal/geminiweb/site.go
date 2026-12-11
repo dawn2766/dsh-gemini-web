@@ -25,10 +25,14 @@ const (
 	rpcPath = "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
 
 	UpstreamCodeAccountUnavailable = 1061
-	UpstreamCodeThreadDead = 1097
-	UpstreamCodeRateLimit  = 1155
-	UpstreamCodeInternal   = 13
-	UpstreamCodeInvalidArg = 3
+	UpstreamCodeThreadDead         = 1097
+	UpstreamCodeRateLimit          = 1155
+	UpstreamCodeInvalidArg         = 3
+	UpstreamCodeDeadlineExceeded   = 4
+	UpstreamCodeResourceExhausted  = 8
+	UpstreamCodeInternal           = 13
+	UpstreamCodeUnavailable        = 14
+	UpstreamCodeUnauthenticated    = 16
 
 	MaxRequestBytes = 10*1024*1024 - 1024
 	StallTimeout    = 90 * time.Second
@@ -1025,13 +1029,15 @@ func classifyUpstreamError(code int, msg string, isER bool) *Error {
 		return &Error{Code: CodeContextWindowExceeded, UpstreamCode: code, Message: msg}
 	case contentRefusalRE.MatchString(msg):
 		return &Error{Code: CodeContentRefused, UpstreamCode: code, Message: msg, FlaggedWords: ExtractFlaggedWords(msg)}
-	case code == 401 || code == 403 || (isER && code == 400):
+	case code == 401 || code == 403 || code == UpstreamCodeUnauthenticated || (isER && code == 400):
 		return &Error{Code: CodeAuth, UpstreamCode: code, Message: msg}
 	case quotaCodes[code]:
 		return &Error{Code: CodeQuota, UpstreamCode: code, Message: msg}
-	case code == UpstreamCodeRateLimit || code == 429:
+	case code == UpstreamCodeRateLimit || code == UpstreamCodeResourceExhausted || code == 429:
 		return &Error{Code: CodeRateLimit, UpstreamCode: code, Message: msg, Retryable: true}
-	case code == UpstreamCodeThreadDead || code == UpstreamCodeAccountUnavailable || code == UpstreamCodeInternal || (code >= 500 && code <= 599):
+	case code == UpstreamCodeDeadlineExceeded:
+		return &Error{Code: CodeTimeout, UpstreamCode: code, Message: msg, Retryable: true}
+	case code == UpstreamCodeThreadDead || code == UpstreamCodeAccountUnavailable || code == UpstreamCodeInternal || code == UpstreamCodeUnavailable || (code >= 500 && code <= 599):
 		return &Error{Code: CodeServer, UpstreamCode: code, Message: msg, Retryable: true}
 	case code == UpstreamCodeInvalidArg:
 		return &Error{Code: CodeContextWindowExceeded, UpstreamCode: code, Message: msg}

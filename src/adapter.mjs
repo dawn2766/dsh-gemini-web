@@ -2096,6 +2096,7 @@ export class GeminiWebAdapter {
       let fastCarSwitches = 0
       let sameCarRetried = false
       let apologySwitched = false
+      let unknownSwitched = false
       let threadReset = false
       let apologies = 0
       let maskRetries = 0
@@ -2160,6 +2161,13 @@ export class GeminiWebAdapter {
               await switchCar(error?.message ?? 'car unavailable', carCooldownFor(error?.code, error?.upstreamCode))
               continue
             }
+          }
+          // 6. Unclassified upstream code: probe one other car before failing fast so a
+          // broken car returning a new error code cannot self-lock the persisted session.
+          if (error?.code === CODES.UNKNOWN && error?.upstreamCode !== undefined && !unknownSwitched) {
+            unknownSwitched = true
+            await switchCar(error?.message ?? 'unknown upstream error', carCooldownFor(error?.code, error?.upstreamCode))
+            continue
           }
           throw error
         }
@@ -2492,6 +2500,7 @@ export class GeminiWebAdapter {
         sameCarRetried = false
         apologies = 0
         apologySwitched = false
+        unknownSwitched = false
         threadReset = false
         malformedRetried = false
         invalidUrlRetried = false

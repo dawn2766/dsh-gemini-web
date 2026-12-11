@@ -43,14 +43,15 @@ export const CODE_THREAD_DEAD = 1097
 const CODE_RATE_LIMIT = 1155
 
 /**
- * The site's code for an internal fault on the car serving the turn (gRPC
- * INTERNAL). It arrives with no message at all — `upstream 13: upstream error`.
- *
- * It is bound to the instance, not to the request, so it belongs with the other
- * car-shaped faults: the turn moves to another car and retries. Classified as
- * UNKNOWN it was not retryable and ended the turn on the first frame.
+ * Standard gRPC status codes surfaced in `wrb.fr` error rows (`row[5][0]`) when
+ * no localized `BardErrorInfo` message is present (e.g. `upstream 8: upstream error`
+ * carrying `BardErrorInfo [1095]`, or `upstream 13: upstream error`).
  */
+const CODE_DEADLINE_EXCEEDED = 4
+const CODE_RESOURCE_EXHAUSTED = 8
 const CODE_INTERNAL = 13
+const CODE_UNAVAILABLE = 14
+const CODE_UNAUTHENTICATED = 16
 
 /**
  * The site's code for a request it will not take as shaped (gRPC
@@ -145,16 +146,19 @@ function classifyUpstreamError(upstream) {
   if (isContentRefusal(message)) {
     return new GeminiWebError(`the site's content filter refused this request: ${message}`, CODES.CONTENT_REFUSED, { upstreamCode: code, refusedWords: refusedWordsOf(message) })
   }
-  if (code === 401 || code === 403 || (er && code === 400)) {
+  if (code === 401 || code === 403 || code === CODE_UNAUTHENTICATED || (er && code === 400)) {
     return new GeminiWebError(`upstream ${code}: ${message}`, CODES.AUTH, { upstreamCode: code })
   }
   if (QUOTA_CODES.has(code)) {
     return new GeminiWebError(`upstream ${code}: ${message}`, CODES.QUOTA, { upstreamCode: code })
   }
-  if (code === CODE_RATE_LIMIT || code === 429) {
+  if (code === CODE_RATE_LIMIT || code === CODE_RESOURCE_EXHAUSTED || code === 429) {
     return new GeminiWebError(`upstream ${code}: ${message}`, CODES.RATE_LIMIT, { retryable: true, upstreamCode: code })
   }
-  if (code === CODE_ACCOUNT_UNAVAILABLE || code === CODE_THREAD_DEAD || code === CODE_INTERNAL || (code >= 500 && code < 600)) {
+  if (code === CODE_DEADLINE_EXCEEDED) {
+    return new GeminiWebError(`upstream ${code}: ${message}`, CODES.TIMEOUT, { retryable: true, upstreamCode: code })
+  }
+  if (code === CODE_ACCOUNT_UNAVAILABLE || code === CODE_THREAD_DEAD || code === CODE_INTERNAL || code === CODE_UNAVAILABLE || (code >= 500 && code < 600)) {
     return new GeminiWebError(`upstream ${code}: ${message}`, CODES.SERVER, { retryable: true, upstreamCode: code })
   }
   if (code === CODE_BAD_REQUEST) {
@@ -935,10 +939,10 @@ async function pollPendingTurn(session, { conv, resp, language }, signal, option
     scan(raw)
     if (parsed === undefined) {
       if (rpcError !== undefined) {
-        if (rpcError.code === 401 || rpcError.code === 403) {
+        if (rpcError.code === 401 || rpcError.code === 403 || rpcError.code === CODE_UNAUTHENTICATED) {
           throw new GeminiWebError(`hNvQHb upstream error ${rpcError.code}`, CODES.AUTH)
         }
-        const transient = rpcError.code === 429 || rpcError.code === CODE_RATE_LIMIT || (rpcError.code >= 500 && rpcError.code < 600)
+        const transient = rpcError.code === 429 || rpcError.code === CODE_RATE_LIMIT || rpcError.code === CODE_RESOURCE_EXHAUSTED || rpcError.code === CODE_DEADLINE_EXCEEDED || rpcError.code === CODE_INTERNAL || rpcError.code === CODE_UNAVAILABLE || (rpcError.code >= 500 && rpcError.code < 600)
         if (!transient) return undefined
       }
       if (++consecutiveErrors >= MAX_POLL_ERRORS || Date.now() - startedAt >= pollTimeoutMs) return undefined
