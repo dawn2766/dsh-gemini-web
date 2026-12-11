@@ -35,7 +35,7 @@ import { basename, isAbsolute, normalize, resolve } from 'node:path'
 import { CODES, GeminiWebError, asFailure } from './failure.mjs'
 import { DOWNLOAD_CONCURRENCY, PRESENT_CALL_ID_PREFIX, buildPresentToolCall, extractReferencedFiles, formatBytes, formatMediaNote, isAttachableMediaType, isZhLocale, mapLimit, mediaTypeForFilename, readLocalMediaFile, readLocalMediaFileDetailed, saveGeneratedMedia, workingDirectoryOf } from './media.mjs'
 import { CODE_ACCOUNT_UNAVAILABLE, CODE_BAD_REQUEST, CODE_THREAD_DEAD, buildInner, defaultSiteClient, levelOf, modeOf } from './site.mjs'
-import { QUOTA_CAR_TTL_MS, SESSION_TTL_MS, TRANSIENT_CAR_TTL_MS, carCooldownFor } from './session.mjs'
+import { SESSION_TTL_MS, TRANSIENT_CAR_TTL_MS, carCooldownFor } from './session.mjs'
 
 /** Model id prefix; the suffix is the site's own model name. */
 const PREFIX = 'gemini-'
@@ -2404,7 +2404,8 @@ export class GeminiWebAdapter {
               }
             } else {
               try {
-                await switchCar(`model requested car switch: ${reason}`, QUOTA_CAR_TTL_MS)
+                // The model's reason is unproven, so this earns the default 10-min cooldown; only a site-reported 1003/1173/1061 earns the 60-min tier.
+                await switchCar(`model requested car switch: ${reason}`)
                 switched = true
                 if (session.carId !== undefined && session.carId === prevCarId) {
                   roundExchanges.push({

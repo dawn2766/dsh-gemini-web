@@ -424,10 +424,12 @@ DSH's global tool registry, two Gemini-Web-only virtual tools are injected into
   turn while only external calls are emitted to DSH.
 - **`switch_car`**: lets the model switch to another account instance (car) when
   image, video, or music generation hits a quota or account/feature restriction (or
-  when the user asks to switch). Omitting `car_id` discards the current car with
-  `QUOTA_CAR_TTL_MS` and rebuilds on the best other car; passing `car_id` routes
-  through `sessions.selectCar()`. Both replay the turn in a fresh session on the new
-  car, bounded by `MAX_INTERNAL_CAR_SWITCHES` per turn.
+  when the user asks to switch). Omitting `car_id` discards the current car for the
+  default `DEAD_CAR_TTL_MS` (10 min) and rebuilds on the best other car — a model
+  request is unproven, so only a site-reported `1003`/`1173`/`1061` earns the
+  60-minute tier; passing `car_id` routes through `sessions.selectCar()`. Both replay
+  the turn in a fresh session on the new car, bounded by `MAX_INTERNAL_CAR_SWITCHES`
+  per turn.
 
 ## Known limits
 

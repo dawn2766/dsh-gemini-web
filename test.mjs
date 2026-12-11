@@ -4030,7 +4030,8 @@ await check('switch_car discards quota-limited car, switches to a fresh car, and
   })) chunks.push(chunk)
 
   assert.deepEqual(seenCars, ['car-1', 'car-2'])
-  assert.deepEqual(discarded, [{ carId: 'car-1', ttlMs: QUOTA_CAR_TTL_MS }])
+  // A model request is unproven, so it must not claim the 60-min quota tier.
+  assert.deepEqual(discarded.map((d) => [d.carId, d.ttlMs]), [['car-1', undefined]])
   assert.ok(prompts[1].includes('Switched from car "car-1" to car "car-2"'), 'new car prompt explains switch and asks to retry')
   assert.equal(chunks.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').length, 0, 'switch_car never leaks as a DSH tool-call')
   assert.equal(chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')?.block?.text, 'Generated your image on the new car.')
