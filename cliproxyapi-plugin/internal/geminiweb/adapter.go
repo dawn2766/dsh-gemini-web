@@ -193,7 +193,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			respID = activeThread.Resp
 			freshText, atts := formatFreshMessages(nonSys)
 			if len(tools) > 0 {
-				promptText = ThreadedToolsReminderFor(tools) + "\n\n" + freshText
+				promptText = ThreadedToolsReminder + "\n\n" + freshText
 			} else {
 				promptText = freshText
 			}
@@ -466,6 +466,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		if cannedKind != "" {
 			if activeThread != nil && !threadDead {
 				threadDead = true
+				apologyCount++
 				a.dropThread(threadKey)
 				forceReplay = true
 				continue

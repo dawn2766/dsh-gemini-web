@@ -12,21 +12,65 @@ var (
 	artifactURLRE = regexp.MustCompile(`[ \t]*https?://googleusercontent\.com/[\w-]+/[\w-]+(?:\?[^\s]*)?[ \t]*\n*`)
 	multiNewlineRE = regexp.MustCompile(`\n{3,}`)
 	blankLineRE    = regexp.MustCompile(`\r?\n\s*\r?\n`)
+	enApologyOpener = `(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?`
+	enRetryTail     = `(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?`
+	zhApologyOpener = `(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?`
+	zhService       = `(?:系统|系統|服务器|伺服器|服务|服務)`
+	zhErrorNoun     = `(?:问题|問題|故障|异常|異常|错误|錯誤)`
+	zhReqReply      = `(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))`
+	zhRetryTail     = `(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?`
+	zhLLMIdentity   = `(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型))`
+
 	fallbackPatterns = []*regexp.Regexp{
 		// English fallback errors (error phrase + retry prompt)
-		regexp.MustCompile(`(?i)^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:something went wrong(?:\s+while\s+(?:processing|generating)\s+(?:your\s+request|(?:a|the)\s+response))?|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:(?:a|the)\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?[.!?]?$`),
+		regexp.MustCompile(`(?i)^` + enApologyOpener + `(?:` +
+			`something went wrong(?:\s+while\s+(?:processing|generating)\s+(?:your\s+request|(?:a|the)\s+response))?` +
+			`|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred` +
+			`|there was an error(?:\s+(?:generating|processing)\s+(?:(?:a|the)\s+response|your\s+request))?` +
+			`|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?` +
+			`)[.,!?\s]+` + enRetryTail + `[.!?]?$`),
 		// Chinese fallback errors (error phrase + retry prompt)
-		regexp.MustCompile(`^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|(?:出现|出現|发生|發生|遇到)(?:了)?(?:一[些点點]|一个|一個|未知|内部|內部)?)(?:小)?(?:问题|問題|故障|异常|異常|错误|錯誤)|(?:系统|系統|服务器|伺服器|服务|服務)?(?:出错|出錯)了?|(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))(?:(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:失败|失敗))|(?:暂时|暫時)?(?:无法|無法)(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))|(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務)(?:暂时|暫時)?(?:内部|內部)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤))[，,。！!.\s]*(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?[。！!.?？]?$`),
+		regexp.MustCompile(`^` + zhApologyOpener + `(?:` +
+			`(?:` + zhService + `|我(?:似乎)?)?(?:出了[点點]|(?:出现|出現|发生|發生|遇到)(?:了)?(?:一[些点點]|一个|一個|未知|内部|內部)?)(?:小)?` + zhErrorNoun +
+			`|` + zhService + `?(?:出错|出錯)了?` +
+			`|` + zhReqReply + `(?:(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:失败|失敗))` +
+			`|(?:暂时|暫時)?(?:无法|無法)` + zhReqReply +
+			`|(?:当前|當前)?` + zhService + `(?:暂时|暫時)?(?:内部|內部)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)` +
+			`|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))` +
+			`|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤)` +
+			`)[，,。！!.\s]*` + zhRetryTail + `[。！!.?？]?$`),
 	}
 	refusalPatterns = []*regexp.Regexp{
 		// English canned refusals (first-person error/fulfillment refusal + optional canned tail)
-		regexp.MustCompile(`(?i)^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering an error|having (?:a hard time|trouble) fulfilling(?:\s+your\s+request)?)|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error)(?:\s+(?:and\s+(?:can(?:'t|not)|could(?:n't|\s+not))\s+(?:answer|complete|process|fulfill)\s+(?:that|your\s+request)(?:\s+right\s+now)?|while\s+(?:processing|generating)\s+(?:your\s+request|a\s+response)))?(?:[.,!?\s]+(?:(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?|can\s+i\s+(?:try|help(?:\s+you)?(?:\s+with)?)\s+something\s+else(?:\s+for\s+you)?|sorry\s+about\s+this))?[.!?]?$`),
+		regexp.MustCompile(`(?i)^` + enApologyOpener + `(?:` +
+			`i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering an error|having (?:a hard time|trouble) fulfilling(?:\s+your\s+request)?)` +
+			`|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error` +
+			`)(?:\s+(?:and\s+(?:can(?:'t|not)|could(?:n't|\s+not))\s+(?:answer|complete|process|fulfill)\s+(?:that|your\s+request)(?:\s+right\s+now)?|while\s+(?:processing|generating)\s+(?:your\s+request|a\s+response)))?` +
+			`(?:[.,!?\s]+(?:` + enRetryTail + `|can\s+i\s+(?:try|help(?:\s+you)?(?:\s+with)?)\s+something\s+else(?:\s+for\s+you)?|sorry\s+about\s+this))?[.!?]?$`),
 		// English LLM/text-AI identity refusals
-		regexp.MustCompile(`(?i)^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:as\s+an?\s+(?:ai|large\s+language|language|text-based)\s+(?:model|ai|assistant)[,\s]+(?:i\s+)?(?:can(?:'t|not)|am\s+unable\s+to)\s+(?:help|assist|answer|do|fulfill)(?:\s+(?:with\s+)?(?:that|this|your\s+request))?|i(?:'m|\s+am)\s+(?:just\s+)?a\s+text-based\s+ai[,\s]+(?:and\s+)?(?:that\s+is\s+outside\s+(?:of\s+)?my\s+capabilities|i\s+(?:can(?:'t|not)|am\s+unable\s+to)\s+(?:help|assist)(?:\s+with\s+that)?))[.!?]?$`),
+		regexp.MustCompile(`(?i)^` + enApologyOpener + `(?:` +
+			`as\s+an?\s+(?:ai|large\s+language|language|text-based)\s+(?:model|ai|assistant)[,\s]+(?:i\s+)?(?:can(?:'t|not)|am\s+unable\s+to)\s+(?:help|assist|answer|do|fulfill)(?:\s+(?:with\s+)?(?:that|this|your\s+request))?` +
+			`|i(?:'m|\s+am)\s+(?:just\s+)?a\s+text-based\s+ai[,\s]+(?:and\s+)?(?:that\s+is\s+outside\s+(?:of\s+)?my\s+capabilities|i\s+(?:can(?:'t|not)|am\s+unable\s+to)\s+(?:help|assist)(?:\s+with\s+that)?)` +
+			`)[.!?]?$`),
 		// Chinese canned refusals (requires LLM/text-AI identity or explicit "这方面/此类" scope)
-		regexp.MustCompile(`(?i)^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型))[，,。！!\s]+(?:我)?(?:暂时|暫時)?(?:在(?:这|這)(?:方面|个问题上|個問題上))?(?:无法|無法|没法|沒法)(?:提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|帮(?:到|得了|助)(?:你|您))|我(?:暂时|暫時)?(?:(?:无法|無法|没法|沒法)提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|在(?:这|這)(?:方面|个问题上|個問題上)(?:无法|無法|没法|沒法)帮(?:到|得了|助)(?:你|您))(?:[，,。！!\s]+(?:因为|因為)?(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型)))?)[。！!.?？]?$`),
+		regexp.MustCompile(`(?i)^` + zhApologyOpener + `(?:` +
+			zhLLMIdentity + `[，,。！!\s]+(?:我)?(?:暂时|暫時)?(?:在(?:这|這)(?:方面|个问题上|個問題上))?(?:无法|無法|没法|沒法)(?:提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|帮(?:到|得了|助)(?:你|您))` +
+			`|我(?:暂时|暫時)?(?:(?:无法|無法|没法|沒法)提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|在(?:这|這)(?:方面|个问题上|個問題上)(?:无法|無法|没法|沒法)帮(?:到|得了|助)(?:你|您))(?:[，,。！!\s]+(?:因为|因為)?` + zhLLMIdentity + `)?` +
+			`)[。！!.?？]?$`),
 	}
-	apologyPrefixRE = regexp.MustCompile(`(?i)^(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+|^(?:something went wrong|an(?:\s+unexpected|\s+internal)?\s+error|there was an error|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)|i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering|having (?:a hard time|trouble))|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error|as\s+an?\s+(?:ai|large\s+language|language|text-based)\s+(?:model|ai|assistant)|i(?:'m|\s+am)\s+(?:just\s+)?a\s+text-based\s+ai)|^(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*|^(?:(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|出现|出現|发生|發生|遇到|出错|出錯)|(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應)(?:时|時|失败|失敗)|(?:暂时|暫時)?(?:无法|無法)(?:处理|處理|生成|产生|產生)|(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務)(?:暂时|暫時)?(?:内部|內部)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤)|(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型)|我(?:暂时|暫時)?(?:无法|無法|没法|沒法)提供(?:这|這)|我(?:暂时|暫時)?在(?:这|這)(?:方面|个问题上|個問題上)(?:无法|無法|没法|沒法))`)
+	apologyPrefixRE = regexp.MustCompile(`(?i)^(?:` +
+		`(?:(?:i'?m|we'?re)\s+)?sorry[,!.\s:]|(?:oops|apologies)[,!.\s:]` +
+		`|something went wrong|an(?:\s+unexpected|\s+internal)?\s+error|there was an error` +
+		`|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)` +
+		`|i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering|having\s+(?:a\s+hard\s+time|trouble))` +
+		`|(?:i|we)(?:'ve|\s+have)?\s+encountered` +
+		`|as\s+an?\s+(?:ai|large\s+language|language|text-based)|i(?:'m|\s+am)\s+(?:just\s+)?a\s+text-based` +
+		`|很?抱歉|对不起|對不起|不好意思` +
+		`|(?:当前|當前)?` + zhService + `|出了[点點]|出现|出現|发生|發生|遇到|出错|出錯` +
+		`|(?:处理|處理)(?:你|您)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應)|(?:暂时|暫時)?(?:无法|無法)` +
+		`|(?:请求|請求)(?:过于|過於|频繁|頻繁|失败|失敗)|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤)` +
+		`|(?:我)?(?:作为|作為)|我(?:似乎|只是|僅是|暂时|暫時|无法|無法|没法|沒法|在[这這])` +
+		`)`)
 	flaggedWordRE = regexp.MustCompile(`【([^】]{1,40})】`)
 	bardErrorInfoRE = regexp.MustCompile(`BardErrorInfo[^\[]*\[(\d+)[^"]*"([^"]+)"`)
 )

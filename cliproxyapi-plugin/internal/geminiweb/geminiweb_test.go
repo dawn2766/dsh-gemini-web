@@ -214,12 +214,8 @@ func TestToolBridgeParseAndSanitize(t *testing.T) {
 		{Name: "pwsh", Parameters: map[string]any{"required": []string{"description", "command"}}},
 		{Name: "list_agents", Parameters: map[string]any{}},
 	}
-	rem := ThreadedToolsReminderFor(defs)
-	if !strings.Contains(rem, "Required args: read(file_path), pwsh(description,command)") || strings.Contains(rem, "list_agents(") {
-		t.Fatalf("unexpected ThreadedToolsReminderFor: %q", rem)
-	}
 	missPrompt := MissingRequiredArgsPrompt([]ParsedToolCall{{Name: "read", Arguments: map[string]any{"path": "a.txt"}}}, defs)
-	if !strings.Contains(missPrompt, "read: missing file_path (required: file_path)") {
+	if !strings.Contains(missPrompt, "read: missing file_path.") || strings.Contains(missPrompt, "(required:") || !strings.Contains(missPrompt, "keeping any other valid calls from that response") {
 		t.Fatalf("unexpected MissingRequiredArgsPrompt: %q", missPrompt)
 	}
 	if got := MissingRequiredArgsPrompt([]ParsedToolCall{{Name: "read", Arguments: map[string]any{"file_path": "a.txt"}}}, defs); got != "" {
@@ -406,6 +402,61 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 		if calls.Load() != 3 {
 			t.Fatalf("expected 3 StreamGenerate calls (2 on car-1 + 1 on car-2), got %d", calls.Load())
+		}
+	})
+
+	t.Run("threaded canned fallback counts thread reset as same-car retry and fails after 3 attempts", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "share-session=abc; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","status":1,"usage":{"five_hour":{"remaining_percent":90}}},{"carID":"car-2","status":1,"usage":{"five_hour":{"remaining_percent":80}}}],"total":2}}`))
+			case "/auth/loginSession":
+				carID := r.URL.Query().Get("carid")
+				w.Header().Add("Set-Cookie", "car="+carID+"; Path=/")
+				_, _ = w.Write([]byte(`{"code":1,"data":"/app"}`))
+			case "/app/":
+				_, _ = w.Write([]byte(`<html>"SNlM0e":"at_tok","FdrFJe":"fsid_tok","cfb2h":"bl_tok"</html>`))
+			case rpcPath:
+				n := calls.Add(1)
+				text := "出了点问题。请稍后重试。"
+				if n == 1 {
+					text = "Initial threaded answer long enough to settle cleanly."
+				}
+				payload := []any{nil, []any{"c_conv", "r_resp"}, nil, nil, []any{[]any{"rc_1", []any{text}}}}
+				inner, _ := json.Marshal(payload)
+				wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(inner)}})
+				_, _ = fmt.Fprintf(w, ")]}'\n100\n%s\n", string(wrapper))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		adapter := NewAdapter(client, sessions, "zh-CN")
+
+		m1 := []ChatMessage{{Role: "user", Content: "first"}}
+		if _, err := adapter.Complete(context.Background(), ChatRequest{Model: "gemini-neon", Messages: m1}, StreamCallbacks{}); err != nil {
+			t.Fatalf("turn 1 failed: %v", err)
+		}
+		m2 := []ChatMessage{
+			{Role: "user", Content: "first"},
+			{Role: "assistant", Content: "Initial threaded answer long enough to settle cleanly."},
+			{Role: "user", Content: "second"},
+		}
+		_, err := adapter.Complete(context.Background(), ChatRequest{Model: "gemini-neon", Messages: m2}, StreamCallbacks{})
+		gwErr, ok := AsError(err)
+		if !ok || gwErr.Code != CodeServer || gwErr.Retryable {
+			t.Fatalf("got err=%v, want non-retryable CodeServer", err)
+		}
+		// 1 call for turn 1 + 3 calls for turn 2 (threaded + reset replay on car-1 + car-2) = 4 total
+		if calls.Load() != 4 {
+			t.Fatalf("expected 4 total StreamGenerate calls, got %d", calls.Load())
 		}
 	})
 

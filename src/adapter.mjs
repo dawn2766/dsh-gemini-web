@@ -139,6 +139,17 @@ const INTERNAL_TOOLS = [
   },
 ]
 
+/** Shared regex fragments for whole-message anchored canned fallback/refusal detection. */
+const R = String.raw
+const EN_APOLOGY_OPENER = R`(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?`
+const EN_RETRY_TAIL = R`(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?`
+const ZH_APOLOGY_OPENER = R`(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?`
+const ZH_SERVICE = R`(?:系统|系統|服务器|伺服器|服务|服務)`
+const ZH_ERROR_NOUN = R`(?:问题|問題|故障|异常|異常|错误|錯誤)`
+const ZH_REQ_REPLY = R`(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))`
+const ZH_RETRY_TAIL = R`(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?`
+const ZH_LLM_IDENTITY = R`(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型))`
+
 /**
  * Whole-message anchored canned fallback errors (transient/overload) from Gemini-Web.
  *
@@ -148,23 +159,75 @@ const INTERNAL_TOOLS = [
  */
 const CANNED_FALLBACK_PATTERNS = [
   // English fallback errors (error phrase + retry prompt)
-  /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:something went wrong(?:\s+while\s+(?:processing|generating)\s+(?:your\s+request|(?:a|the)\s+response))?|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred|there was an error(?:\s+(?:generating|processing)\s+(?:(?:a|the)\s+response|your\s+request))?|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?)[.,!?\s]+(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?[.!?]?$/i,
+  new RegExp(
+    R`^${EN_APOLOGY_OPENER}(?:`
+    + R`something went wrong(?:\s+while\s+(?:processing|generating)\s+(?:your\s+request|(?:a|the)\s+response))?`
+    + R`|an(?:\s+unexpected|\s+internal)?\s+error(?:\s+has)?\s+occurred`
+    + R`|there was an error(?:\s+(?:generating|processing)\s+(?:(?:a|the)\s+response|your\s+request))?`
+    + R`|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)\s+your\s+request(?:\s+right\s+now)?`
+    + R`)[.,!?\s]+${EN_RETRY_TAIL}[.!?]?$`,
+    'i',
+  ),
   // Chinese fallback errors (error phrase + retry prompt)
-  /^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|(?:出现|出現|发生|發生|遇到)(?:了)?(?:一[些点點]|一个|一個|未知|内部|內部)?)(?:小)?(?:问题|問題|故障|异常|異常|错误|錯誤)|(?:系统|系統|服务器|伺服器|服务|服務)?(?:出错|出錯)了?|(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))(?:(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:失败|失敗))|(?:暂时|暫時)?(?:无法|無法)(?:(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應))|(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務)(?:暂时|暫時)?(?:内部|內部)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤))[，,。！!.\s]*(?:请|請)?(?:稍[后後候])?(?:再|重|重新)(?:试|試|尝[试試]|嘗試)(?:一次|一下|(?:你|您)的(?:请求|請求|要求))?[。！!.?？]?$/,
+  new RegExp(
+    R`^${ZH_APOLOGY_OPENER}(?:`
+    + R`(?:${ZH_SERVICE}|我(?:似乎)?)?(?:出了[点點]|(?:出现|出現|发生|發生|遇到)(?:了)?(?:一[些点點]|一个|一個|未知|内部|內部)?)(?:小)?${ZH_ERROR_NOUN}`
+    + R`|${ZH_SERVICE}?(?:出错|出錯)了?`
+    + R`|${ZH_REQ_REPLY}(?:(?:时|時)(?:出错|出錯|(?:发生|發生|出现|出現)(?:了)?(?:错误|錯誤|问题|問題))|(?:失败|失敗))`
+    + R`|(?:暂时|暫時)?(?:无法|無法)${ZH_REQ_REPLY}`
+    + R`|(?:当前|當前)?${ZH_SERVICE}(?:暂时|暫時)?(?:内部|內部)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)`
+    + R`|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))`
+    + R`|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤)`
+    + R`)[，,。！!.\s]*${ZH_RETRY_TAIL}[。！!.?？]?$`,
+  ),
 ]
 
 /** Whole-message anchored canned capability/policy refusals from Gemini-Web. */
 const CANNED_REFUSAL_PATTERNS = [
   // English canned refusals (first-person error/fulfillment refusal + optional canned tail)
-  /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering an error|having (?:a hard time|trouble) fulfilling(?:\s+your\s+request)?)|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error)(?:\s+(?:and\s+(?:can(?:'t|not)|could(?:n't|\s+not))\s+(?:answer|complete|process|fulfill)\s+(?:that|your\s+request)(?:\s+right\s+now)?|while\s+(?:processing|generating)\s+(?:your\s+request|a\s+response)))?(?:[.,!?\s]+(?:(?:please\s+)?try(?:\s+your\s+request)?\s+again(?:\s+(?:later|in\s+a\s+(?:moment|few\s+(?:moments|seconds|minutes))))?|can\s+i\s+(?:try|help(?:\s+you)?(?:\s+with)?)\s+something\s+else(?:\s+for\s+you)?|sorry\s+about\s+this))?[.!?]?$/i,
+  new RegExp(
+    R`^${EN_APOLOGY_OPENER}(?:`
+    + R`i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering an error|having (?:a hard time|trouble) fulfilling(?:\s+your\s+request)?)`
+    + R`|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error`
+    + R`)(?:\s+(?:and\s+(?:can(?:'t|not)|could(?:n't|\s+not))\s+(?:answer|complete|process|fulfill)\s+(?:that|your\s+request)(?:\s+right\s+now)?|while\s+(?:processing|generating)\s+(?:your\s+request|a\s+response)))?`
+    + R`(?:[.,!?\s]+(?:${EN_RETRY_TAIL}|can\s+i\s+(?:try|help(?:\s+you)?(?:\s+with)?)\s+something\s+else(?:\s+for\s+you)?|sorry\s+about\s+this))?[.!?]?$`,
+    'i',
+  ),
   // English LLM/text-AI identity refusals
-  /^(?:(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+(?:but\s+)?)?(?:as\s+an?\s+(?:ai|large\s+language|language|text-based)\s+(?:model|ai|assistant)[,\s]+(?:i\s+)?(?:can(?:'t|not)|am\s+unable\s+to)\s+(?:help|assist|answer|do|fulfill)(?:\s+(?:with\s+)?(?:that|this|your\s+request))?|i(?:'m|\s+am)\s+(?:just\s+)?a\s+text-based\s+ai[,\s]+(?:and\s+)?(?:that\s+is\s+outside\s+(?:of\s+)?my\s+capabilities|i\s+(?:can(?:'t|not)|am\s+unable\s+to)\s+(?:help|assist)(?:\s+with\s+that)?))[.!?]?$/i,
+  new RegExp(
+    R`^${EN_APOLOGY_OPENER}(?:`
+    + R`as\s+an?\s+(?:ai|large\s+language|language|text-based)\s+(?:model|ai|assistant)[,\s]+(?:i\s+)?(?:can(?:'t|not)|am\s+unable\s+to)\s+(?:help|assist|answer|do|fulfill)(?:\s+(?:with\s+)?(?:that|this|your\s+request))?`
+    + R`|i(?:'m|\s+am)\s+(?:just\s+)?a\s+text-based\s+ai[,\s]+(?:and\s+)?(?:that\s+is\s+outside\s+(?:of\s+)?my\s+capabilities|i\s+(?:can(?:'t|not)|am\s+unable\s+to)\s+(?:help|assist)(?:\s+with\s+that)?)`
+    + R`)[.!?]?$`,
+    'i',
+  ),
   // Chinese canned refusals (requires LLM/text-AI identity or explicit "这方面/此类" scope)
-  /^(?:(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*)?(?:(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型))[，,。！!\s]+(?:我)?(?:暂时|暫時)?(?:在(?:这|這)(?:方面|个问题上|個問題上))?(?:无法|無法|没法|沒法)(?:提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|帮(?:到|得了|助)(?:你|您))|我(?:暂时|暫時)?(?:(?:无法|無法|没法|沒法)提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|在(?:这|這)(?:方面|个问题上|個問題上)(?:无法|無法|没法|沒法)帮(?:到|得了|助)(?:你|您))(?:[，,。！!\s]+(?:因为|因為)?(?:(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型)))?)[。！!.?？]?$/i,
+  new RegExp(
+    R`^${ZH_APOLOGY_OPENER}(?:`
+    + R`${ZH_LLM_IDENTITY}[，,。！!\s]+(?:我)?(?:暂时|暫時)?(?:在(?:这|這)(?:方面|个问题上|個問題上))?(?:无法|無法|没法|沒法)(?:提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|帮(?:到|得了|助)(?:你|您))`
+    + R`|我(?:暂时|暫時)?(?:(?:无法|無法|没法|沒法)提供(?:这|這)(?:方面|类|類)的(?:帮助|幫助|协助|協助)|在(?:这|這)(?:方面|个问题上|個問題上)(?:无法|無法|没法|沒法)帮(?:到|得了|助)(?:你|您))(?:[，,。！!\s]+(?:因为|因為)?${ZH_LLM_IDENTITY})?`
+    + R`)[。！!.?？]?$`,
+    'i',
+  ),
 ]
 
-/** Prefix check used only during streaming hold-back (<=120 chars) so chunked apologies do not leak before settling. */
-const CANNED_APOLOGY_PREFIX = /^(?:(?:(?:i'?m|we'?re)\s+)?sorry|oops|apologies)[,!.\s:]+|^(?:something went wrong|an(?:\s+unexpected|\s+internal)?\s+error|there was an error|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)|i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering|having (?:a hard time|trouble))|(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?)\s+encountered an error|as\s+an?\s+(?:ai|large\s+language|language|text-based)\s+(?:model|ai|assistant)|i(?:'m|\s+am)\s+(?:just\s+)?a\s+text-based\s+ai)|^(?:很?抱歉|对不起|對不起|不好意思)[，,。！!：:\s]*|^(?:(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務|我(?:似乎)?)?(?:出了[点點]|出现|出現|发生|發生|遇到|出错|出錯)|(?:处理|處理)(?:你|您)的(?:请求|請求|要求)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應)(?:时|時|失败|失敗)|(?:暂时|暫時)?(?:无法|無法)(?:处理|處理|生成|产生|產生)|(?:当前|當前)?(?:系统|系統|服务器|伺服器|服务|服務)(?:暂时|暫時)?(?:内部|內部)?(?:不可用|无法使用|無法使用|繁忙|异常|異常|故障|错误|錯誤)|(?:请求|請求)(?:(?:过于|過於)?(?:频繁|頻繁)|(?:失败|失敗))|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤)|(?:我)?(?:作为|作為)(?:一个|一個)?(?:大型)?(?:语言|語言)模型|我(?:只是|僅是)(?:一个|一個)(?:文本|语言|語言)\s*(?:AI|模型)|我(?:暂时|暫時)?(?:无法|無法|没法|沒法)提供(?:这|這)|我(?:暂时|暫時)?在(?:这|這)(?:方面|个问题上|個問題上)(?:无法|無法|没法|沒法))/i
+/** Compact prefix check used only during streaming hold-back (<=120 chars) so chunked apologies do not leak before settling. */
+const CANNED_APOLOGY_PREFIX = new RegExp(
+  R`^(?:`
+  + R`(?:(?:i'?m|we'?re)\s+)?sorry[,!.\s:]|(?:oops|apologies)[,!.\s:]`
+  + R`|something went wrong|an(?:\s+unexpected|\s+internal)?\s+error|there was an error`
+  + R`|(?:i(?:'m|\s+am)?\s+)?(?:unable to|couldn'?t|could not|can'?t|cannot)\s+(?:process|complete|fulfill)`
+  + R`|i(?:'m|\s+am|\s+seem\s+to\s+be)\s+(?:encountering|having\s+(?:a\s+hard\s+time|trouble))`
+  + R`|(?:i|we)(?:'ve|\s+have)?\s+encountered`
+  + R`|as\s+an?\s+(?:ai|large\s+language|language|text-based)|i(?:'m|\s+am)\s+(?:just\s+)?a\s+text-based`
+  + R`|很?抱歉|对不起|對不起|不好意思`
+  + R`|(?:当前|當前)?${ZH_SERVICE}|出了[点點]|出现|出現|发生|發生|遇到|出错|出錯`
+  + R`|(?:处理|處理)(?:你|您)|(?:生成|产生|產生)(?:回复|回覆|回答|响应|回應)|(?:暂时|暫時)?(?:无法|無法)`
+  + R`|(?:请求|請求)(?:过于|過於|频繁|頻繁|失败|失敗)|(?:网络|網路|網絡)(?:异常|異常|故障|错误|錯誤)`
+  + R`|(?:我)?(?:作为|作為)|我(?:似乎|只是|僅是|暂时|暫時|无法|無法|没法|沒法|在[这這])`
+  + R`)`,
+  'i',
+)
 
 /** A canned apology is a short refusal, never a long answer that quotes one. */
 const APOLOGY_MAX_CHARS = 120
@@ -187,17 +250,6 @@ function requiredParamsOf(tool) {
   const req = tool?.parameters?.required
   if (!Array.isArray(req)) return []
   return req.filter((name) => typeof name === 'string' && name.length > 0)
-}
-
-/** Threaded reminder with compact required-argument signatures to prevent long-context schema drift. */
-function threadedToolsReminder(tools) {
-  if (!Array.isArray(tools) || tools.length === 0) return THREADED_TOOLS_REMINDER
-  const sigs = []
-  for (const tool of tools) {
-    const req = requiredParamsOf(tool)
-    if (tool?.name && req.length > 0) sigs.push(`${tool.name}(${req.join(',')})`)
-  }
-  return sigs.length === 0 ? THREADED_TOOLS_REMINDER : `${THREADED_TOOLS_REMINDER}\nRequired args: ${sigs.join(', ')}`
 }
 
 /** Summarize any parsed tool calls missing required schema properties, or '' if all satisfy them. */
@@ -223,7 +275,7 @@ function missingRequiredArgs(calls, tools) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue
     const missing = req.filter((key) => obj[key] === undefined || obj[key] === null)
     if (missing.length === 0) continue
-    const entry = `${call.name}: missing ${missing.join(', ')} (required: ${req.join(', ')})`
+    const entry = `${call.name}: missing ${missing.join(', ')}`
     if (!seen.has(entry)) {
       seen.add(entry)
       issues.push(entry)
@@ -233,7 +285,7 @@ function missingRequiredArgs(calls, tools) {
 }
 
 function missingArgsRetryPrompt(summary) {
-  return `Your previous tool_calls omitted required argument(s): ${summary}. Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object using the exact required property names.`
+  return `Your previous tool_calls omitted required argument(s): ${summary}. Reply with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON using the exact required property names (replacing any wrong key names) and keeping any other valid calls from that response.`
 }
 
 /**
@@ -313,11 +365,6 @@ function classifyCannedResponse(text) {
   if (CANNED_FALLBACK_PATTERNS.some((pattern) => pattern.test(trimmed))) return 'fallback'
   if (CANNED_REFUSAL_PATTERNS.some((pattern) => pattern.test(trimmed))) return 'refusal'
   return undefined
-}
-
-/** Whether an answer is any canned fallback error or refusal. */
-function isApology(text) {
-  return classifyCannedResponse(text) !== undefined
 }
 
 /** Whether a streamed prefix could still settle into a canned apology. */
@@ -591,7 +638,7 @@ function freshToolBlocks(results, toolNames = new Map()) {
  * @param {boolean} [hasTools] - whether tools are offered on this turn.
  * @returns {string} the prompt body.
  */
-function promptOf(messages, head, threaded, tools = false) {
+function promptOf(messages, head, threaded, hasTools = false) {
   const fresh = freshOf(messages)
   const rest = fresh.filter((message) => message.role !== 'system' && message.role !== 'tool' && !isDeveloperMessage(message))
   const results = fresh.filter((message) => message.role === 'tool')
@@ -602,8 +649,7 @@ function promptOf(messages, head, threaded, tools = false) {
   if (threaded) {
     const parts = [...toolBlocks, ...current === '' ? [] : [current]]
     const body = parts.join('\n\n')
-    const hasTools = Array.isArray(tools) ? tools.length > 0 : Boolean(tools)
-    return hasTools ? `${threadedToolsReminder(Array.isArray(tools) ? tools : undefined)}\n\n${body}` : body
+    return hasTools ? `${THREADED_TOOLS_REMINDER}\n\n${body}` : body
   }
   const lines = replayLines(messages)
   const sections = []
@@ -1958,7 +2004,7 @@ export class GeminiWebAdapter {
       if (threaded && pendingThreadedPrompt !== undefined) {
         raw = pendingThreadedPrompt
       } else {
-        raw = promptOf(options.messages, head, threaded, offeredTools)
+        raw = promptOf(options.messages, head, threaded, hasTools)
         if (!threaded && internalExchanges.length > 0) {
           raw = `${raw}\n\n${formatInternalExchanges(internalExchanges, false)}`
         }
@@ -2120,8 +2166,10 @@ export class GeminiWebAdapter {
           this.options.log?.(`canned ${cannedKind} on car ${session.carId ?? 'unknown'} (threaded=${threaded}, bytes=${lastPromptBytes}): ${preview}`)
           // A threaded canned response may be a stale thread; drop only this
           // thread and replay on the same car before discarding the car.
+          // Count this reset as the same-car retry so a repeat switches cars immediately.
           if (threaded && !threadReset) {
             threadReset = true
+            apologies++
             await resetThread()
             continue
           }
@@ -2240,7 +2288,7 @@ export class GeminiWebAdapter {
           if (turn.conv && turn.resp) {
             thread = { conv: turn.conv, resp: turn.resp }
             threaded = true
-            pendingThreadedPrompt = `${threadedToolsReminder(offeredTools)}\n\n${formatInternalExchanges(limitExchanges, true)}`
+            pendingThreadedPrompt = `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(limitExchanges, true)}`
             images = []
             uploadedFor = undefined
           } else {
@@ -2382,7 +2430,7 @@ export class GeminiWebAdapter {
         } else if (turn.conv && turn.resp) {
           thread = { conv: turn.conv, resp: turn.resp }
           threaded = true
-          pendingThreadedPrompt = `${threadedToolsReminder(offeredTools)}\n\n${formatInternalExchanges(roundExchanges, true)}`
+          pendingThreadedPrompt = `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(roundExchanges, true)}`
           images = newFiles
           uploadedFor = undefined
         } else {

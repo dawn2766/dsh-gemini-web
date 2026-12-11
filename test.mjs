@@ -1180,7 +1180,7 @@ await check('a malformed tool_calls envelope retries once with corrective feedba
   )
 })
 
-await check('threaded turns include compact required-arg signatures and missing required args trigger one corrective retry', async () => {
+await check('missing required tool args trigger one corrective retry without altering threaded reminder', async () => {
   const tools = [
     { name: 'read', parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } },
     { name: 'pwsh', parameters: { type: 'object', properties: { description: { type: 'string' }, command: { type: 'string' } }, required: ['description', 'command'] } },
@@ -1225,9 +1225,11 @@ await check('threaded turns include compact required-arg signatures and missing 
     second.push(c)
   }
   assert.equal(prompts.length, 3)
-  assert.ok(prompts[1].includes('Required args: read(file_path), pwsh(description,command)'), 'threaded reminder lists required args')
-  assert.ok(!prompts[1].includes('list_agents('), 'tools without required args are omitted from reminder')
-  assert.ok(prompts[2].includes('read: missing file_path (required: file_path)'), 'corrective retry names missing required arg')
+  assert.ok(!prompts[1].includes('Required args:'), 'threaded reminder stays compact without required-arg list')
+  assert.ok(prompts[2].includes('read: missing file_path.'), 'corrective retry names missing required arg')
+  assert.ok(!prompts[2].includes('(required:'), 'corrective retry omits redundant required list')
+  assert.ok(prompts[2].includes('replacing any wrong key names'), 'corrective retry asks to replace wrong key names')
+  assert.ok(prompts[2].includes('keeping any other valid calls from that response'), 'corrective retry preserves sibling calls')
   assert.ok(logs.some((line) => line.includes('retrying tool_calls with missing required args once')), 'diagnostic log emitted')
   const call = second.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
   assert.ok(call !== undefined, 'recovered tool call emitted')
@@ -4330,6 +4332,59 @@ await check('threaded canned fallback resets thread on the same car before switc
   assert.equal(calls, 3)
   assert.equal(text, 'recovered cleanly after threaded canned fallback reset')
   assert.deepEqual(discarded, [])
+})
+
+await check('threaded canned fallback switches cars immediately if reset replay repeats on same car', async () => {
+  const discarded = []
+  const seenCars = []
+  const cars = ['car-1', 'car-2']
+  let calls = 0
+  const site = {
+    streamTurn: async (session, payload) => {
+      calls++
+      seenCars.push(session.carId)
+      if (calls === 1) {
+        return { text: 'initial turn answer long enough to settle cleanly', steps: [], conv: 'c1', resp: 'r1', media: [] }
+      }
+      if (calls === 2) {
+        assert.equal(payload.inner[2][0], 'c1')
+        return { text: '出了点问题。请稍后重试。', steps: [], conv: 'c1', resp: 'r1', media: [] }
+      }
+      if (calls === 3) {
+        assert.equal(payload.inner[2], null, 'second attempt replays fresh thread on same car')
+        return { text: '出了点问题。请稍后重试。', steps: [], conv: 'c2', resp: 'r2', media: [] }
+      }
+      assert.equal(session.carId, 'car-2', 'repeat after thread reset switches car immediately without a 3rd same-car attempt')
+      return { text: 'recovered immediately on second car after repeated threaded fallback', steps: [], conv: 'c3', resp: 'r3', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() { return true },
+      discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }); cars.shift() },
+      rebuild: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const m1 = [{ role: 'user', content: [{ type: 'text', text: 'first' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m1 })) {}
+  const m2 = [
+    ...m1,
+    { role: 'assistant', content: [{ type: 'text', text: 'initial turn answer long enough to settle cleanly' }] },
+    { role: 'user', content: [{ type: 'text', text: 'second' }] },
+  ]
+  let text = ''
+  for await (const chunk of adapter.generate({ model: 'gemini-neon', messages: m2 })) {
+    if (chunk.type === 'text-delta') text += chunk.text
+  }
+  assert.equal(calls, 4)
+  assert.deepEqual(seenCars, ['car-1', 'car-1', 'car-1', 'car-2'])
+  assert.deepEqual(discarded, [{ carId: 'car-1', ttlMs: TRANSIENT_CAR_TTL_MS }])
+  assert.equal(text, 'recovered immediately on second car after repeated threaded fallback')
 })
 
 await check('TIMEOUT skips same-car retry and switches directly with TRANSIENT_CAR_TTL_MS', async () => {

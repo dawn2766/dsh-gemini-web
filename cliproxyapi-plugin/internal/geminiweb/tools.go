@@ -431,20 +431,6 @@ func requiredParamsOf(params map[string]any) []string {
 	}
 }
 
-// ThreadedToolsReminderFor returns ThreadedToolsReminder plus compact required-argument signatures.
-func ThreadedToolsReminderFor(tools []ToolDef) string {
-	var sigs []string
-	for _, t := range tools {
-		if req := requiredParamsOf(t.Parameters); t.Name != "" && len(req) > 0 {
-			sigs = append(sigs, t.Name+"("+strings.Join(req, ",")+")")
-		}
-	}
-	if len(sigs) == 0 {
-		return ThreadedToolsReminder
-	}
-	return ThreadedToolsReminder + "\nRequired args: " + strings.Join(sigs, ", ")
-}
-
 // MissingRequiredArgsPrompt returns a one-shot corrective prompt if any parsed tool call
 // omits a required parameter from tools, or "" when all required parameters are present.
 func MissingRequiredArgsPrompt(calls []ParsedToolCall, tools []ToolDef) string {
@@ -476,7 +462,7 @@ func MissingRequiredArgsPrompt(calls []ParsedToolCall, tools []ToolDef) string {
 		if len(missing) == 0 {
 			continue
 		}
-		entry := c.Name + ": missing " + strings.Join(missing, ", ") + " (required: " + strings.Join(req, ", ") + ")"
+		entry := c.Name + ": missing " + strings.Join(missing, ", ")
 		if !seen[entry] {
 			seen[entry] = true
 			issues = append(issues, entry)
@@ -485,5 +471,5 @@ func MissingRequiredArgsPrompt(calls []ParsedToolCall, tools []ToolDef) string {
 	if len(issues) == 0 {
 		return ""
 	}
-	return `Your previous tool_calls omitted required argument(s): ` + strings.Join(issues, "; ") + `. Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object using the exact required property names.`
+	return `Your previous tool_calls omitted required argument(s): ` + strings.Join(issues, "; ") + `. Reply with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON using the exact required property names (replacing any wrong key names) and keeping any other valid calls from that response.`
 }
