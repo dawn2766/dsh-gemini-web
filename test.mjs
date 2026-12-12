@@ -9,7 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks } from './src/adapter.mjs'
+import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -2789,10 +2789,10 @@ await check('a history past the prompt ceiling still reaches the site, so compac
     } catch {}
     return bodies.length
   }
-  // Both are refused, but by the real 10MiB body limit, which DSH can act on by
-  // compacting — not by an adapter-side guess that also blocked the summary.
-  assert.equal(await ask(undefined), 0, 'a prompt past the body limit is never uploaded')
-  assert.equal(await ask('compaction'), 0, 'so is a summary past it')
+  // Both are refused before hitting the wire (capped at MAX_REPLAY_CHUNKS /
+  // MAX_AUX_REPLAY_CHUNKS) so absurd multi-dozen-MB payloads never loop.
+  assert.equal(await ask(undefined), 0, 'a prompt past the replay cap is never uploaded')
+  assert.equal(await ask('compaction'), 0, 'a summary past the auxiliary replay cap is never uploaded')
   // Below the body limit, a large summary does reach the site.
   const large = 'the history being compacted. '.repeat(200_000)
   bodies.length = 0
@@ -2847,7 +2847,7 @@ await check('a non-auxiliary prompt past MAX_REPLAY_CHUNKS fails fast with CONTE
   assert.equal(bodies.length, 0, 'fails fast before hitting the network')
   assert.equal(imageReads, 0, 'skips attachment upload when prompt exceeds MAX_REPLAY_CHUNKS')
 
-  // Auxiliary compaction call of the same size still reaches the site.
+  // Auxiliary compaction call of the same size chunks under the higher auxiliary ceiling.
   try {
     for await (const _ of adapter.generate({
       model: 'gemini-neon',
@@ -2856,6 +2856,71 @@ await check('a non-auxiliary prompt past MAX_REPLAY_CHUNKS fails fast with CONTE
     })) {}
   } catch {}
   assert.ok(bodies.length > 0, 'auxiliary compaction bypasses MAX_REPLAY_CHUNKS ceiling')
+})
+
+await check('auxiliary compaction chunk-seeds safely up to MAX_AUX_REPLAY_CHUNKS without polluting threads', async () => {
+  const calls = []
+  const site = {
+    streamTurn: async (_session, payload, onGrow) => {
+      calls.push({ payload, hasOnGrow: typeof onGrow === 'function' })
+      const idx = calls.length
+      if (idx < 5) {
+        return { text: 'OK', steps: [], conv: 'c-aux', resp: `r-aux-${idx}`, media: [] }
+      }
+      onGrow?.({ steps: [], text: 'Compacted summary ready for continuation.', media: [] })
+      return { text: 'Compacted summary ready for continuation.', steps: [], conv: 'c-aux', resp: 'r-aux-5', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+      discardCar() {},
+    },
+    readAccount: async () => ({ language: 'zh-CN' }),
+    readImage: async () => undefined,
+  })
+  const fiveChunkAux = 'a'.repeat(REPLAY_CHUNK_BYTES * MAX_REPLAY_CHUNKS + 4096)
+  const out = []
+  for await (const c of adapter.generate({
+    model: 'gemini-neon',
+    purpose: 'compaction',
+    reasoningEffort: 'high',
+    messages: [{ role: 'user', content: [{ type: 'text', text: fiveChunkAux }] }],
+  })) out.push(c)
+
+  assert.equal(calls.length, 5, '5-chunk compaction uses 4 low-level seed turns + 1 final turn')
+  for (let i = 0; i < 4; i++) {
+    assert.equal(calls[i].hasOnGrow, false, `seed turn ${i + 1} does not stream`)
+    assert.equal(calls[i].payload.level, levelOf('low'), `seed turn ${i + 1} uses low thinking level`)
+    assert.ok(Buffer.byteLength(calls[i].payload.inner[0][0], 'utf8') <= MAX_REPLAY_PROMPT_BYTES, `seed turn ${i + 1} stays under cliff`)
+    if (i > 0) assert.deepEqual(calls[i].payload.inner[2], ['c-aux', `r-aux-${i}`], `seed turn ${i + 1} chains conv/resp`)
+  }
+  assert.equal(calls[4].hasOnGrow, true, 'final compaction turn streams')
+  assert.equal(calls[4].payload.level, levelOf('high'), 'final compaction turn uses requested level')
+  assert.deepEqual(calls[4].payload.inner[2], ['c-aux', 'r-aux-4'], 'final turn continues last seed')
+  assert.equal(adapter.threads.size, 0, 'auxiliary compaction never caches into adapter.threads')
+  assert.equal(out.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'Compacted summary ready for continuation.')
+
+  // Past MAX_AUX_REPLAY_CHUNKS fails fast with 0 network calls.
+  const preCalls = calls.length
+  const overAux = 'b'.repeat(REPLAY_CHUNK_BYTES * MAX_AUX_REPLAY_CHUNKS + 4096)
+  let caught
+  try {
+    for await (const _ of adapter.generate({
+      model: 'gemini-neon',
+      purpose: 'compaction',
+      messages: [{ role: 'user', content: [{ type: 'text', text: overAux }] }],
+    })) {}
+  } catch (e) {
+    caught = e
+  }
+  assert.equal(caught?.code, CODES.CONTEXT_WINDOW_EXCEEDED)
+  assert.equal(caught?.retryable, false)
+  assert.equal(calls.length, preCalls, 'fails fast before any network call when exceeding MAX_AUX_REPLAY_CHUNKS')
 })
 
 await check('a filtered word is respelled and the same turn then succeeds', async () => {

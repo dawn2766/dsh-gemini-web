@@ -663,6 +663,133 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 	})
 
+	t.Run("auxiliary compaction chunk-seeds up to MaxAuxReplayChunks without caching thread and rejects over cap", func(t *testing.T) {
+		var mu sync.Mutex
+		var reqConvs []string
+		var reqLevels []int
+		var reqPromptLens []int
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/auth/login":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"token":"tok"}}`))
+			case "/user/get_car_list":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","isAvailable":true}]}}`))
+			case "/user/enter_car":
+				_, _ = fmt.Fprintf(w, `{"code":1,"data":{"carURL":%q}}`, srvURL)
+			case "/app":
+				_, _ = w.Write([]byte(`"SNlM0e":"at","FdrFJe":"fsid","cfb2h":"bl"`))
+			case "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate":
+				bodyBytes, _ := io.ReadAll(r.Body)
+				vals, _ := url.ParseQuery(string(bodyBytes))
+				var outer []any
+				_ = json.Unmarshal([]byte(vals.Get("f.req")), &outer)
+				var inner []any
+				if len(outer) > 1 {
+					if s, ok := outer[1].(string); ok {
+						_ = json.Unmarshal([]byte(s), &inner)
+					}
+				}
+				promptLen := 0
+				if len(inner) > 0 {
+					if seg, ok := inner[0].([]any); ok && len(seg) > 0 {
+						if ps, ok := seg[0].(string); ok {
+							promptLen = len(ps)
+						}
+					}
+				}
+				convStr := ""
+				if len(inner) > 2 {
+					if seg, ok := inner[2].([]any); ok && len(seg) > 0 {
+						convStr, _ = seg[0].(string)
+					}
+				}
+				levelVal := 0
+				if len(inner) > 80 {
+					if f, ok := toFloat(inner[80]); ok {
+						levelVal = int(f)
+					}
+				}
+				mu.Lock()
+				callIdx := len(reqPromptLens)
+				reqConvs = append(reqConvs, convStr)
+				reqLevels = append(reqLevels, levelVal)
+				reqPromptLens = append(reqPromptLens, promptLen)
+				mu.Unlock()
+
+				answer := "OK"
+				if callIdx == 4 {
+					answer = "Compacted summary from five chunks."
+				}
+				payload := []any{nil, []any{"c_aux", fmt.Sprintf("r_aux_%d", callIdx+1)}, nil, nil, []any{[]any{"rc_1", []any{answer}}}}
+				innerBytes, _ := json.Marshal(payload)
+				wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(innerBytes)}})
+				_, _ = fmt.Fprintf(w, ")]}'\n100\n%s\n", string(wrapper))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		srvURL = srv.URL
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		adapter := NewAdapter(client, sessions, "zh-CN")
+
+		fiveChunks := strings.Repeat("x", MaxReplayChunks*ReplayChunkBytes+64*1024)
+		res, err := adapter.Complete(context.Background(), ChatRequest{
+			Model:           "gemini-neon",
+			ReasoningEffort: "high",
+			User:            "u-aux",
+			Purpose:         "compaction",
+			Messages:        []ChatMessage{{Role: "user", Content: fiveChunks}},
+		}, StreamCallbacks{})
+		if err != nil {
+			t.Fatalf("auxiliary Complete() error = %v", err)
+		}
+		if !strings.Contains(res.Content, "Compacted summary") {
+			t.Fatalf("unexpected summary: %q", res.Content)
+		}
+		if len(reqPromptLens) != 5 {
+			t.Fatalf("expected 5 StreamGenerate calls, got %d", len(reqPromptLens))
+		}
+		for i := 0; i < 4; i++ {
+			if reqLevels[i] != 1 {
+				t.Fatalf("seed %d level = %d, want 1 (low)", i, reqLevels[i])
+			}
+			if reqPromptLens[i] > MaxReplayPromptBytes {
+				t.Fatalf("seed %d prompt bytes = %d > %d", i, reqPromptLens[i], MaxReplayPromptBytes)
+			}
+			if i > 0 && reqConvs[i] != "c_aux" {
+				t.Fatalf("seed %d conv = %q, want c_aux", i, reqConvs[i])
+			}
+		}
+		if reqLevels[4] != 2 || reqConvs[4] != "c_aux" {
+			t.Fatalf("final chunk level=%d conv=%q, want 2/c_aux", reqLevels[4], reqConvs[4])
+		}
+		adapter.mu.Lock()
+		threadCount := len(adapter.threads)
+		adapter.mu.Unlock()
+		if threadCount != 0 {
+			t.Fatalf("auxiliary call should not cache thread, got %d", threadCount)
+		}
+
+		// Exceeding MaxAuxReplayChunks fails fast with 0 additional network calls.
+		overAux := strings.Repeat("y", MaxAuxReplayChunks*ReplayChunkBytes+64*1024)
+		_, err = adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-neon",
+			Purpose:  "compaction",
+			Messages: []ChatMessage{{Role: "user", Content: overAux}},
+		}, StreamCallbacks{})
+		gwErr, ok := AsError(err)
+		if !ok || gwErr.Code != CodeContextWindowExceeded || gwErr.Retryable {
+			t.Fatalf("got err=%v, want non-retryable CodeContextWindowExceeded", err)
+		}
+		if len(reqPromptLens) != 5 {
+			t.Fatalf("expected no extra calls past MaxAuxReplayChunks, got %d", len(reqPromptLens))
+		}
+	})
+
 	t.Run("formatFullReplay smart attachment filtering", func(t *testing.T) {
 		imgMsg := func(role, b64, text string) ChatMessage {
 			return ChatMessage{

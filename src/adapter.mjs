@@ -89,6 +89,9 @@ export const REPLAY_CHUNK_ESCAPED_BYTES = 680 * 1024
 /** Maximum replay chunks for non-auxiliary turns (~2.4 MiB / ~550K–600K tokens). */
 export const MAX_REPLAY_CHUNKS = 4
 
+/** Higher seeding cap for auxiliary calls such as compaction (~7.0 MiB raw). */
+export const MAX_AUX_REPLAY_CHUNKS = 12
+
 /**
  * Exact UTF-8 byte length of `text` after the two `JSON.stringify` passes that
  * wrap `inner[0][0]` into `f.req`, computed in one O(n) pass with no allocation.
@@ -2210,18 +2213,30 @@ export class GeminiWebAdapter {
       }
       const prompt = masked.size === 0 ? raw : maskWords(raw, masked)
       lastPromptBytes = Buffer.byteLength(prompt, 'utf8')
-      if (threaded && !isAuxiliary && (lastPromptBytes > MAX_REPLAY_PROMPT_BYTES || doubleEscapedBytes(prompt) > MAX_REPLAY_ESCAPED_BYTES)) {
+      const retryHint = isAuxiliary
+        ? 'trim or split the compaction input and retry.'
+        : 'compact the conversation and retry.'
+      if (threaded && (lastPromptBytes > MAX_REPLAY_PROMPT_BYTES || doubleEscapedBytes(prompt) > MAX_REPLAY_ESCAPED_BYTES)) {
         throw new GeminiWebError(
-          `Prompt size (${lastPromptBytes} bytes) exceeds Gemini Web's safe single-turn limit (${MAX_REPLAY_PROMPT_BYTES} bytes / ${MAX_REPLAY_ESCAPED_BYTES} escaped bytes); compact the conversation and retry.`,
+          `Prompt size (${lastPromptBytes} bytes) exceeds Gemini Web's safe single-turn limit (${MAX_REPLAY_PROMPT_BYTES} bytes / ${MAX_REPLAY_ESCAPED_BYTES} escaped bytes); ${retryHint}`,
           CODES.CONTEXT_WINDOW_EXCEEDED,
           { retryable: false },
         )
       }
-      const chunks = !threaded && !isAuxiliary ? splitReplayChunks(prompt) : [prompt]
+      const maxChunks = isAuxiliary ? MAX_AUX_REPLAY_CHUNKS : MAX_REPLAY_CHUNKS
+      if (!threaded && lastPromptBytes > maxChunks * REPLAY_CHUNK_BYTES) {
+        const estChunks = Math.ceil(lastPromptBytes / REPLAY_CHUNK_BYTES)
+        throw new GeminiWebError(
+          `Prompt size (${lastPromptBytes} bytes, ~${estChunks} chunks) exceeds Gemini Web's replay ceiling (${maxChunks} chunks); ${retryHint}`,
+          CODES.CONTEXT_WINDOW_EXCEEDED,
+          { retryable: false },
+        )
+      }
+      const chunks = !threaded ? splitReplayChunks(prompt) : [prompt]
       if (chunks.length > 1) {
-        if (chunks.length > MAX_REPLAY_CHUNKS) {
+        if (chunks.length > maxChunks) {
           throw new GeminiWebError(
-            `Prompt size (${lastPromptBytes} bytes, ${chunks.length} chunks) exceeds Gemini Web's replay ceiling (${MAX_REPLAY_CHUNKS} chunks); compact the conversation and retry.`,
+            `Prompt size (${lastPromptBytes} bytes, ${chunks.length} chunks) exceeds Gemini Web's replay ceiling (${maxChunks} chunks); ${retryHint}`,
             CODES.CONTEXT_WINDOW_EXCEEDED,
             { retryable: false },
           )
@@ -2242,7 +2257,7 @@ export class GeminiWebAdapter {
             seedThread = { conv: seedTurn.conv, resp: seedTurn.resp }
           } else {
             throw new GeminiWebError(
-              `Chunked replay seeding (${i + 1}/${chunks.length}) returned no upstream thread ids; compact the conversation and retry.`,
+              `Chunked replay seeding (${i + 1}/${chunks.length}) returned no upstream thread ids; ${retryHint}`,
               CODES.CONTEXT_WINDOW_EXCEEDED,
               { retryable: false },
             )

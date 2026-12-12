@@ -41,6 +41,9 @@ const (
 
 	// MaxReplayChunks caps chunked thread seeding before failing fast with CONTEXT_WINDOW_EXCEEDED.
 	MaxReplayChunks = 4
+
+	// MaxAuxReplayChunks caps chunked thread seeding for auxiliary calls such as compaction.
+	MaxAuxReplayChunks = 12
 )
 
 // ChatMessage is an OpenAI-compatible chat message.
@@ -89,6 +92,7 @@ type ChatRequest struct {
 	Stream          bool          `json:"stream,omitempty"`
 	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
 	User            string        `json:"user,omitempty"`
+	Purpose         string        `json:"purpose,omitempty"`
 }
 
 // RawAttachment is an inline binary attachment decoded from a data URL.
@@ -217,8 +221,9 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			return nil, err
 		}
 
+		isAuxiliary := strings.TrimSpace(req.Purpose) != ""
 		var activeThread *threadEntry
-		if !forceReplay && threadKey != "" {
+		if !forceReplay && !isAuxiliary && threadKey != "" {
 			activeThread = a.matchThread(threadKey, sess.CarID, headHash, nonSys)
 		}
 
@@ -246,20 +251,34 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 
 		origPromptBytes := len(promptText)
+		maxChunks := MaxReplayChunks
+		retryHint := "compact the conversation and retry"
+		if isAuxiliary {
+			maxChunks = MaxAuxReplayChunks
+			retryHint = "trim or split the compaction input and retry"
+		}
 		var replayChunks []string
 		if activeThread == nil {
-			replayChunks = splitReplayChunks(promptText, ReplayChunkBytes)
-			if len(replayChunks) > MaxReplayChunks {
+			if origPromptBytes > maxChunks*ReplayChunkBytes {
+				estChunks := (origPromptBytes + ReplayChunkBytes - 1) / ReplayChunkBytes
 				return nil, &Error{
 					Code:      CodeContextWindowExceeded,
-					Message:   fmt.Sprintf("prompt size (%d bytes, %d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); compact the conversation and retry", len(promptText), len(replayChunks), MaxReplayChunks),
+					Message:   fmt.Sprintf("prompt size (%d bytes, ~%d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, estChunks, maxChunks, retryHint),
 					Retryable: false,
 				}
 			}
-		} else if len(promptText) > MaxReplayPromptBytes || doubleEscapedBytes(promptText) > MaxReplayEscapedBytes {
+			replayChunks = splitReplayChunks(promptText, ReplayChunkBytes)
+			if len(replayChunks) > maxChunks {
+				return nil, &Error{
+					Code:      CodeContextWindowExceeded,
+					Message:   fmt.Sprintf("prompt size (%d bytes, %d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, len(replayChunks), maxChunks, retryHint),
+					Retryable: false,
+				}
+			}
+		} else if origPromptBytes > MaxReplayPromptBytes || doubleEscapedBytes(promptText) > MaxReplayEscapedBytes {
 			return nil, &Error{
 				Code:      CodeContextWindowExceeded,
-				Message:   fmt.Sprintf("prompt size (%d bytes, %d escaped bytes) exceeds Gemini Web's safe single-turn limit (%d / %d bytes); compact the conversation and retry", len(promptText), doubleEscapedBytes(promptText), MaxReplayPromptBytes, MaxReplayEscapedBytes),
+				Message:   fmt.Sprintf("prompt size (%d bytes, %d escaped bytes) exceeds Gemini Web's safe single-turn limit (%d / %d bytes); %s", origPromptBytes, doubleEscapedBytes(promptText), MaxReplayPromptBytes, MaxReplayEscapedBytes, retryHint),
 				Retryable: false,
 			}
 		}
@@ -739,7 +758,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			ReasoningTokens:  reasoningTokens,
 		}
 
-		if threadKey != "" && streamRes.Conv != "" && streamRes.Resp != "" {
+		if !isAuxiliary && threadKey != "" && streamRes.Conv != "" && streamRes.Resp != "" {
 			a.saveThread(threadKey, sess.CarID, streamRes.Conv, streamRes.Resp, headHash, nonSys, result)
 		}
 		return result, nil
