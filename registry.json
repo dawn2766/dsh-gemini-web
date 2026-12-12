@@ -6,7 +6,7 @@
       "name": "Gemini-Web Provider",
       "description": "Call Gemini-Web models (gemini-auto, gemini-hydrogen, gemini-neon) natively through CLIProxyAPI without Node.js or a local proxy port.",
       "author": "dawn2766",
-      "version": "0.1.24",
+      "version": "0.1.25",
       "repository": "https://github.com/dawn2766/dsh-gemini-web",
       "homepage": "https://github.com/dawn2766/dsh-gemini-web/tree/main/cliproxyapi-plugin",
       "license": "MIT",
@@ -20,37 +20,37 @@
           {
             "goos": "darwin",
             "goarch": "amd64",
-            "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.24/gemini-web_0.1.24_darwin_amd64.zip",
-            "sha256": "1a4db3d148592043279c66693327142ad7360040ba541ce980bbb0727579b150",
-            "size": 2978718
+            "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.25/gemini-web_0.1.25_darwin_amd64.zip",
+            "sha256": "e4b9fdbd971dfd1e8130da9a6c854ba59dfa859cff179d9be9b12742f7e9a31b",
+            "size": 2983322
           },
           {
             "goos": "darwin",
             "goarch": "arm64",
-            "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.24/gemini-web_0.1.24_darwin_arm64.zip",
-            "sha256": "06de918c39f23ace223704fd7b4eb729d37c2fdac0114cf3775e79cd522e3130",
-            "size": 2731751
+            "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.25/gemini-web_0.1.25_darwin_arm64.zip",
+            "sha256": "6f3c328981930cdba340f54be5d41a79a36e648dfa246c626f5e6a413f30a2c0",
+            "size": 2734429
           },
           {
             "goos": "linux",
             "goarch": "amd64",
-            "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.24/gemini-web_0.1.24_linux_amd64.zip",
-            "sha256": "3d119afac77e0c7e4074ce0da24933ba2de77b892d9d5971c0f6dfaeb1ba0e79",
-            "size": 3135612
+            "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.25/gemini-web_0.1.25_linux_amd64.zip",
+            "sha256": "7d809548bc3fcdac63fbc11ee056b9c6b7839943457b747ca8a5e91d1d7e29d5",
+            "size": 3139400
           },
           {
             "goos": "linux",
             "goarch": "arm64",
-            "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.24/gemini-web_0.1.24_linux_arm64.zip",
-            "sha256": "7346f042060db6805287e5b5e5c5d50e926f29e1a84fa89c4fea31b8cf62696a",
-            "size": 2827076
+            "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.25/gemini-web_0.1.25_linux_arm64.zip",
+            "sha256": "b3c1af33dd8b9a9f39c316901328bb6336a8833421d7ba1e8e7b520c3d2a5ef4",
+            "size": 2831776
           },
           {
             "goos": "windows",
             "goarch": "amd64",
-            "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.24/gemini-web_0.1.24_windows_amd64.zip",
-            "sha256": "63ccc95f8c8ef7ea5b186bb1acd3328e3307187f0e2871c48afbd3a88ea40675",
-            "size": 3096886
+            "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.25/gemini-web_0.1.25_windows_amd64.zip",
+            "sha256": "4bda939ac04c9ad1a80215acb04bb9873bb3c3a7775463ac3d712f21f194587f",
+            "size": 3100844
           }
         ]
       }
