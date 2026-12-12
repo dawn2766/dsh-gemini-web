@@ -4933,6 +4933,44 @@ await check('adapter still retries [invalid URL] and /search?q= tool corruption 
   assert.equal(JSON.parse(call2.block.arguments).old_string, '@app.get("/<path:path>")')
 })
 
+await check('SessionManager does not cool down or probe other cars on TRANSPORT error during enter', async () => {
+  const entered = []
+  let listCalls = 0
+  const site = {
+    login: async () => ['sid=ok'],
+    listCars: async () => {
+      listCalls++
+      return [
+        { carID: 'car-1', status: 1, clears_in_usage: 0, isUltra: false },
+        { carID: 'car-2', status: 1, clears_in_usage: 0, isUltra: false },
+      ]
+    },
+    enterCar: async (_base, _cookies, carId) => {
+      entered.push(carId)
+      throw new GeminiWebError('site unreachable: fetch failed (ECONNRESET)', CODES.TRANSPORT, { retryable: true })
+    },
+    pageTokens: async () => { throw new Error('should not reach pageTokens') },
+  }
+  const mgr = new SessionManager({
+    site,
+    readAccount: async () => ({ base: BASE, userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+  })
+  // 1. Candidate fallback loop stops on first TRANSPORT without cooling down car-1 or trying car-2.
+  await assert.rejects(() => mgr.rebuild(), (err) => err.code === CODES.TRANSPORT)
+  assert.deepEqual(entered, ['car-1'])
+  assert.equal(listCalls, 1)
+  assert.equal(mgr.rejectedCars.size, 0)
+
+  // 2. Remembered car path also stops on TRANSPORT without cooling it or calling listCars.
+  mgr.carId = 'car-1'
+  await assert.rejects(() => mgr.rebuild(), (err) => err.code === CODES.TRANSPORT)
+  assert.deepEqual(entered, ['car-1', 'car-1'])
+  assert.equal(listCalls, 1)
+  assert.equal(mgr.carId, 'car-1')
+  assert.equal(mgr.rejectedCars.size, 0)
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

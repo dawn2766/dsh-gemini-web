@@ -278,6 +278,25 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*Session
 	}
 
 	tryEnter := func(cands []string, cookies []string) (*SessionSnapshot, error, bool) {
+		// Returns (stop, authFailed): site/network-scoped transport errors, auth,
+		// and context cancellation stop immediately without cooling healthy cars.
+		classifyEnterErr := func(carID string, err error) (bool, bool) {
+			if ctx.Err() != nil {
+				return true, false
+			}
+			if gwErr, ok := AsError(err); ok {
+				if gwErr.Code == CodeAuth {
+					return true, true
+				}
+				if gwErr.Code == CodeTransport {
+					return true, false
+				}
+				m.markCooldown(carID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+			} else {
+				m.markCooldown(carID, DeadCarTTL)
+			}
+			return false, false
+		}
 		var lastErr error
 		attempted := 0
 		for _, carID := range cands {
@@ -288,26 +307,16 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*Session
 			carCookies, err := m.client.EnterCar(ctx, cfg.Base, cookies, carID, cfg.CarType)
 			if err != nil {
 				lastErr = err
-				if gwErr, ok := AsError(err); ok {
-					if gwErr.Code == CodeAuth {
-						return nil, err, true
-					}
-					m.markCooldown(carID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
-				} else {
-					m.markCooldown(carID, DeadCarTTL)
+				if stop, authFailed := classifyEnterErr(carID, err); stop {
+					return nil, err, authFailed
 				}
 				continue
 			}
 			tokens, fullCookies, err := m.client.ScrapeTokens(ctx, cfg.Base, carCookies)
 			if err != nil {
 				lastErr = err
-				if gwErr, ok := AsError(err); ok {
-					if gwErr.Code == CodeAuth {
-						return nil, err, true
-					}
-					m.markCooldown(carID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
-				} else {
-					m.markCooldown(carID, DeadCarTTL)
+				if stop, authFailed := classifyEnterErr(carID, err); stop {
+					return nil, err, authFailed
 				}
 				continue
 			}

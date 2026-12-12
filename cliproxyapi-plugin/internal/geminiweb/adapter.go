@@ -246,7 +246,14 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 						uploadedCarID = ""
 						continue
 					}
-					if ok && (gwErr.Code == CodeRateLimit || gwErr.Code == CodeTimeout || gwErr.Code == CodeTransport || (gwErr.Code == CodeServer && gwErr.Retryable)) && carSwitches < MaxCarSwitches {
+					if ok && gwErr.Code == CodeTransport && !transRetried {
+						transRetried = true
+						if !sleepCtx(ctx, jitteredDelay(500*time.Millisecond)) {
+							return nil, ctx.Err()
+						}
+						continue
+					}
+					if ok && (gwErr.Code == CodeRateLimit || gwErr.Code == CodeTimeout || (gwErr.Code == CodeServer && gwErr.Retryable)) && carSwitches < MaxCarSwitches {
 						carSwitches++
 						a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
 						uploadedCarID = ""

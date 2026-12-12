@@ -566,7 +566,9 @@ export class SessionManager {
    * @returns {Promise<Snapshot>} the session, ready for RPC calls.
    */
   async enterWithFallback(account, cookies, rejected, signal, gen = this.generation) {
-    const shouldStop = (error) => Boolean(signal?.aborted) || error?.code === CODES.AUTH
+    // Site/network-scoped transport failures and auth/abort must stop immediately
+    // rather than cycling through and cooling down healthy cars.
+    const shouldStop = (error) => Boolean(signal?.aborted) || error?.code === CODES.AUTH || error?.code === CODES.TRANSPORT
     const wanted = this.carId
     // A car dropped recently is skipped even when quota ranking would put it
     // first again: it is the same dead instance, not a request-shaped failure.

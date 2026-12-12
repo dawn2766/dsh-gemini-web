@@ -594,4 +594,53 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("SessionManager stops immediately on TRANSPORT during EnterCar without cooling healthy cars", func(t *testing.T) {
+		var entered []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/frontend-api/login"):
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "ok", Path: "/"})
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case strings.Contains(r.URL.Path, "/frontend-api/geminiCarpage"):
+				_, _ = w.Write([]byte(`{"data":{"list":[{"carID":"car-a","status":1,"clears_in_usage":0,"isUltra":false},{"carID":"car-b","status":1,"clears_in_usage":0,"isUltra":false}]}}`))
+			case strings.Contains(r.URL.Path, "/auth/loginSession"):
+				entered = append(entered, r.URL.Query().Get("carid"))
+				hj, ok := w.(http.Hijacker)
+				if ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusBadGateway)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+
+		_, err := sessions.Get(context.Background())
+		gwErr, ok := AsError(err)
+		if !ok || gwErr.Code != CodeTransport {
+			t.Fatalf("expected CodeTransport error, got %v", err)
+		}
+		if len(entered) == 0 {
+			t.Fatal("expected EnterCar to be called at least once")
+		}
+		for _, id := range entered {
+			if id != "car-a" {
+				t.Fatalf("expected transport error to stop before probing other cars, entered=%v", entered)
+			}
+		}
+		sessions.mu.Lock()
+		cooled := len(sessions.cooldowns)
+		sessions.mu.Unlock()
+		if cooled != 0 {
+			t.Fatalf("expected 0 cooled cars on TRANSPORT, got %d", cooled)
+		}
+	})
 }
