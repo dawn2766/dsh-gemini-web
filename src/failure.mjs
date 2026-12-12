@@ -59,7 +59,7 @@ export class GeminiWebError extends Error {
   /**
    * @param {string} message - what failed, in words.
    * @param {string} code - a {@link CODES} value, or a `HTTP_<status>` code.
-   * @param {{ cause?: unknown, retryable?: boolean, upstreamCode?: number, refusedWords?: string[] }} [options] - failure detail.
+   * @param {{ cause?: unknown, retryable?: boolean, upstreamCode?: number, refusedWords?: string[], carScoped?: boolean }} [options] - failure detail.
    */
   constructor(message, code, options = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause })
@@ -71,6 +71,7 @@ export class GeminiWebError extends Error {
     /** Whether repeating the identical request can succeed. */
     this.retryable = options.retryable === true
     if (options.upstreamCode !== undefined) this.upstreamCode = options.upstreamCode
+    if (options.carScoped === true) this.carScoped = true
     // The content filter names what it objected to; the adapter needs them to
     // resend the same prompt with those words disguised rather than fail.
     if (options.refusedWords !== undefined) this.refusedWords = options.refusedWords

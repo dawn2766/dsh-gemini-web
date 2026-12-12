@@ -559,13 +559,17 @@ window.__ModuleLoader__.load({
                         ...cars.map((car) => {
                           const active = live && session?.car === car.carId
                           const cooling = typeof car.cooldownUntil === 'number' && car.cooldownUntil > now
+                          const coolLeftSec = cooling ? Math.max(1, Math.ceil((car.cooldownUntil - now) / 1000)) : 0
+                          const coolLabel = cooling
+                            ? `${t('carsCooldown')} (${coolLeftSec < 60 ? `${coolLeftSec}s` : `${Math.ceil(coolLeftSec / 60)}m`})`
+                            : null
                           const quota = carQuotaText(t, car)
                           const isSwitching = switchingCar === car.carId
                           return h('div', { key: car.carId, className: 'gmw-carRow', role: 'listitem', 'data-active': String(active) },
                             h('div', { className: 'gmw-carInfo' },
                               h('code', { className: 'gmw-code' }, car.carId),
                               active ? h('span', { className: 'gmw-carTag', 'data-tone': 'active' }, t('carsCurrent')) : null,
-                              cooling ? h('span', { className: 'gmw-carTag' }, t('carsCooldown')) : null,
+                              coolLabel ? h('span', { className: 'gmw-carTag' }, coolLabel) : null,
                             ),
                             h('div', { className: 'gmw-carMeta' },
                               quota.length > 0 ? h('span', { className: 'gmw-carQuota' }, quota) : null,

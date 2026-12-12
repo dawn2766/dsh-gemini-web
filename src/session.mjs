@@ -31,6 +31,9 @@ const SESSION_TTL_MS = 20 * 60 * 60 * 1000
 /** Maximum fallback cars attempted per build before giving up. */
 const MAX_CAR_ATTEMPTS = 5
 
+/** Maximum cars probed when every usable car is in local cooldown. */
+const MAX_COOLDOWN_PROBES = 2
+
 /** Per-car retry budget during fallback probing. */
 const CAR_TRIES = 2
 
@@ -60,18 +63,20 @@ export const QUOTA_CAR_TTL_MS = 60 * 60 * 1000
 export const TRANSIENT_CAR_TTL_MS = 2 * 60 * 1000
 
 /**
- * Map a car-level failure code to its local cooldown duration.
+ * Strict allowlist mapping a confirmed car-level failure to its local cooldown.
+ * Platform/transient errors (TRANSPORT, TIMEOUT, non-carScoped SERVER, EMPTY,
+ * UNKNOWN) return 0 and never write global cooldown.
  * @param {string | undefined} code - {@link CODES} value.
  * @param {number | undefined} [upstreamCode] - optional upstream numeric code.
- * @returns {number} cooldown in milliseconds.
+ * @param {{ carScoped?: boolean }} [options] - optional failure flags.
+ * @returns {number} cooldown in milliseconds (0 = no cooldown).
  */
-export function carCooldownFor(code, upstreamCode) {
+export function carCooldownFor(code, upstreamCode, options) {
   // 1061 means the car's Google account cannot access Gemini; cool it like quota (60m).
   if (code === CODES.QUOTA || upstreamCode === CODE_ACCOUNT_UNAVAILABLE) return QUOTA_CAR_TTL_MS
-  if (code === CODES.RATE_LIMIT || code === CODES.TIMEOUT || code === CODES.TRANSPORT || code === CODES.EMPTY) {
-    return TRANSIENT_CAR_TTL_MS
-  }
-  return DEAD_CAR_TTL_MS
+  if (code === CODES.RATE_LIMIT) return TRANSIENT_CAR_TTL_MS
+  if (options?.carScoped === true) return DEAD_CAR_TTL_MS
+  return 0
 }
 
 /** How long a fetched subscription plan summary is cached in memory. */
@@ -260,7 +265,7 @@ export class SessionManager {
    * @param {string | undefined} carId - the car to forget; ignored when it is not the remembered one.
    */
   discardCar(carId, ttlMs = DEAD_CAR_TTL_MS) {
-    if (carId === undefined) return
+    if (carId === undefined || !(ttlMs > 0)) return
     if (this.carId === carId) this.carId = undefined
     this.rejectedCars.set(carId, Date.now() + ttlMs)
   }
@@ -467,7 +472,7 @@ export class SessionManager {
    * @param {{ force?: boolean, signal?: AbortSignal }} [options] - build options.
    * @returns {Promise<Snapshot>} the new session.
    */
-  rebuild({ force = false, signal } = {}) {
+  rebuild({ force = false, signal, avoidCarIds } = {}) {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
     // Join a build of the same generation only: after an invalidation the running
     // build is answering about a session that no longer exists.
@@ -475,7 +480,7 @@ export class SessionManager {
     const gen = this.generation
     // Bind the underlying build only to the manager lifecycle signal so one
     // caller aborting or timing out does not kill concurrent waiters.
-    const task = this.build(force, this.controller.signal, gen).finally(() => {
+    const task = this.build(force, this.controller.signal, gen, avoidCarIds).finally(() => {
       // Identity, not equality: a newer build may already own the slot.
       if (this.pending === task) this.pending = undefined
     })
@@ -497,7 +502,7 @@ export class SessionManager {
    * @param {number} [gen] - generation captured when this build began.
    * @returns {Promise<Snapshot>} the session.
    */
-  async build(force = false, signal, gen = this.generation) {
+  async build(force = false, signal, gen = this.generation, avoidCarIds) {
     const account = await this._requireAccount()
     const hash = credHash(account.password)
     const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
@@ -518,6 +523,7 @@ export class SessionManager {
     if (!force
       && !this.discardStored
       && stored !== undefined
+      && !avoidCarIds?.has(stored.carId)
       && stored.base === account.base
       && stored.userToken === account.userToken
       && stored.carType === account.carType
@@ -541,7 +547,7 @@ export class SessionManager {
     const rejected = new Set()
     if (!force && this.authCookies !== undefined && Date.now() - this.authAt < SESSION_TTL_MS) {
       try {
-        return await this.enterWithFallback(account, this.authCookies, rejected, signal, gen)
+        return await this.enterWithFallback(account, this.authCookies, rejected, signal, gen, avoidCarIds)
       } catch (error) {
         if (error?.code !== CODES.AUTH || signal?.aborted) throw error
         this.authCookies = undefined
@@ -553,7 +559,7 @@ export class SessionManager {
 
     // Nothing usable persisted (or forced refresh / expired login): one login, then a car.
     const loginCookies = await this._login(account, signal)
-    return this.enterWithFallback(account, loginCookies, rejected, signal, gen)
+    return this.enterWithFallback(account, loginCookies, rejected, signal, gen, avoidCarIds)
   }
 
   /**
@@ -565,20 +571,24 @@ export class SessionManager {
    * @param {number} [gen] - generation captured when this build began.
    * @returns {Promise<Snapshot>} the session, ready for RPC calls.
    */
-  async enterWithFallback(account, cookies, rejected, signal, gen = this.generation) {
-    // Site/network-scoped transport failures and auth/abort must stop immediately
-    // rather than cycling through and cooling down healthy cars.
-    const shouldStop = (error) => Boolean(signal?.aborted) || error?.code === CODES.AUTH || error?.code === CODES.TRANSPORT
+  async enterWithFallback(account, cookies, rejected, signal, gen = this.generation, avoidCarIds) {
+    // Platform-level failures (abort, auth, transport, timeout, non-carScoped 5xx/server)
+    // must stop immediately rather than cycling through and cooling down healthy cars.
+    const shouldStop = (error) => Boolean(signal?.aborted)
+      || error?.code === CODES.AUTH
+      || error?.code === CODES.TRANSPORT
+      || error?.code === CODES.TIMEOUT
+      || (error?.code === CODES.SERVER && error?.carScoped !== true && error?.upstreamCode !== CODE_ACCOUNT_UNAVAILABLE)
     const wanted = this.carId
-    // A car dropped recently is skipped even when quota ranking would put it
-    // first again: it is the same dead instance, not a request-shaped failure.
-    const dead = new Set([...rejected, ...this.deadCars()])
+    // Skip cars in cooldown, already rejected in this build, or request-avoided.
+    const dead = new Set([...rejected, ...this.deadCars(), ...(avoidCarIds ?? [])])
     if (wanted !== undefined && !dead.has(wanted)) {
       try {
         return await this.enter(account, cookies, wanted, signal, gen)
       } catch (error) {
         if (shouldStop(error)) throw error
-        this.discardCar(wanted, carCooldownFor(error?.code, error?.upstreamCode))
+        const ttl = carCooldownFor(error?.code, error?.upstreamCode, { carScoped: error?.carScoped })
+        if (ttl > 0) this.discardCar(wanted, ttl)
         dead.add(wanted)
         rejected.add(wanted)
         this.options.log?.(`car ${wanted} refused: ${error?.message ?? 'unknown'}`)
@@ -592,23 +602,26 @@ export class SessionManager {
       throw new GeminiWebError(noUsableCarMessage(allCars), CODES.QUOTA)
     }
     let candidates = usable.filter((car) => !dead.has(car.carID))
+    let maxAttempts = MAX_CAR_ATTEMPTS
     if (candidates.length === 0) {
       // The site still lists these cars as usable, so a local cooldown may only order the
-      // pool, never veto it: retry the earliest-expiring ones and let the site decide.
+      // pool, never veto it: probe up to MAX_COOLDOWN_PROBES earliest-expiring cars.
       candidates = usable
-        .filter((car) => !rejected.has(car.carID))
+        .filter((car) => !rejected.has(car.carID) && !avoidCarIds?.has(car.carID))
         .sort((a, b) => (this.rejectedCars.get(a.carID) ?? 0) - (this.rejectedCars.get(b.carID) ?? 0))
       if (candidates.length === 0) throw new GeminiWebError('every usable car was refused', CODES.SERVER)
+      maxAttempts = MAX_COOLDOWN_PROBES
       this.options.log?.(`all ${usable.length} usable cars are in local cooldown; retrying the earliest-expiring ones`)
     }
     let lastError
-    for (const car of candidates.slice(0, MAX_CAR_ATTEMPTS)) {
+    for (const car of candidates.slice(0, maxAttempts)) {
       try {
         return await this.enter(account, cookies, car.carID, signal, gen)
       } catch (error) {
         lastError = error
         if (shouldStop(error)) throw error
-        this.discardCar(car.carID, carCooldownFor(error?.code, error?.upstreamCode))
+        const ttl = carCooldownFor(error?.code, error?.upstreamCode, { carScoped: error?.carScoped })
+        if (ttl > 0) this.discardCar(car.carID, ttl)
         rejected.add(car.carID)
         this.options.log?.(`car ${car.carID} refused: ${error?.message ?? 'unknown'}`)
       }
@@ -662,6 +675,7 @@ export class SessionManager {
     this.carId = carId
     this.hasEntered = true
     this.discardStored = false
+    this.rejectedCars.delete(carId)
     // Any re-entry after the initial session invalidates upstream conversation
     // spaces (even on the same car), so threads must be cleared and replayed.
     if (wasEntered) this.options.onRebuild?.()

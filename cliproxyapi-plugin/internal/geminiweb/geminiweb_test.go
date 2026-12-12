@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestFrameScannerAndExtractors(t *testing.T) {
@@ -483,7 +485,144 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("prompt past MaxReplayPromptBytes fails fast with CONTEXT_WINDOW_EXCEEDED before network calls", func(t *testing.T) {
+	t.Run("chunked thread seeding chains conv/resp and uploads attachments only before final chunk", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			events     []string
+			reqPrompts []string
+			reqConvs   []string
+			reqLevels  []int
+			reqHasImg  []bool
+		)
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "share-session=abc; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","status":1,"usage":{"five_hour":{"remaining_percent":90}}}],"total":1}}`))
+			case "/auth/loginSession":
+				w.Header().Add("Set-Cookie", "car=car-1; Path=/")
+				_, _ = w.Write([]byte(`{"code":1,"data":"/app"}`))
+			case "/app/":
+				_, _ = w.Write([]byte(`<html>"SNlM0e":"at_tok","FdrFJe":"fsid_tok","cfb2h":"bl_tok"</html>`))
+			case "/gemini/push/upload/":
+				mu.Lock()
+				events = append(events, "upload")
+				mu.Unlock()
+				w.Header().Set("x-goog-upload-url", srvURL+"/upload-finalize")
+				w.WriteHeader(http.StatusOK)
+			case "/upload-finalize":
+				_, _ = w.Write([]byte("/contrib_service/ttl_1d/blob123"))
+			case rpcPath:
+				_ = r.ParseForm()
+				var outer []any
+				_ = json.Unmarshal([]byte(r.FormValue("f.req")), &outer)
+				var inner []any
+				if len(outer) > 1 {
+					if s, ok := outer[1].(string); ok {
+						_ = json.Unmarshal([]byte(s), &inner)
+					}
+				}
+				promptStr := ""
+				hasImg := false
+				if len(inner) > 0 {
+					if slot0, ok := inner[0].([]any); ok && len(slot0) > 3 {
+						promptStr, _ = slot0[0].(string)
+						hasImg = slot0[3] != nil
+					}
+				}
+				convStr := ""
+				if len(inner) > 2 {
+					if slot2, ok := inner[2].([]any); ok && len(slot2) > 0 {
+						convStr, _ = slot2[0].(string)
+					}
+				}
+				levelVal := 0
+				if len(inner) > 80 {
+					if f, ok := toFloat(inner[80]); ok {
+						levelVal = int(f)
+					}
+				}
+				mu.Lock()
+				callIdx := len(reqPrompts)
+				events = append(events, fmt.Sprintf("stream-%d", callIdx+1))
+				reqPrompts = append(reqPrompts, promptStr)
+				reqConvs = append(reqConvs, convStr)
+				reqLevels = append(reqLevels, levelVal)
+				reqHasImg = append(reqHasImg, hasImg)
+				mu.Unlock()
+
+				answer := "OK"
+				convOut, respOut := "c_seed1", "r_seed1"
+				if callIdx > 0 {
+					answer = "Final seeded answer after receiving all history chunks cleanly."
+					convOut, respOut = "c_seed1", "r_final"
+				}
+				payload := []any{nil, []any{convOut, respOut}, nil, nil, []any{[]any{"rc_1", []any{answer}}}}
+				innerBytes, _ := json.Marshal(payload)
+				wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(innerBytes)}})
+				_, _ = fmt.Fprintf(w, ")]}'\n100\n%s\n", string(wrapper))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		srvURL = srv.URL
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		adapter := NewAdapter(client, sessions, "zh-CN")
+
+		// ~660 KiB multi-byte UTF-8 prompt split across paragraph boundaries -> 2 chunks.
+		para := strings.Repeat("测试", 500) + "\n\n"
+		bigPrompt := strings.Repeat(para, 220)
+		chunks := splitReplayChunks(bigPrompt, ReplayChunkBytes)
+		if len(chunks) != 2 {
+			t.Fatalf("expected 2 chunks, got %d", len(chunks))
+		}
+		for i, c := range chunks {
+			if !utf8.ValidString(c) || len(c) > ReplayChunkBytes || utf8.RuneCountInString(c) > ReplayChunkBytes {
+				t.Fatalf("chunk %d invalid or oversized: bytes=%d valid=%v", i, len(c), utf8.ValidString(c))
+			}
+		}
+
+		res, err := adapter.Complete(context.Background(), ChatRequest{
+			Model:           "gemini-neon",
+			ReasoningEffort: "high",
+			Messages: []ChatMessage{{
+				Role: "user",
+				Content: []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,SU1BR0U="}},
+					map[string]any{"type": "text", "text": bigPrompt},
+				},
+			}},
+		}, StreamCallbacks{})
+		if err != nil {
+			t.Fatalf("Complete() error = %v", err)
+		}
+		if !strings.Contains(res.Content, "Final seeded answer") {
+			t.Fatalf("unexpected final content: %q", res.Content)
+		}
+		if strings.Join(events, ",") != "stream-1,upload,stream-2" {
+			t.Fatalf("unexpected event order: %v, want [stream-1 upload stream-2]", events)
+		}
+		if reqConvs[0] != "" || reqConvs[1] != "c_seed1" {
+			t.Fatalf("unexpected conv chaining: %v", reqConvs)
+		}
+		if reqLevels[0] != 1 || reqLevels[1] != 2 {
+			t.Fatalf("unexpected thinking levels: seed=%d final=%d, want 1/2", reqLevels[0], reqLevels[1])
+		}
+		if reqHasImg[0] || !reqHasImg[1] {
+			t.Fatalf("unexpected attachment placement: seed=%v final=%v, want false/true", reqHasImg[0], reqHasImg[1])
+		}
+		if !strings.Contains(reqPrompts[0], `[Part 1/2 of conversation history. Reply with ONLY "OK"`) || !strings.HasPrefix(reqPrompts[1], "[Continued conversation history 2/2]\n\n") {
+			t.Fatalf("unexpected chunk markers")
+		}
+	})
+
+	t.Run("prompt exceeding MaxReplayChunks fails fast with CONTEXT_WINDOW_EXCEEDED before network calls", func(t *testing.T) {
 		var calls atomic.Int32
 		srv := makeServer("ok", &calls)
 		defer srv.Close()
@@ -492,7 +631,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
 		adapter := NewAdapter(client, sessions, "zh-CN")
 
-		overCap := strings.Repeat("x", MaxReplayPromptBytes+1024)
+		overCap := strings.Repeat("x", MaxReplayChunks*ReplayChunkBytes+64*1024)
 		_, err := adapter.Complete(context.Background(), ChatRequest{
 			Model:    "gemini-neon",
 			Messages: []ChatMessage{{Role: "user", Content: overCap}},
@@ -506,45 +645,64 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("formatFullReplay skips ancient attachments beyond ReplayAttachmentTail", func(t *testing.T) {
-		msgs := []ChatMessage{
-			{
-				Role: "user",
+	t.Run("formatFullReplay smart attachment filtering", func(t *testing.T) {
+		imgMsg := func(role, b64, text string) ChatMessage {
+			return ChatMessage{
+				Role: role,
 				Content: []any{
-					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,QU5DSUVOVA=="}},
-					map[string]any{"type": "text", "text": "ancient image"},
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + b64}},
+					map[string]any{"type": "text", "text": text},
 				},
-			},
-			{Role: "assistant", Content: "saw ancient"},
-		}
-		for i := 0; i < ReplayAttachmentTail; i++ {
-			if i == ReplayAttachmentTail-2 {
-				msgs = append(msgs, ChatMessage{
-					Role: "user",
-					Content: []any{
-						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,UkVDRU5U"}},
-						map[string]any{"type": "text", "text": "recent image"},
-					},
-				})
-			} else {
-				role := "user"
-				if i%2 == 1 {
-					role = "assistant"
-				}
-				msgs = append(msgs, ChatMessage{Role: role, Content: fmt.Sprintf("msg %d", i)})
 			}
 		}
-		msgs = append(msgs, ChatMessage{Role: "assistant", Content: "last assistant"})
-		msgs = append(msgs, ChatMessage{Role: "user", Content: "current question"})
+		gotData := func(atts []RawAttachment) []string {
+			out := make([]string, len(atts))
+			for i, a := range atts {
+				out[i] = string(a.Data)
+			}
+			return out
+		}
 
-		_, atts := formatFullReplay("", msgs)
-		if len(atts) != 1 || string(atts[0].Data) != "RECENT" {
-			t.Fatalf("got %d attachments (%q), want 1 attachment with RECENT", len(atts), func() string {
-				if len(atts) > 0 {
-					return string(atts[0].Data)
-				}
-				return ""
-			}())
+		// 1. Multi-tool turn: keeps current user image + fresh tool image, skips ancient user and historical tool images.
+		msgsTool := []ChatMessage{
+			imgMsg("user", "QU5DSUVOVA==", "ancient user"), // ANCIENT
+			{Role: "assistant", Content: "saw ancient"},
+			imgMsg("user", "Q1VSUg==", "current user"), // CURR
+			{Role: "assistant", Content: "calling tool 1"},
+			imgMsg("tool", "T0xEX1RPT0w=", "old tool img"), // OLD_TOOL
+			{Role: "assistant", Content: "calling tool 2"},
+			imgMsg("tool", "RlJFU0hfVE9PTA==", "fresh tool img"), // FRESH_TOOL
+		}
+		_, atts1 := formatFullReplay("", msgsTool)
+		if got := strings.Join(gotData(atts1), ","); got != "CURR,FRESH_TOOL" {
+			t.Fatalf("multi-tool replay attachments = %q, want CURR,FRESH_TOOL", got)
+		}
+
+		// 2. Pure chat follow-up (no tool messages between prevUser and lastUser): retains prevUser image.
+		msgsChat := []ChatMessage{
+			imgMsg("user", "QU5DSUVOVA==", "ancient"), // ANCIENT
+			{Role: "assistant", Content: "reply 1"},
+			imgMsg("user", "UFJFVg==", "prev image"), // PREV
+			{Role: "assistant", Content: "reply 2"},
+			{Role: "user", Content: "<system-reminder>ignore me</system-reminder>"},
+			{Role: "user", Content: "what color is the shirt?"},
+		}
+		_, atts2 := formatFullReplay("", msgsChat)
+		if got := strings.Join(gotData(atts2), ","); got != "PREV" {
+			t.Fatalf("pure-chat follow-up attachments = %q, want PREV", got)
+		}
+
+		// 3. Text follow-up after a tool turn: does NOT re-upload prevUser image.
+		msgsAfterTool := []ChatMessage{
+			imgMsg("user", "UFJFVg==", "prev image"), // PREV
+			{Role: "assistant", Content: "calling tool"},
+			{Role: "tool", Content: "tool output"},
+			{Role: "assistant", Content: "done"},
+			{Role: "user", Content: "next unrelated question"},
+		}
+		_, atts3 := formatFullReplay("", msgsAfterTool)
+		if len(atts3) != 0 {
+			t.Fatalf("follow-up after tool turn should drop prev image, got %v", gotData(atts3))
 		}
 	})
 
@@ -587,6 +745,39 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		snap, err := sessions.Get(context.Background())
 		if err != nil || snap.CarID != "car-b" {
 			t.Fatalf("expected probe of the earliest-expiring cooled car, got snap=%+v err=%v", snap, err)
+		}
+		sessions.mu.Lock()
+		_, stillCooled := sessions.cooldowns["car-b"]
+		sessions.mu.Unlock()
+		if stillCooled {
+			t.Fatal("expected successful entry to clear car-b cooldown")
+		}
+	})
+
+	t.Run("CarCooldownForErr enforces strict whitelist", func(t *testing.T) {
+		if got := CarCooldownForErr(&Error{Code: CodeQuota}); got != QuotaCarTTL {
+			t.Fatalf("CodeQuota = %v, want %v", got, QuotaCarTTL)
+		}
+		if got := CarCooldownForErr(&Error{Code: CodeServer, UpstreamCode: UpstreamCodeAccountUnavailable}); got != QuotaCarTTL {
+			t.Fatalf("1061 = %v, want %v", got, QuotaCarTTL)
+		}
+		if got := CarCooldownForErr(&Error{Code: CodeRateLimit}); got != TransientCarTTL {
+			t.Fatalf("CodeRateLimit = %v, want %v", got, TransientCarTTL)
+		}
+		if got := CarCooldownForErr(&Error{Code: CodeServer, CarScoped: true}); got != DeadCarTTL {
+			t.Fatalf("CarScoped = %v, want %v", got, DeadCarTTL)
+		}
+		for _, err := range []*Error{
+			nil,
+			{Code: CodeServer, HTTPStatus: 502, Retryable: true},
+			{Code: CodeTimeout, Retryable: true},
+			{Code: CodeTransport, Retryable: true},
+			{Code: CodeEmpty, Retryable: true},
+			{Code: CodeUnknown, UpstreamCode: 9999},
+		} {
+			if got := CarCooldownForErr(err); got != 0 {
+				t.Fatalf("CarCooldownForErr(%+v) = %v, want 0", err, got)
+			}
 		}
 	})
 
@@ -706,6 +897,166 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		sessions.mu.Unlock()
 		if cooled != 0 {
 			t.Fatalf("expected 0 cooled cars on TRANSPORT, got %d", cooled)
+		}
+	})
+
+	t.Run("SessionManager stops immediately on 5xx during EnterCar without cooling, but cools CarScoped JSON failure", func(t *testing.T) {
+		var entered5xx []string
+		srv5xx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/frontend-api/login"):
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "ok", Path: "/"})
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case strings.Contains(r.URL.Path, "/frontend-api/geminiCarpage"):
+				_, _ = w.Write([]byte(`{"data":{"list":[{"carID":"car-a","status":1},{"carID":"car-b","status":1}]}}`))
+			case strings.Contains(r.URL.Path, "/auth/loginSession"):
+				entered5xx = append(entered5xx, r.URL.Query().Get("carid"))
+				w.WriteHeader(http.StatusBadGateway)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv5xx.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv5xx.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		_, err := sessions.Get(context.Background())
+		gwErr, ok := AsError(err)
+		if !ok || gwErr.Code != CodeServer || gwErr.CarScoped {
+			t.Fatalf("expected non-CarScoped CodeServer, got %v", err)
+		}
+		for _, id := range entered5xx {
+			if id != "car-a" {
+				t.Fatalf("expected 5xx to stop before probing other cars, entered=%v", entered5xx)
+			}
+		}
+		sessions.mu.Lock()
+		cooled := len(sessions.cooldowns)
+		sessions.mu.Unlock()
+		if cooled != 0 {
+			t.Fatalf("expected 0 cooled cars on 5xx, got %d", cooled)
+		}
+
+		// HTTP 408 (CodeTimeout) during EnterCar also stops immediately without cooling.
+		var entered408 []string
+		srv408 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/frontend-api/login"):
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "ok", Path: "/"})
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case strings.Contains(r.URL.Path, "/frontend-api/geminiCarpage"):
+				_, _ = w.Write([]byte(`{"data":{"list":[{"carID":"car-a","status":1},{"carID":"car-b","status":1}]}}`))
+			case strings.Contains(r.URL.Path, "/auth/loginSession"):
+				entered408 = append(entered408, r.URL.Query().Get("carid"))
+				w.WriteHeader(http.StatusRequestTimeout)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv408.Close()
+
+		sessions408 := NewSessionManager(client, AccountConfig{Base: srv408.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s408.json"))
+		_, err = sessions408.Get(context.Background())
+		gwErr, ok = AsError(err)
+		if !ok || gwErr.Code != CodeTimeout {
+			t.Fatalf("expected CodeTimeout, got %v", err)
+		}
+		if len(entered408) != 1 || entered408[0] != "car-a" {
+			t.Fatalf("expected 408 timeout to stop on car-a, entered=%v", entered408)
+		}
+		sessions408.mu.Lock()
+		cooled408 := len(sessions408.cooldowns)
+		sessions408.mu.Unlock()
+		if cooled408 != 0 {
+			t.Fatalf("expected 0 cooled cars on timeout, got %d", cooled408)
+		}
+
+		// Car-scoped JSON rejection (HTTP 200, code != 1) cools car-a and advances to car-b.
+		srvCarScoped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/frontend-api/login"):
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "ok", Path: "/"})
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case strings.Contains(r.URL.Path, "/frontend-api/geminiCarpage"):
+				_, _ = w.Write([]byte(`{"data":{"list":[{"carID":"car-a","status":1},{"carID":"car-b","status":1}]}}`))
+			case strings.Contains(r.URL.Path, "/auth/loginSession"):
+				if r.URL.Query().Get("carid") == "car-a" {
+					_, _ = w.Write([]byte(`{"code":0,"msg":"car unavailable"}`))
+					return
+				}
+				w.Header().Add("Set-Cookie", "car=car-b; Path=/")
+				_, _ = w.Write([]byte(`{"code":1,"data":"/app"}`))
+			case strings.Contains(r.URL.Path, "/app/"):
+				_, _ = w.Write([]byte(`<html>"SNlM0e":"at_tok","FdrFJe":"fsid_tok","cfb2h":"bl_tok"</html>`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srvCarScoped.Close()
+
+		sessions2 := NewSessionManager(client, AccountConfig{Base: srvCarScoped.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s2.json"))
+		snap, err := sessions2.Get(context.Background())
+		if err != nil || snap.CarID != "car-b" {
+			t.Fatalf("expected failover to car-b, got snap=%+v err=%v", snap, err)
+		}
+		sessions2.mu.Lock()
+		_, carACooled := sessions2.cooldowns["car-a"]
+		sessions2.mu.Unlock()
+		if !carACooled {
+			t.Fatal("expected car-a to be cooled after CarScoped EnterCar failure")
+		}
+	})
+
+	t.Run("Adapter switches at most once on platform 5xx without polluting global cooldowns", func(t *testing.T) {
+		var streamCalls atomic.Int32
+		var entered []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "share-session=abc; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","status":1,"usage":{"five_hour":{"remaining_percent":90}}},{"carID":"car-2","status":1,"usage":{"five_hour":{"remaining_percent":80}}},{"carID":"car-3","status":1,"usage":{"five_hour":{"remaining_percent":70}}}],"total":3}}`))
+			case "/auth/loginSession":
+				carID := r.URL.Query().Get("carid")
+				entered = append(entered, carID)
+				w.Header().Add("Set-Cookie", "car="+carID+"; Path=/")
+				_, _ = w.Write([]byte(`{"code":1,"data":"/app"}`))
+			case "/app/":
+				_, _ = w.Write([]byte(`<html>"SNlM0e":"at_tok","FdrFJe":"fsid_tok","cfb2h":"bl_tok"</html>`))
+			case rpcPath:
+				streamCalls.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte("bad gateway"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		adapter := NewAdapter(client, sessions, "zh-CN")
+
+		_, err := adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-neon",
+			Messages: []ChatMessage{{Role: "user", Content: "hello"}},
+		}, StreamCallbacks{})
+		gwErr, ok := AsError(err)
+		if !ok || gwErr.Code != CodeServer {
+			t.Fatalf("got err=%v, want CodeServer", err)
+		}
+		if streamCalls.Load() != 2 {
+			t.Fatalf("expected 2 StreamGenerate calls (at most 1 platform switch), got %d", streamCalls.Load())
+		}
+		if len(entered) != 2 || entered[0] != "car-1" || entered[1] != "car-2" {
+			t.Fatalf("expected cars [car-1 car-2], got %v", entered)
+		}
+		sessions.mu.Lock()
+		cooled := len(sessions.cooldowns)
+		sessions.mu.Unlock()
+		if cooled != 0 {
+			t.Fatalf("expected 0 cooled cars on platform 5xx, got %d", cooled)
 		}
 	})
 }

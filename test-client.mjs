@@ -634,7 +634,8 @@ await check('a 401 without a JSON body is reported as refused, not unreachable',
 await check('available cars render with quota and manual switch updates active car', async () => {
   const carList = [
     { carId: 'pro-1469', fiveHourRemaining: 95, weeklyRemaining: 88, cooldownUntil: null },
-    { carId: 'pro-2002', fiveHourRemaining: 70, weeklyRemaining: 65, cooldownUntil: Date.now() + 60_000 },
+    { carId: 'pro-2002', fiveHourRemaining: 70, weeklyRemaining: 65, cooldownUntil: Date.now() + 45_000 },
+    { carId: 'pro-3003', fiveHourRemaining: 60, weeklyRemaining: 55, cooldownUntil: Date.now() + 58 * 60_000 },
   ]
   const mounted = mount((body) => {
     if (body.op === 'listCars') return { body: { ...configured, cars: carList } }
@@ -647,12 +648,14 @@ await check('available cars render with quota and manual switch updates active c
   // Let the auto-triggered listCars settle as well.
   tree = await mounted.settle()
   const shown = texts(tree).join(' ')
-  assert.ok(shown.includes('可用车道 (2)'))
+  assert.ok(shown.includes('可用车道 (3)'))
   assert.ok(shown.includes('pro-1469'))
   assert.ok(shown.includes('pro-2002'))
+  assert.ok(shown.includes('pro-3003'))
   assert.ok(shown.includes('5小时 95% · 7天 88%'))
   assert.ok(shown.includes('当前'))
-  assert.ok(shown.includes('冷却中'))
+  assert.ok(/冷却中 \(\d{1,2}s\)/.test(shown), `expected seconds cooldown label, got: ${shown}`)
+  assert.ok(/冷却中 \(58m\)/.test(shown), `expected minutes cooldown label, got: ${shown}`)
   const switchBtn = collectButtons(tree).find((element) => texts(element).join('') === '切换')
   assert.ok(switchBtn !== undefined)
   await switchBtn.props.onClick()

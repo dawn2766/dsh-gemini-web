@@ -15,24 +15,38 @@ import (
 )
 
 const (
-	SessionTTL      = 20 * time.Hour
-	DeadCarTTL      = 10 * time.Minute
-	QuotaCarTTL     = 60 * time.Minute
-	TransientCarTTL = 2 * time.Minute
-	MaxCarAttempts  = 5
+	SessionTTL        = 20 * time.Hour
+	DeadCarTTL        = 10 * time.Minute
+	QuotaCarTTL       = 60 * time.Minute
+	TransientCarTTL   = 2 * time.Minute
+	MaxCarAttempts    = 5
+	MaxCooldownProbes = 2
 )
 
 // CarCooldownFor maps a car-level failure code (and optional upstream code) to its local cooldown duration.
+// Strict whitelist: only confirmed car-scoped quota/rate-limit failures return a non-zero cooldown.
 func CarCooldownFor(code ErrorCode, upstreamCode int) time.Duration {
 	if code == CodeQuota || upstreamCode == UpstreamCodeAccountUnavailable {
 		return QuotaCarTTL
 	}
-	switch code {
-	case CodeRateLimit, CodeTimeout, CodeTransport, CodeEmpty:
+	if code == CodeRateLimit {
 		return TransientCarTTL
-	default:
+	}
+	return 0
+}
+
+// CarCooldownForErr maps a structured *Error to its local cooldown duration using a strict whitelist.
+func CarCooldownForErr(err *Error) time.Duration {
+	if err == nil {
+		return 0
+	}
+	if ttl := CarCooldownFor(err.Code, err.UpstreamCode); ttl > 0 {
+		return ttl
+	}
+	if err.CarScoped {
 		return DeadCarTTL
 	}
+	return 0
 }
 
 // AccountConfig holds the user's Gemini-Web site credentials.
@@ -104,11 +118,29 @@ func NewSessionManager(client *SiteClient, cfg AccountConfig, snapshotPath strin
 
 // Get returns a valid SessionSnapshot, building or refreshing it if needed.
 func (m *SessionManager) Get(ctx context.Context) (*SessionSnapshot, error) {
+	return m.GetAvoiding(ctx, nil)
+}
+
+// GetAvoiding returns a valid SessionSnapshot whose CarID is not in avoid, building or refreshing if needed.
+func (m *SessionManager) GetAvoiding(ctx context.Context, avoid map[string]struct{}) (*SessionSnapshot, error) {
 	m.mu.Lock()
 	if m.session != nil && time.Since(time.UnixMilli(m.session.CreatedAtMs)) < SessionTTL {
-		sess := cloneSnapshot(m.session)
+		if _, skip := avoid[m.session.CarID]; !skip {
+			sess := cloneSnapshot(m.session)
+			m.mu.Unlock()
+			return sess, nil
+		}
+	}
+	if len(avoid) > 0 {
+		gen := m.generation
 		m.mu.Unlock()
-		return sess, nil
+		buildCtx, buildCancel := context.WithTimeout(ctx, 90*time.Second)
+		defer buildCancel()
+		sess, err := m.buildSession(buildCtx, gen, avoid)
+		if err != nil {
+			return nil, err
+		}
+		return cloneSnapshot(sess), nil
 	}
 	if m.inFlight != nil && m.inFlight.gen == m.generation {
 		flight := m.inFlight
@@ -150,7 +182,7 @@ func (m *SessionManager) Get(ctx context.Context) (*SessionSnapshot, error) {
 		}()
 		buildCtx, buildCancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 		defer buildCancel()
-		sess, err = m.buildSession(buildCtx, gen)
+		sess, err = m.buildSession(buildCtx, gen, nil)
 	}()
 
 	select {
@@ -214,14 +246,11 @@ func (m *SessionManager) InvalidateIf(expectedCarID string, dropAuth bool) bool 
 	return true
 }
 
-// DropCar puts carID into cooldown and invalidates the active session if it uses carID.
+// DropCar puts carID into cooldown when ttl > 0 and invalidates the active session if it uses carID.
 func (m *SessionManager) DropCar(carID string, ttl time.Duration) {
-	if ttl <= 0 {
-		ttl = DeadCarTTL
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if carID != "" {
+	if ttl > 0 && carID != "" {
 		m.cooldowns[carID] = time.Now().Add(ttl)
 	}
 	if m.session != nil && m.session.CarID == carID {
@@ -230,7 +259,22 @@ func (m *SessionManager) DropCar(carID string, ttl time.Duration) {
 	}
 }
 
-func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*SessionSnapshot, error) {
+// DropCarIf invalidates the active session (and records cooldown when ttl > 0) only if expectedCarID still owns it.
+func (m *SessionManager) DropCarIf(expectedCarID string, ttl time.Duration) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if expectedCarID == "" || m.session == nil || m.session.CarID != expectedCarID {
+		return false
+	}
+	if ttl > 0 {
+		m.cooldowns[expectedCarID] = time.Now().Add(ttl)
+	}
+	m.generation++
+	m.session = nil
+	return true
+}
+
+func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map[string]struct{}) (*SessionSnapshot, error) {
 	m.mu.Lock()
 	cfg := m.cfg
 	authCookies := append([]string(nil), m.authCookies...)
@@ -257,7 +301,7 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*Session
 		m.mu.Unlock()
 	}
 
-	candidates, err := m.pickCandidates(ctx, cfg.Base, authCookies, rememberedCar)
+	candidates, err := m.pickCandidates(ctx, cfg.Base, authCookies, rememberedCar, avoid)
 	if err != nil {
 		if gwErr, ok := AsError(err); ok && gwErr.Code == CodeAuth && authFresh {
 			// Re-login once if cached auth cookies expired server-side.
@@ -270,7 +314,7 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*Session
 			m.authCookies = append([]string(nil), cookies...)
 			m.authAt = time.Now()
 			m.mu.Unlock()
-			candidates, err = m.pickCandidates(ctx, cfg.Base, authCookies, "")
+			candidates, err = m.pickCandidates(ctx, cfg.Base, authCookies, "", avoid)
 		}
 		if err != nil {
 			return nil, err
@@ -278,22 +322,27 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*Session
 	}
 
 	tryEnter := func(cands []string, cookies []string) (*SessionSnapshot, error, bool) {
-		// Returns (stop, authFailed): site/network-scoped transport errors, auth,
-		// and context cancellation stop immediately without cooling healthy cars.
+		// Returns (stop, authFailed): site/platform errors, auth, and context
+		// cancellation stop immediately without cooling healthy cars.
 		classifyEnterErr := func(carID string, err error) (bool, bool) {
 			if ctx.Err() != nil {
 				return true, false
 			}
-			if gwErr, ok := AsError(err); ok {
-				if gwErr.Code == CodeAuth {
-					return true, true
-				}
-				if gwErr.Code == CodeTransport {
-					return true, false
-				}
-				m.markCooldown(carID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
-			} else {
-				m.markCooldown(carID, DeadCarTTL)
+			gwErr, ok := AsError(err)
+			if !ok {
+				return false, false
+			}
+			if gwErr.Code == CodeAuth {
+				return true, true
+			}
+			if gwErr.Code == CodeTransport || gwErr.Code == CodeTimeout {
+				return true, false
+			}
+			if gwErr.Code == CodeServer && !gwErr.CarScoped && gwErr.UpstreamCode != UpstreamCodeAccountUnavailable {
+				return true, false
+			}
+			if ttl := CarCooldownForErr(gwErr); ttl > 0 {
+				m.markCooldown(carID, ttl)
 			}
 			return false, false
 		}
@@ -321,6 +370,7 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*Session
 				continue
 			}
 			m.mu.Lock()
+			delete(m.cooldowns, carID)
 			createdAt := m.authAt
 			if createdAt.IsZero() {
 				createdAt = time.Now()
@@ -371,7 +421,7 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*Session
 		m.authAt = time.Now()
 		m.mu.Unlock()
 		var perr error
-		candidates, perr = m.pickCandidates(ctx, cfg.Base, authCookies, "")
+		candidates, perr = m.pickCandidates(ctx, cfg.Base, authCookies, "", avoid)
 		if perr != nil {
 			return nil, perr
 		}
@@ -390,7 +440,7 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64) (*Session
 	return nil, &Error{Code: CodeQuota, Message: "no usable gemini-web car available"}
 }
 
-func (m *SessionManager) pickCandidates(ctx context.Context, base string, authCookies []string, remembered string) ([]string, error) {
+func (m *SessionManager) pickCandidates(ctx context.Context, base string, authCookies []string, remembered string, avoid map[string]struct{}) ([]string, error) {
 	now := time.Now()
 	cars, err := m.client.ListCars(ctx, base, authCookies)
 	if err != nil {
@@ -408,6 +458,9 @@ func (m *SessionManager) pickCandidates(ctx context.Context, base string, authCo
 		until time.Time
 	}, 0)
 	for _, car := range usable {
+		if _, skip := avoid[car.CarID]; skip {
+			continue
+		}
 		if until, ok := m.cooldowns[car.CarID]; ok && until.After(now) {
 			cooled = append(cooled, struct {
 				id    string
@@ -431,11 +484,17 @@ func (m *SessionManager) pickCandidates(ctx context.Context, base string, authCo
 	if len(active) > 0 {
 		return active, nil
 	}
+	if len(cooled) == 0 {
+		return nil, &Error{Code: CodeServer, Message: "every usable car was refused", Retryable: true}
+	}
 	// The site still lists these cars as usable, so a local cooldown may only order the
-	// pool, never veto it: retry the earliest-expiring ones and let the site decide.
+	// pool, never veto it: probe up to MaxCooldownProbes earliest-expiring cars.
 	sort.Slice(cooled, func(i, j int) bool {
 		return cooled[i].until.Before(cooled[j].until)
 	})
+	if len(cooled) > MaxCooldownProbes {
+		cooled = cooled[:MaxCooldownProbes]
+	}
 	out := make([]string, len(cooled))
 	for i, c := range cooled {
 		out[i] = c.id
@@ -444,6 +503,9 @@ func (m *SessionManager) pickCandidates(ctx context.Context, base string, authCo
 }
 
 func (m *SessionManager) markCooldown(carID string, ttl time.Duration) {
+	if carID == "" || ttl <= 0 {
+		return
+	}
 	m.mu.Lock()
 	m.cooldowns[carID] = time.Now().Add(ttl)
 	m.mu.Unlock()

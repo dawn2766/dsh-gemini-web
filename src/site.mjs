@@ -542,7 +542,7 @@ export async function enterCar(base, cookies, carId, carType, signal, options) {
     if (isAuthPayload(body?.code, detail)) {
       throw new GeminiWebError(`enter car ${carId} unauthorized: ${detail || `code ${body?.code}`}`, CODES.AUTH)
     }
-    throw new GeminiWebError(`car ${carId} unusable: ${detail || 'no reason given'}`, CODES.SERVER)
+    throw new GeminiWebError(`car ${carId} unusable: ${detail || 'no reason given'}`, CODES.SERVER, { carScoped: true })
   }
   return mergeCookies(cookies, cookiePairs(response))
 }

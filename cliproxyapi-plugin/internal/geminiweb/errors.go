@@ -30,6 +30,7 @@ type Error struct {
 	UpstreamCode int
 	HTTPStatus   int
 	Retryable    bool
+	CarScoped    bool
 	FlaggedWords []string
 	Cause        error
 }

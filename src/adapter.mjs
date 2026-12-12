@@ -35,7 +35,7 @@ import { basename, isAbsolute, normalize, resolve } from 'node:path'
 import { CODES, GeminiWebError, asFailure } from './failure.mjs'
 import { DOWNLOAD_CONCURRENCY, PRESENT_CALL_ID_PREFIX, buildPresentToolCall, extractReferencedFiles, formatBytes, formatMediaNote, isAttachableMediaType, isZhLocale, mapLimit, mediaTypeForFilename, readLocalMediaFile, readLocalMediaFileDetailed, saveGeneratedMedia, workingDirectoryOf } from './media.mjs'
 import { CODE_ACCOUNT_UNAVAILABLE, CODE_BAD_REQUEST, CODE_THREAD_DEAD, buildInner, defaultSiteClient, levelOf, modeOf } from './site.mjs'
-import { SESSION_TTL_MS, TRANSIENT_CAR_TTL_MS, carCooldownFor } from './session.mjs'
+import { QUOTA_CAR_TTL_MS, SESSION_TTL_MS, TRANSIENT_CAR_TTL_MS, carCooldownFor } from './session.mjs'
 
 /** Model id prefix; the suffix is the site's own model name. */
 const PREFIX = 'gemini-'
@@ -73,22 +73,68 @@ const APOLOGY_RETRIES = 1
 export const LARGE_REPLAY_APOLOGY_BYTES = 300 * 1024
 
 /**
- * Non-auxiliary single-turn prompt byte ceiling. Empirically, Gemini Web silently
- * drops `inner[0][0]` prompt text once a single-turn payload passes ~740–820 KiB,
- * replying only to re-uploaded attachments or hallucinating. Failing fast here
- * with CONTEXT_WINDOW_EXCEEDED lets DSH compact cleanly before hitting that cliff.
- * Auxiliary calls (e.g. `purpose: 'compaction'`) bypass this cap so compaction
- * itself is never deadlocked (still bounded by the site's 10 MiB body limit).
+ * Single-turn prompt byte/char ceiling safely below Gemini Web's ~725–751 KiB /
+ * 686K–746K char drop-off cliff. Unthreaded replays above this ceiling are seeded
+ * across sequential chunks on a fresh upstream thread.
  */
-export const MAX_REPLAY_PROMPT_BYTES = 640 * 1024
+export const MAX_REPLAY_PROMPT_BYTES = 600 * 1024
+
+/** Per-chunk UTF-8 byte and char ceiling when seeding a large replay across turns. */
+export const REPLAY_CHUNK_BYTES = 480 * 1024
+
+/** Maximum replay chunks for non-auxiliary turns (~1.9 MiB / ~450K tokens). */
+export const MAX_REPLAY_CHUNKS = 4
 
 /**
- * Maximum number of historical replay messages (immediately preceding fresh
- * messages) scanned for attachment re-upload when a turn falls back to full replay.
- * Keeps recent multi-turn image follow-ups intact while preventing ancient
- * screenshots from being re-uploaded into unrelated later turns.
+ * Split an oversized unthreaded replay prompt into ordered chunks that each stay
+ * within both UTF-8 byte and UTF-16 char limits, preferring paragraph (`\n\n`),
+ * line (`\n`), and Unicode code-point boundaries.
+ * @param {string} prompt - full replay prompt.
+ * @param {number} [maxBytes] - per-chunk UTF-8 byte & char ceiling.
+ * @returns {string[]} one or more non-empty chunks.
  */
-export const REPLAY_ATTACHMENT_TAIL = 6
+export function splitReplayChunks(prompt, maxBytes = REPLAY_CHUNK_BYTES) {
+  const singleLimit = maxBytes >= REPLAY_CHUNK_BYTES ? MAX_REPLAY_PROMPT_BYTES : maxBytes
+  if (Buffer.byteLength(prompt, 'utf8') <= singleLimit && prompt.length <= singleLimit) return [prompt]
+  const chunks = []
+  let offset = 0
+  while (offset < prompt.length) {
+    const rest = prompt.slice(offset)
+    if (Buffer.byteLength(rest, 'utf8') <= maxBytes && rest.length <= maxBytes) {
+      chunks.push(rest)
+      break
+    }
+    let lo = offset + 1
+    let hi = Math.min(prompt.length, offset + maxBytes)
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      const slice = prompt.slice(offset, mid)
+      if (Buffer.byteLength(slice, 'utf8') <= maxBytes && slice.length <= maxBytes) lo = mid
+      else hi = mid - 1
+    }
+    let end = lo
+    if (end < prompt.length) {
+      const prev = prompt.charCodeAt(end - 1)
+      const next = prompt.charCodeAt(end)
+      if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--
+    }
+    if (end <= offset) {
+      const code = prompt.charCodeAt(offset)
+      end = offset + (code >= 0xd800 && code <= 0xdbff && offset + 1 < prompt.length ? 2 : 1)
+    } else {
+      const para = end - offset >= 2 ? prompt.lastIndexOf('\n\n', end - 2) : -1
+      if (para > offset) {
+        end = para + 2
+      } else {
+        const nl = prompt.lastIndexOf('\n', end - 1)
+        if (nl > offset) end = nl + 1
+      }
+    }
+    chunks.push(prompt.slice(offset, end))
+    offset = end
+  }
+  return chunks
+}
 
 /** How many upstream turns one thread serves before history is replayed instead. */
 const MAX_THREAD_TURNS = 200
@@ -1516,10 +1562,58 @@ function argumentsOf(value, linkOpts) {
  * @param {AbortSignal | undefined} signal - cancellation.
  * @returns {Promise<object[]>} upload payloads.
  */
+function isDirectUserMessage(message) {
+  if (message?.role !== 'user' || isSystemReminder(message) || isEphemeralTimestamp(message)) return false
+  if (imageCountOf(message) === 0 && /^Background subagent\b/i.test(textOf(message).trimStart())) return false
+  return true
+}
+
+function messageHasAttachments(message, { readFile, cwd }) {
+  const isUserDialogue = isDirectUserMessage(message)
+  if (typeof message?.content === 'string') {
+    return isUserDialogue && extractReferencedFiles(message.content, cwd).length > 0
+  }
+  if (!Array.isArray(message?.content)) return false
+  for (const block of message.content) {
+    if (block?.type === 'image' && block.offloaded !== true) return true
+    if (block?.type === 'file' && typeof readFile === 'function') return true
+    if (isUserDialogue && block?.type === 'text' && typeof block.text === 'string' && extractReferencedFiles(block.text, cwd).length > 0) return true
+  }
+  return false
+}
+
 async function attachmentsOf(messages, threaded, { readImage, readFile, readLocalFile = readLocalMediaFile, cwd, log }, signal) {
-  const considered = threaded
-    ? freshOf(messages)
-    : [...replayWindow(messages).slice(-REPLAY_ATTACHMENT_TAIL), ...freshOf(messages)]
+  let considered
+  if (threaded) {
+    considered = freshOf(messages)
+  } else {
+    const fresh = freshOf(messages)
+    const freshSet = new Set(fresh)
+    const lastUserIdx = messages.findLastIndex(isDirectUserMessage)
+    const selectedHistory = []
+    if (lastUserIdx >= 0) {
+      const currentTurnHasAttachments = messages.slice(lastUserIdx).some(
+        (m) => m?.role === 'user' && messageHasAttachments(m, { readFile, cwd }),
+      )
+      if (!currentTurnHasAttachments) {
+        let prevUserIdx = -1
+        for (let i = lastUserIdx - 1; i >= 0; i--) {
+          if (isDirectUserMessage(messages[i])) { prevUserIdx = i; break }
+        }
+        if (prevUserIdx >= 0) {
+          const hasToolBetween = messages.slice(prevUserIdx + 1, lastUserIdx).some((m) => m?.role === 'tool')
+          if (!hasToolBetween && !freshSet.has(messages[prevUserIdx])) {
+            selectedHistory.push(messages[prevUserIdx])
+          }
+        }
+      }
+      for (let i = lastUserIdx; i < messages.length; i++) {
+        const m = messages[i]
+        if (m?.role === 'user' && !freshSet.has(m)) selectedHistory.push(m)
+      }
+    }
+    considered = [...selectedHistory, ...fresh]
+  }
   const items = []
   const seenIds = new Set()
   const seenPaths = new Set()
@@ -2069,10 +2163,12 @@ export class GeminiWebAdapter {
       uploadedFor = session
     }
 
-    /** Run the payload against the current session and thread. */
+    /** Request-scoped car avoidance so transient switches never poison global cooldown. */
+    const avoidCarIds = new Set()
     /** Words the content filter objected to, respelled for the next attempt. */
     const masked = new Set()
 
+    /** Run the payload against the current session and thread. */
     const turnOnce = async () => {
       attemptController?.abort()
       attemptController = new AbortController()
@@ -2093,12 +2189,51 @@ export class GeminiWebAdapter {
       }
       const prompt = masked.size === 0 ? raw : maskWords(raw, masked)
       lastPromptBytes = Buffer.byteLength(prompt, 'utf8')
-      if (!isAuxiliary && lastPromptBytes > MAX_REPLAY_PROMPT_BYTES) {
-        throw new GeminiWebError(
-          `Prompt size (${lastPromptBytes} bytes) exceeds Gemini Web's safe single-turn limit (${MAX_REPLAY_PROMPT_BYTES} bytes); compact the conversation and retry.`,
-          CODES.CONTEXT_WINDOW_EXCEEDED,
-          { retryable: false },
-        )
+      const chunks = !threaded && !isAuxiliary ? splitReplayChunks(prompt) : [prompt]
+      if (chunks.length > 1) {
+        if (chunks.length > MAX_REPLAY_CHUNKS) {
+          throw new GeminiWebError(
+            `Prompt size (${lastPromptBytes} bytes, ${chunks.length} chunks) exceeds Gemini Web's replay ceiling (${MAX_REPLAY_CHUNKS} chunks); compact the conversation and retry.`,
+            CODES.CONTEXT_WINDOW_EXCEEDED,
+            { retryable: false },
+          )
+        }
+        const seedLevel = levelOf('low')
+        let seedThread
+        for (let i = 0; i < chunks.length - 1; i++) {
+          const prefix = i === 0 ? '' : `[Continued conversation history ${i + 1}/${chunks.length}]\n\n`
+          const seedPrompt = `${prefix}${chunks[i]}\n\n[Part ${i + 1}/${chunks.length} of conversation history. Reply with ONLY "OK" and nothing else. Do not answer or call tools yet.]`
+          const seedTurn = await this.site.streamTurn(session, {
+            inner: buildInner(seedPrompt, seedThread, { mode, level: seedLevel, language }),
+            mode,
+            level: seedLevel,
+            language,
+          }, undefined, turnSignal)
+          turnSignal.throwIfAborted()
+          if (seedTurn.conv && seedTurn.resp) {
+            seedThread = { conv: seedTurn.conv, resp: seedTurn.resp }
+          } else if (!isAuxiliary) {
+            throw new GeminiWebError(
+              `Chunked replay seeding (${i + 1}/${chunks.length}) returned no upstream thread ids; compact the conversation and retry.`,
+              CODES.CONTEXT_WINDOW_EXCEEDED,
+              { retryable: false },
+            )
+          }
+        }
+        await uploadAll()
+        turnSignal.throwIfAborted()
+        const finalPrompt = `[Continued conversation history ${chunks.length}/${chunks.length}]\n\n${chunks[chunks.length - 1]}`
+        return this.site.streamTurn(session, {
+          inner: buildInner(finalPrompt, seedThread, {
+            mode,
+            level,
+            language,
+            images: uploaded.length === 0 ? undefined : uploaded,
+          }),
+          mode,
+          level,
+          language,
+        }, onGrow, turnSignal)
       }
       await uploadAll()
       turnSignal.throwIfAborted()
@@ -2162,16 +2297,17 @@ export class GeminiWebAdapter {
      * Retrying the identical request on it would fail identically, which is why
      * the turn used to surface "模型服务暂不可用" to the user instead of healing.
      */
-    const switchCar = async (reason, ttlMs) => {
+    const switchCar = async (reason, ttlMs = 0) => {
+      if (session?.carId !== undefined) avoidCarIds.add(session.carId)
       const dropped = this.options.sessions.invalidate(reason, session)
-      if (dropped !== false) this.options.sessions.discardCar?.(session.carId, ttlMs)
+      if (dropped !== false && ttlMs > 0) this.options.sessions.discardCar?.(session.carId, ttlMs)
       thread = undefined
       threaded = false
       pendingThreadedPrompt = undefined
       uploadedFor = undefined
       session = dropped === false
         ? await this.options.sessions.ensure(turnSignal)
-        : await this.options.sessions.rebuild({ signal: turnSignal })
+        : await this.options.sessions.rebuild({ signal: turnSignal, avoidCarIds })
       if (!attachmentsFullReplay) images = undefined
     }
 
@@ -2188,6 +2324,7 @@ export class GeminiWebAdapter {
       let healed = false
       let carSwitches = 0
       let fastCarSwitches = 0
+      let platformCarSwitches = 0
       let sameCarRetried = false
       let apologySwitched = false
       let unknownSwitched = false
@@ -2242,27 +2379,32 @@ export class GeminiWebAdapter {
             await resetThread()
             continue
           }
-          // 5. Car-scoped: switch car with failure-appropriate cooldown TTL.
-          // Fast-failing quota/1061 cars get a larger switch budget so head-of-pool
-          // dead accounts are skipped in one turn without surfacing outer retries.
+          // 5. Car-scoped vs platform-level switching.
+          // QUOTA/1061: up to 12 switches with 60m cooldown; RATE_LIMIT: up to 3 switches with 2m cooldown.
+          // Platform errors (TIMEOUT or non-1061 SERVER): at most 1 request-scoped switch (ttl=0) before outer backoff.
           const fastSwitch = error?.code === CODES.QUOTA || error?.upstreamCode === CODE_ACCOUNT_UNAVAILABLE
           if (isCarLevelError(error)) {
             if (fastSwitch && fastCarSwitches < MAX_FAST_CAR_SWITCHES) {
               fastCarSwitches++
-              await switchCar(error?.message ?? 'car unavailable', carCooldownFor(error?.code, error?.upstreamCode))
+              await switchCar(error?.message ?? 'car unavailable', QUOTA_CAR_TTL_MS)
               continue
             }
-            if (!fastSwitch && carSwitches < MAX_CAR_SWITCHES) {
+            if (error?.code === CODES.RATE_LIMIT && carSwitches < MAX_CAR_SWITCHES) {
               carSwitches++
-              await switchCar(error?.message ?? 'car unavailable', carCooldownFor(error?.code, error?.upstreamCode))
+              await switchCar(error?.message ?? 'car unavailable', TRANSIENT_CAR_TTL_MS)
+              continue
+            }
+            const isPlatformError = !fastSwitch && (error?.code === CODES.TIMEOUT || (error?.code === CODES.SERVER && error?.retryable !== false))
+            if (isPlatformError && platformCarSwitches < 1) {
+              platformCarSwitches++
+              await switchCar(error?.message ?? 'car unavailable', 0)
               continue
             }
           }
-          // 6. Unclassified upstream code: probe one other car before failing fast so a
-          // broken car returning a new error code cannot self-lock the persisted session.
+          // 6. Unclassified upstream code: probe one other car without cooling down the pool.
           if (error?.code === CODES.UNKNOWN && error?.upstreamCode !== undefined && !unknownSwitched) {
             unknownSwitched = true
-            await switchCar(error?.message ?? 'unknown upstream error', carCooldownFor(error?.code, error?.upstreamCode))
+            await switchCar(error?.message ?? 'unknown upstream error', 0)
             continue
           }
           throw error
@@ -2277,7 +2419,7 @@ export class GeminiWebAdapter {
           }
           if (carSwitches < MAX_CAR_SWITCHES) {
             carSwitches++
-            await switchCar('the car returned no content', carCooldownFor(CODES.EMPTY))
+            await switchCar('the car returned no content', 0)
             continue
           }
           throw new GeminiWebError('Gemini-Web returned no content', CODES.EMPTY, { retryable: true })
@@ -2322,7 +2464,7 @@ export class GeminiWebAdapter {
           const retriesForApology = largeReplay ? 0 : APOLOGY_RETRIES
           if (apologies > retriesForApology) {
             apologySwitched = true
-            await switchCar(`the car returned a canned ${cannedKind}`, TRANSIENT_CAR_TTL_MS)
+            await switchCar(`the car returned a canned ${cannedKind}`, 0)
           }
           continue
         }
@@ -2486,8 +2628,8 @@ export class GeminiWebAdapter {
               }
             } else {
               try {
-                // The model's reason is unproven, so this earns the default 10-min cooldown; only a site-reported 1003/1173/1061 earns the 60-min tier.
-                await switchCar(`model requested car switch: ${reason}`)
+                // Avoid the current car for this request only without polluting global cooldown.
+                await switchCar(`model requested car switch: ${reason}`, 0)
                 switched = true
                 if (session.carId !== undefined && session.carId === prevCarId) {
                   roundExchanges.push({
@@ -2566,6 +2708,7 @@ export class GeminiWebAdapter {
         emittedRawPrefix = ''
         holding = true
         sameCarRetried = false
+        platformCarSwitches = 0
         apologies = 0
         apologySwitched = false
         unknownSwitched = false
@@ -2596,15 +2739,17 @@ export class GeminiWebAdapter {
       if (signal?.aborted) {
         throw new GeminiWebError(failure?.message ?? 'The operation was aborted.', CODES.ABORTED, { cause: failure })
       }
-      // Only auth/car-shaped failures drop the held session; a single stream's
-      // mid-answer transport drop or timeout must not nuke healthy concurrent sessions.
+      // Only auth or strict-allowlist car failures drop/cool the held session.
       if (failure.code === CODES.AUTH) {
         this.options.sessions.invalidate(failure.message, session, { dropAuth: true })
-      } else if ((failure.code === CODES.SERVER && failure.retryable !== false) || failure.code === CODES.QUOTA || failure.code === CODES.RATE_LIMIT || failure.code === CODES.EMPTY) {
-        // Fence discardCar behind invalidate so an already-replaced session never overwrites a car's TTL.
-        const dropped = this.options.sessions.invalidate(failure.message, session)
-        if (dropped !== false) {
-          this.options.sessions.discardCar?.(session.carId, carCooldownFor(failure.code, failure.upstreamCode))
+      } else {
+        const ttl = carCooldownFor(failure.code, failure.upstreamCode, { carScoped: failure.carScoped })
+        if (ttl > 0) {
+          // Fence discardCar behind invalidate so an already-replaced session never overwrites a car's TTL.
+          const dropped = this.options.sessions.invalidate(failure.message, session)
+          if (dropped !== false) {
+            this.options.sessions.discardCar?.(session.carId, ttl)
+          }
         }
       }
       throw asFailure(failure, CODES.SERVER)

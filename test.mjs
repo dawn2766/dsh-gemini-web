@@ -9,7 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_ATTACHMENT_TAIL, restoreLocalLinks } from './src/adapter.mjs'
+import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_REPLAY_CHUNKS, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, restoreLocalLinks, splitReplayChunks } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -22,7 +22,7 @@ import {
   saveGeneratedMedia,
   workingDirectoryOf,
 } from './src/media.mjs'
-import { credHash, QUOTA_CAR_TTL_MS, SessionManager, TRANSIENT_CAR_TTL_MS } from './src/session.mjs'
+import { carCooldownFor, credHash, QUOTA_CAR_TTL_MS, SessionManager, TRANSIENT_CAR_TTL_MS } from './src/session.mjs'
 import {
   buildInner,
   CODE_BAD_REQUEST,
@@ -185,15 +185,18 @@ await check('a car that keeps refusing is replaced instead of returning the refu
   // never recovered. The third turn comes from the rebuilt session and must be
   // what the user sees; the refusal must not be surfaced even as the fallback.
   const cars = ['car-a', 'car-b']
+  const discarded = []
+  const avoided = []
   const sessions = {
     ensure: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
     warm() {},
     invalidate() {},
-    discardCar(carId) {
-      assert.equal(carId, cars[0])
-      cars.shift()
+    discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }) },
+    rebuild: async ({ avoidCarIds } = {}) => {
+      avoided.push([...(avoidCarIds ?? [])])
+      const next = cars.find((c) => !avoidCarIds?.has(c)) ?? cars[0]
+      return { base: 'https://x', carId: next, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
     },
-    rebuild: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
   }
   const chunks = await framesOf([
     [frameWith('I seem to be encountering an error. Can I try something else for you?')],
@@ -202,6 +205,8 @@ await check('a car that keeps refusing is replaced instead of returning the refu
   ], { sessions })
   const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
   assert.equal(text, 'Here is the real answer from the second car, which is long enough.')
+  assert.deepEqual(discarded, [], 'canned refusal uses request-level avoidCarIds without global cooldown')
+  assert.deepEqual(avoided, [['car-a']])
 })
 
 await check('refusals on every car fail loudly with non-retryable CONTENT_REFUSED without poisoning the second car', async () => {
@@ -222,7 +227,7 @@ await check('refusals on every car fail loudly with non-retryable CONTENT_REFUSE
     () => framesOf([[frameWith(refusal)], [frameWith(refusal)], [frameWith(refusal)]], { sessions, log: (m) => logs.push(m) }),
     (error) => error.code === CODES.CONTENT_REFUSED && error.retryable === false,
   )
-  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
+  assert.deepEqual(discarded, [], 'canned refusal never poisons global cooldown')
   assert.equal(logs.length, 3)
   assert.ok(logs[0].includes('threaded=false') && logs[0].includes('car-a'))
 })
@@ -256,7 +261,7 @@ await check('large full-replay refusal skips same-car retry and raises CONTEXT_W
   }, (error) => error.code === CODES.CONTEXT_WINDOW_EXCEEDED && error.retryable === false)
   // 1 attempt on car-a -> immediate switch -> 1 attempt on car-b -> CONTEXT_WINDOW_EXCEEDED
   assert.equal(fetchCalls, 2)
-  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
+  assert.deepEqual(discarded, [], 'large-replay canned refusal does not write global cooldown')
 })
 
 await check('localized Chinese and English fallback errors are retried instead of returned verbatim', async () => {
@@ -984,31 +989,64 @@ await check('a replayed history re-uploads its images, without narrating them', 
   assert.ok(!decoded.includes('另附'), 'the prompt added no attachment bookkeeping')
 })
 
-await check('a replayed history skips ancient images beyond REPLAY_ATTACHMENT_TAIL', async () => {
-  // Ancient screenshots from earlier turns must not be re-uploaded into an
-  // unrelated later replay, while recent images within the tail still ride along.
-  const readIds = []
-  const messages = [
-    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:ancient', mediaType: 'image/png', bytes: 1, name: 'old.png' } }, { type: 'text', text: 'old image' }] },
-    { role: 'assistant', content: [{ type: 'text', text: 'saw old' }] },
+await check('a replayed history applies smart attachment filtering (current user turn, pure follow-up, no historical tool images)', async () => {
+  // 1. Current user turn screenshot survives dozens of tool steps; older user & historical tool images are skipped.
+  const readIds1 = []
+  const msgs1 = [
+    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:ancient', mediaType: 'image/png', bytes: 1, name: 'old.png' } }, { type: 'text', text: 'old task' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'done old task' }] },
+    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:current-user', mediaType: 'image/png', bytes: 1, name: 'cur.png' } }, { type: 'text', text: 'analyze this screenshot' }] },
   ]
-  for (let i = 0; i < REPLAY_ATTACHMENT_TAIL; i++) {
-    messages.push(
-      i === REPLAY_ATTACHMENT_TAIL - 2
-        ? { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:recent', mediaType: 'image/png', bytes: 1, name: 'recent.png' } }, { type: 'text', text: `turn ${i}` }] }
-        : { role: i % 2 === 0 ? 'user' : 'assistant', content: [{ type: 'text', text: `msg ${i}` }] },
-    )
+  for (let i = 0; i < 12; i++) {
+    msgs1.push({ role: 'assistant', content: [{ type: 'tool-call', id: `c${i}`, name: 'read_image', arguments: '{}' }] })
+    msgs1.push({ role: 'tool', toolCallId: `c${i}`, content: [{ type: 'image', attachment: { attachmentId: `sha256:hist-tool-${i}`, mediaType: 'image/png', bytes: 1, name: `t${i}.png` } }] })
   }
-  messages.push({ role: 'assistant', content: [{ type: 'text', text: 'last assistant' }] })
-  messages.push({ role: 'user', content: [{ type: 'text', text: 'current question' }] })
+  msgs1.push({ role: 'assistant', content: [{ type: 'tool-call', id: 'c-fresh', name: 'read_image', arguments: '{}' }] })
+  msgs1.push({ role: 'tool', toolCallId: 'c-fresh', content: [{ type: 'image', attachment: { attachmentId: 'sha256:fresh-tool', mediaType: 'image/png', bytes: 1, name: 'fresh.png' } }] })
   await sentBodies({
     readImage: async (ref) => {
-      readIds.push(ref.attachmentId)
+      readIds1.push(ref.attachmentId)
       return { data: new Uint8Array([1]), mediaType: 'image/png' }
     },
-    messages,
+    messages: msgs1,
   })
-  assert.deepEqual(readIds, ['sha256:recent'], 'only images within REPLAY_ATTACHMENT_TAIL are re-uploaded')
+  assert.deepEqual(readIds1, ['sha256:current-user', 'sha256:fresh-tool'], 'preserves current user image + fresh tool image, drops ancient user and historical tool images')
+
+  // 2. Pure chat follow-up (no tool between prevUser and lastUser) keeps prevUser image, drops earlier ones.
+  const readIds2 = []
+  const msgs2 = [
+    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:very-old', mediaType: 'image/png', bytes: 1, name: 'v.png' } }, { type: 'text', text: 'turn 1' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'reply 1' }] },
+    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:prev-user', mediaType: 'image/png', bytes: 1, name: 'p.png' } }, { type: 'text', text: 'turn 2' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'reply 2' }] },
+    { role: 'user', content: [{ type: 'text', text: 'follow-up about turn 2 image' }] },
+  ]
+  await sentBodies({
+    readImage: async (ref) => {
+      readIds2.push(ref.attachmentId)
+      return { data: new Uint8Array([1]), mediaType: 'image/png' }
+    },
+    messages: msgs2,
+  })
+  assert.deepEqual(readIds2, ['sha256:prev-user'], 'pure chat follow-up retains previous user image only')
+
+  // 3. Tool call between prevUser and lastUser blocks carrying over prevUser image.
+  const readIds3 = []
+  const msgs3 = [
+    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:prev-with-tool', mediaType: 'image/png', bytes: 1, name: 'p.png' } }, { type: 'text', text: 'old task with tool' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'finished' }] },
+    { role: 'user', content: [{ type: 'text', text: 'new unrelated question' }] },
+  ]
+  await sentBodies({
+    readImage: async (ref) => {
+      readIds3.push(ref.attachmentId)
+      return { data: new Uint8Array([1]), mediaType: 'image/png' }
+    },
+    messages: msgs3,
+  })
+  assert.deepEqual(readIds3, [], 'does not carry over prevUser image across a tool-using turn')
 })
 
 await check('every parallel tool result reaches the prompt', async () => {
@@ -2369,9 +2407,10 @@ await check('adapter resets stale thread before discarding car on empty response
   assert.deepEqual(discarded, [])
 })
 
-await check('adapter switches cars with transient TTL on unthreaded empty response', async () => {
+await check('adapter switches cars via avoidCarIds without global cooldown on unthreaded empty response', async () => {
   let calls = 0
   const discarded = []
+  const avoided = []
   const site = createSiteClient(async () => {
     calls++
     if (calls === 1) {
@@ -2386,7 +2425,8 @@ await check('adapter switches cars with transient TTL on unthreaded empty respon
     site,
     sessions: {
       ensure: async () => ({ base: 'https://x', carId: held, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
-      rebuild: async () => {
+      rebuild: async ({ avoidCarIds } = {}) => {
+        avoided.push([...(avoidCarIds ?? [])])
         held = 'car-b'
         return { base: 'https://x', carId: held, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
       },
@@ -2403,7 +2443,8 @@ await check('adapter switches cars with transient TTL on unthreaded empty respon
   }
   const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
   assert.equal(text, 'switched after empty')
-  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
+  assert.deepEqual(discarded, [])
+  assert.deepEqual(avoided, [['car-a']])
 })
 
 await check('adapter throws retryable EMPTY_RESPONSE when every car returns empty', async () => {
@@ -2765,7 +2806,7 @@ await check('a history past the prompt ceiling still reaches the site, so compac
   assert.ok(bodies.length > 0, 'a multi-megabyte summary reached the site')
 })
 
-await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with CONTEXT_WINDOW_EXCEEDED before upload', async () => {
+await check('a non-auxiliary prompt past MAX_REPLAY_CHUNKS fails fast with CONTEXT_WINDOW_EXCEEDED before upload', async () => {
   const bodies = []
   let imageReads = 0
   globalThis.fetch = async (url, init) => {
@@ -2785,7 +2826,7 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with
       return { data: new Uint8Array([1]), mediaType: 'image/png' }
     },
   })
-  const overCap = 'x'.repeat(MAX_REPLAY_PROMPT_BYTES + 1024)
+  const overChunks = 'x'.repeat(REPLAY_CHUNK_BYTES * MAX_REPLAY_CHUNKS + 4096)
   let caught
   try {
     for await (const _ of adapter.generate({
@@ -2794,7 +2835,7 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with
         role: 'user',
         content: [
           { type: 'image', attachment: { attachmentId: 'sha256:img', mediaType: 'image/png', bytes: 1, name: 'a.png' } },
-          { type: 'text', text: overCap },
+          { type: 'text', text: overChunks },
         ],
       }],
     })) {}
@@ -2804,17 +2845,17 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with
   assert.equal(caught?.code, CODES.CONTEXT_WINDOW_EXCEEDED, 'oversized non-auxiliary prompt reports CONTEXT_WINDOW_EXCEEDED')
   assert.equal(caught?.retryable, false, 'error is non-retryable so DSH compacts immediately')
   assert.equal(bodies.length, 0, 'fails fast before hitting the network')
-  assert.equal(imageReads, 0, 'skips attachment upload when prompt already exceeds safe limit')
+  assert.equal(imageReads, 0, 'skips attachment upload when prompt exceeds MAX_REPLAY_CHUNKS')
 
   // Auxiliary compaction call of the same size still reaches the site.
   try {
     for await (const _ of adapter.generate({
       model: 'gemini-neon',
       purpose: 'compaction',
-      messages: [{ role: 'user', content: [{ type: 'text', text: overCap }] }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: overChunks }] }],
     })) {}
   } catch {}
-  assert.ok(bodies.length > 0, 'auxiliary compaction bypasses MAX_REPLAY_PROMPT_BYTES')
+  assert.ok(bodies.length > 0, 'auxiliary compaction bypasses MAX_REPLAY_CHUNKS ceiling')
 })
 
 await check('a filtered word is respelled and the same turn then succeeds', async () => {
@@ -4128,8 +4169,8 @@ await check('switch_car discards quota-limited car, switches to a fresh car, and
   })) chunks.push(chunk)
 
   assert.deepEqual(seenCars, ['car-1', 'car-2'])
-  // A model request is unproven, so it must not claim the 60-min quota tier.
-  assert.deepEqual(discarded.map((d) => [d.carId, d.ttlMs]), [['car-1', undefined]])
+  // Model-initiated switch_car uses request-level avoidCarIds without writing global cooldown.
+  assert.deepEqual(discarded, [])
   assert.ok(prompts[1].includes('Switched from car "car-1" to car "car-2"'), 'new car prompt explains switch and asks to retry')
   assert.equal(chunks.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').length, 0, 'switch_car never leaks as a DSH tool-call')
   assert.equal(chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')?.block?.text, 'Generated your image on the new car.')
@@ -4338,7 +4379,7 @@ await check('canned fallback errors on every car fail fast with non-retryable UN
     () => framesOf([[frameWith(fallback)], [frameWith(fallback)], [frameWith(fallback)]], { sessions }),
     (error) => error.code === CODES.UNKNOWN && error.retryable === false,
   )
-  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
+  assert.deepEqual(discarded, [], 'canned fallback never writes global cooldown')
 })
 
 await check('threaded upstream CODE_BAD_REQUEST resets only that thread on the same car', async () => {
@@ -4463,8 +4504,13 @@ await check('threaded canned fallback switches cars immediately if reset replay 
       ensure: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
       warm() {},
       invalidate() { return true },
-      discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }); cars.shift() },
-      rebuild: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }) },
+      rebuild: async ({ avoidCarIds } = {}) => ({
+        base: 'https://x',
+        carId: cars.find((c) => !avoidCarIds?.has(c)) ?? cars[0],
+        cookies: [],
+        tokens: { at: 'a', fsid: 'f', bl: 'b' },
+      }),
     },
     readAccount: async () => ({}),
     readImage: async () => undefined,
@@ -4482,14 +4528,15 @@ await check('threaded canned fallback switches cars immediately if reset replay 
   }
   assert.equal(calls, 4)
   assert.deepEqual(seenCars, ['car-1', 'car-1', 'car-1', 'car-2'])
-  assert.deepEqual(discarded, [{ carId: 'car-1', ttlMs: TRANSIENT_CAR_TTL_MS }])
+  assert.deepEqual(discarded, [], 'threaded canned fallback switches via avoidCarIds without global cooldown')
   assert.equal(text, 'recovered immediately on second car after repeated threaded fallback')
 })
 
-await check('TIMEOUT skips same-car retry and switches directly with TRANSIENT_CAR_TTL_MS', async () => {
+await check('TIMEOUT switches once via avoidCarIds without global cooldown and stops after 2nd car fails', async () => {
   const discarded = []
   const seenCars = []
-  const cars = ['car-a', 'car-b']
+  const avoided = []
+  const cars = ['car-a', 'car-b', 'car-c']
   const site = {
     streamTurn: async (session) => {
       seenCars.push(session.carId)
@@ -4505,8 +4552,11 @@ await check('TIMEOUT skips same-car retry and switches directly with TRANSIENT_C
       ensure: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
       warm() {},
       invalidate() { return true },
-      discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }); cars.shift() },
-      rebuild: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }) },
+      rebuild: async ({ avoidCarIds } = {}) => {
+        avoided.push([...(avoidCarIds ?? [])])
+        return { base: 'https://x', carId: cars.find((c) => !avoidCarIds?.has(c)) ?? cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
+      },
     },
     readAccount: async () => ({}),
     readImage: async () => undefined,
@@ -4516,8 +4566,40 @@ await check('TIMEOUT skips same-car retry and switches directly with TRANSIENT_C
     if (chunk.type === 'text-delta') text += chunk.text
   }
   assert.deepEqual(seenCars, ['car-a', 'car-b'])
-  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
+  assert.deepEqual(discarded, [])
+  assert.deepEqual(avoided, [['car-a']])
   assert.equal(text, 'recovered immediately on second car after timeout')
+
+  // If the 2nd car also times out (platform outage), stop after 1 switch and bubble up without cooling either car.
+  const seen2 = []
+  const discarded2 = []
+  const adapter2 = new GeminiWebAdapter({
+    site: {
+      streamTurn: async (session) => {
+        seen2.push(session.carId)
+        throw new GeminiWebError('timed out', CODES.TIMEOUT, { retryable: true })
+      },
+    },
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-a', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() { return true },
+      discardCar(carId, ttlMs) { discarded2.push({ carId, ttlMs }) },
+      rebuild: async ({ avoidCarIds } = {}) => ({
+        base: 'https://x',
+        carId: cars.find((c) => !avoidCarIds?.has(c)) ?? 'car-c',
+        cookies: [],
+        tokens: { at: 'a', fsid: 'f', bl: 'b' },
+      }),
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  await assert.rejects(async () => {
+    for await (const _ of adapter2.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] })) {}
+  }, (err) => err.code === CODES.TIMEOUT && err.retryable === true)
+  assert.deepEqual(seen2, ['car-a', 'car-b'], 'platform error switches at most once per request')
+  assert.deepEqual(discarded2, [], 'platform error never writes global cooldown')
 })
 
 await check('genuine zero usable cars in SessionManager raises QUOTA', async () => {
@@ -4847,10 +4929,9 @@ await check('unclassified upstream code probes one other car before failing fast
   }
   assert.equal(text, 'recovered on healthy car after unknown upstream code')
   assert.equal(calls1, 2)
-  assert.equal(a1.discarded.length, 1)
-  assert.equal(a1.discarded[0].id, 'car-1')
+  assert.equal(a1.discarded.length, 0, 'unknown upstream code avoids car-1 without writing global cooldown')
 
-  // Case 2: both cars return unknown code 9999 -> fails fast as non-retryable UNKNOWN without poisoning car-2.
+  // Case 2: both cars return unknown code 9999 -> fails fast as non-retryable UNKNOWN without poisoning either car.
   let calls2 = 0
   const a2 = makeAdapter(async () => {
     calls2++
@@ -4863,8 +4944,7 @@ await check('unclassified upstream code probes one other car before failing fast
     (err) => err.code === CODES.UNKNOWN && !isRetryable(err) && err.upstreamCode === 9999,
   )
   assert.equal(calls2, 2)
-  assert.equal(a2.discarded.length, 1)
-  assert.equal(a2.discarded[0].id, 'car-1')
+  assert.equal(a2.discarded.length, 0)
 })
 
 await check('sustained TRANSPORT errors surface error.cause and do not poison healthy cars', async () => {
@@ -5048,6 +5128,205 @@ await check('SessionManager does not cool down or probe other cars on TRANSPORT 
   assert.equal(listCalls, 1)
   assert.equal(mgr.carId, 'car-1')
   assert.equal(mgr.rejectedCars.size, 0)
+})
+
+await check('splitReplayChunks splits on paragraph, line, and Unicode code-point boundaries within byte & char ceilings', () => {
+  assert.deepEqual(splitReplayChunks('short text'), ['short text'])
+  const paraText = `${'a'.repeat(60)}\n\n${'b'.repeat(60)}\n\n${'c'.repeat(60)}`
+  const paraChunks = splitReplayChunks(paraText, 80)
+  assert.equal(paraChunks.join(''), paraText)
+  assert.equal(paraChunks.length, 3)
+  assert.ok(paraChunks.every((c) => Buffer.byteLength(c, 'utf8') <= 80 && c.length <= 80))
+
+  // Multi-byte CJK + emoji surrogate pairs never split mid-code-point and obey UTF-8 byte cap.
+  const emoji = '😀'.repeat(30) // 4 bytes, 2 UTF-16 code units each
+  const emojiChunks = splitReplayChunks(emoji, 18)
+  assert.equal(emojiChunks.join(''), emoji)
+  assert.ok(emojiChunks.every((c) => Buffer.byteLength(c, 'utf8') <= 18 && c.length <= 18))
+  assert.ok(emojiChunks.every((c) => !/[\ud800-\udfff]/.test(c.replace(/[\ud800-\udbff][\udc00-\udfff]/g, ''))), 'no broken surrogate pairs')
+})
+
+await check('chunked thread seeding pre-warms large unthreaded replay with low level and uploads images once before final chunk', async () => {
+  const calls = []
+  let uploads = 0
+  const site = {
+    uploadImage: async () => {
+      uploads++
+      return [[['/blob/img1', 1, null, 'image/png', 'u1'], 'a.png']]
+    },
+    streamTurn: async (_session, payload, onGrow) => {
+      calls.push({ payload, hasOnGrow: typeof onGrow === 'function' })
+      const idx = calls.length
+      if (idx === 1) {
+        return { text: 'OK', steps: [], conv: 'c-seed', resp: 'r-seed-1', media: [] }
+      }
+      onGrow?.({ steps: [], text: 'Final answer after chunked replay seeding, long enough to stream.', media: [] })
+      return { text: 'Final answer after chunked replay seeding, long enough to stream.', steps: [], conv: 'c-seed', resp: 'r-seed-2', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+      discardCar() {},
+    },
+    readAccount: async () => ({ language: 'zh-CN' }),
+    readImage: async () => ({ data: new Uint8Array([1, 2]), mediaType: 'image/png' }),
+  })
+  const bigPart = `${'a'.repeat(350 * 1024)}\n\n${'b'.repeat(350 * 1024)}`
+  const chunks = []
+  for await (const c of adapter.generate({
+    model: 'gemini-neon',
+    reasoningEffort: 'high',
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'image', attachment: { attachmentId: 'sha256:seedimg', mediaType: 'image/png', bytes: 2, name: 'a.png' } },
+        { type: 'text', text: bigPart },
+      ],
+    }],
+  })) chunks.push(c)
+
+  assert.equal(calls.length, 2, '2 chunks -> 1 seed turn + 1 final turn')
+  assert.equal(uploads, 1, 'images uploaded once right before final chunk')
+  assert.equal(calls[0].hasOnGrow, false, 'seed turn does not stream to user')
+  assert.equal(calls[0].payload.level, levelOf('low'), 'seed turn uses low thinking level')
+  assert.equal(calls[0].payload.inner[0][3], null, 'seed turn carries no images')
+  assert.ok(calls[0].payload.inner[0][0].includes('[Part 1/2 of conversation history. Reply with ONLY "OK"'))
+  assert.equal(calls[1].hasOnGrow, true, 'final turn streams via onGrow')
+  assert.equal(calls[1].payload.level, levelOf('high'), 'final turn uses requested thinking level')
+  assert.deepEqual(calls[1].payload.inner[2], ['c-seed', 'r-seed-1'], 'final turn continues seeded thread')
+  assert.ok(calls[1].payload.inner[0][0].startsWith('[Continued conversation history 2/2]\n\n'))
+  assert.ok(Array.isArray(calls[1].payload.inner[0][3]) && calls[1].payload.inner[0][3].length === 1, 'final turn carries uploaded image')
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.equal(text, 'Final answer after chunked replay seeding, long enough to stream.')
+
+  // Missing conv/resp from seed turn fails fast with non-retryable CONTEXT_WINDOW_EXCEEDED.
+  const badSeedAdapter = new GeminiWebAdapter({
+    site: {
+      uploadImage: async () => { throw new Error('must not upload if seed fails') },
+      streamTurn: async () => ({ text: 'OK', steps: [], conv: undefined, resp: undefined, media: [] }),
+    },
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {}, invalidate() {}, discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  await assert.rejects(async () => {
+    for await (const _ of badSeedAdapter.generate({
+      model: 'gemini-neon',
+      messages: [{ role: 'user', content: [{ type: 'text', text: bigPart }] }],
+    })) {}
+  }, (err) => err.code === CODES.CONTEXT_WINDOW_EXCEEDED && err.retryable === false)
+})
+
+await check('strict cooldown allowlist: carCooldownFor, enterWithFallback platform stop, enter self-heal, and cooldown probe cap', async () => {
+  assert.equal(carCooldownFor(CODES.QUOTA), QUOTA_CAR_TTL_MS)
+  assert.equal(carCooldownFor(CODES.SERVER, 1061), QUOTA_CAR_TTL_MS)
+  assert.equal(carCooldownFor(CODES.RATE_LIMIT), TRANSIENT_CAR_TTL_MS)
+  assert.ok(carCooldownFor(CODES.SERVER, undefined, { carScoped: true }) > 0)
+  assert.equal(carCooldownFor(CODES.TRANSPORT), 0)
+  assert.equal(carCooldownFor(CODES.TIMEOUT), 0)
+  assert.equal(carCooldownFor(CODES.SERVER), 0)
+  assert.equal(carCooldownFor(CODES.EMPTY), 0)
+  assert.equal(carCooldownFor(CODES.UNKNOWN, 9999), 0)
+
+  // 1. TIMEOUT and non-carScoped 5xx SERVER stop enterWithFallback immediately without cooling or probing car-2.
+  for (const err of [
+    new GeminiWebError('timed out', CODES.TIMEOUT, { retryable: true }),
+    new GeminiWebError('HTTP 502', CODES.SERVER, { retryable: true }),
+  ]) {
+    const entered = []
+    const mgr = new SessionManager({
+      site: {
+        login: async () => ['sid=1'],
+        listCars: async () => [
+          { carID: 'car-1', status: 1, clears_in_usage: 0, isUltra: false },
+          { carID: 'car-2', status: 1, clears_in_usage: 0, isUltra: false },
+        ],
+        enterCar: async (_b, _c, carId) => { entered.push(carId); throw err },
+        pageTokens: async () => { throw new Error('unreachable') },
+      },
+      readAccount: async () => ({ base: BASE, userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+      writeSnapshot: async () => {},
+    })
+    await assert.rejects(() => mgr.rebuild(), (e) => e === err)
+    assert.deepEqual(entered, ['car-1'], `${err.code} stops immediately without probing car-2`)
+    assert.equal(mgr.rejectedCars.size, 0, `${err.code} writes no global cooldown`)
+  }
+
+  // 2. enterCar HTTP 200 JSON code !== 1 sets carScoped=true, cools car-1, and falls back to car-2; successful enter clears prior cooldown.
+  const entered2 = []
+  const site2 = createSiteClient(async (url) => {
+    const addr = String(url)
+    if (addr.includes('/frontend-api/login')) return new Response(JSON.stringify({ code: 1 }), { status: 200, headers: { 'set-cookie': 'SID=ok; Path=/' } })
+    if (addr.includes('/frontend-api/geminiCarpage')) {
+      return new Response(JSON.stringify({
+        data: { list: [
+          { carID: 'car-1', status: 1, clears_in_usage: 0, isUltra: false, usage: { five_hour: { remaining_percent: 90 } } },
+          { carID: 'car-2', status: 1, clears_in_usage: 0, isUltra: false, usage: { five_hour: { remaining_percent: 80 } } },
+        ] },
+      }), { status: 200 })
+    }
+    if (addr.includes('/auth/loginSession')) {
+      const cid = new URL(addr).searchParams.get('carid')
+      entered2.push(cid)
+      if (cid === 'car-1') return new Response(JSON.stringify({ code: 0, msg: 'car disabled' }), { status: 200 })
+      return new Response(JSON.stringify({ code: 1, data: '/app' }), { status: 200 })
+    }
+    return new Response('{"SNlM0e":"at","FdrFJe":"fsid","cfb2h":"bl"}', { status: 200 })
+  })
+  const mgr2 = new SessionManager({
+    site: site2,
+    readAccount: async () => ({ base: BASE, userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+  })
+  mgr2.discardCar('car-zero', 0)
+  assert.equal(mgr2.rejectedCars.has('car-zero'), false, 'discardCar ignores ttlMs <= 0')
+  const snap = await mgr2.rebuild()
+  assert.equal(snap.carId, 'car-2')
+  assert.deepEqual(entered2, ['car-1', 'car-2'])
+  assert.equal(mgr2.rejectedCars.has('car-1'), true, 'carScoped refusal cools car-1')
+
+  // Entering a car that was in cooldown (e.g. via all-cooldown probe) self-heals its cooldown.
+  mgr2.invalidate('test probe', snap)
+  mgr2.discardCar('car-2', 60_000)
+  assert.equal(mgr2.rejectedCars.has('car-2'), true)
+  const snap2 = await mgr2.rebuild()
+  assert.equal(snap2.carId, 'car-2')
+  assert.equal(mgr2.rejectedCars.has('car-2'), false, 'successful enter() self-heals prior cooldown on car-2')
+
+  // 3. All-cooldown fallback probes at most MAX_COOLDOWN_PROBES (2) cars and respects avoidCarIds.
+  const probed = []
+  const mgr3 = new SessionManager({
+    site: {
+      login: async () => ['sid=1'],
+      listCars: async () => [
+        { carID: 'c1', status: 1, clears_in_usage: 0, isUltra: false },
+        { carID: 'c2', status: 1, clears_in_usage: 0, isUltra: false },
+        { carID: 'c3', status: 1, clears_in_usage: 0, isUltra: false },
+        { carID: 'c4', status: 1, clears_in_usage: 0, isUltra: false },
+      ],
+      enterCar: async (_b, _c, carId) => {
+        probed.push(carId)
+        throw new GeminiWebError('car dead', CODES.SERVER, { carScoped: true })
+      },
+      pageTokens: async () => { throw new Error('unreachable') },
+    },
+    readAccount: async () => ({ base: BASE, userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+  })
+  mgr3.discardCar('c1', 10_000)
+  mgr3.discardCar('c2', 20_000)
+  mgr3.discardCar('c3', 30_000)
+  mgr3.discardCar('c4', 40_000)
+  await assert.rejects(() => mgr3.rebuild({ avoidCarIds: new Set(['c1']) }), (e) => e.carScoped === true)
+  assert.deepEqual(probed, ['c2', 'c3'], 'probes at most 2 earliest-expiring non-avoided cars')
 })
 
 console.log(`\n${checks} checks passed`)

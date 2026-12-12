@@ -30,16 +30,14 @@ const (
 	LargeReplayApologyBytes = 300 * 1024
 
 	// MaxReplayPromptBytes is the single-turn prompt byte ceiling above which
-	// Gemini Web empirically begins silently dropping inner[0][0] prompt text
-	// (~740–820 KiB). Failing fast with CONTEXT_WINDOW_EXCEEDED lets callers
-	// compact before hitting silent truncation.
-	MaxReplayPromptBytes = 640 * 1024
+	// full replays are split into seeded chunks to avoid silent truncation.
+	MaxReplayPromptBytes = 600 * 1024
 
-	// ReplayAttachmentTail bounds how many historical messages before the fresh
-	// turn are scanned for attachment re-upload during a full replay. Keeps
-	// recent multi-turn image follow-ups intact while preventing ancient
-	// screenshots from being re-uploaded into unrelated later turns.
-	ReplayAttachmentTail = 6
+	// ReplayChunkBytes is the per-chunk byte ceiling during chunked thread seeding.
+	ReplayChunkBytes = 480 * 1024
+
+	// MaxReplayChunks caps chunked thread seeding before failing fast with CONTEXT_WINDOW_EXCEEDED.
+	MaxReplayChunks = 4
 )
 
 // ChatMessage is an OpenAI-compatible chat message.
@@ -183,26 +181,35 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 	threadKey := computeThreadKey(req.User, nonSys)
 
 	var (
-		carSwitches     = 0
-		fastCarSwitches = 0
-		authRetried     = false
-		transRetried    = false
-		threadDead      = false
-		apologyCount    = 0
-		apologySwitched = false
-		unknownSwitched = false
-		maskRetries     = 0
-		flaggedWords    []string
-		flaggedSet      = make(map[string]bool)
-		forceReplay     = false
-		emittedSteps    string
-		uploadedCache   []UploadedAttachment
-		uploadedCarID   string
-		uploadedCount   int
+		carSwitches      = 0
+		fastCarSwitches  = 0
+		platformSwitches = 0
+		authRetried      = false
+		transRetried     = false
+		threadDead       = false
+		apologyCount     = 0
+		apologySwitched  = false
+		unknownSwitched  = false
+		maskRetries      = 0
+		flaggedWords     []string
+		flaggedSet       = make(map[string]bool)
+		forceReplay      = false
+		emittedSteps     string
+		uploadedCache    []UploadedAttachment
+		uploadedCarID    string
+		uploadedCount    int
+		avoidCarIDs      = make(map[string]struct{})
 	)
 
+	switchCar := func(carID string, ttl time.Duration) {
+		if carID != "" {
+			avoidCarIDs[carID] = struct{}{}
+		}
+		a.Sessions.DropCarIf(carID, ttl)
+	}
+
 	for {
-		sess, err := a.Sessions.Get(ctx)
+		sess, err := a.Sessions.GetAvoiding(ctx, avoidCarIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -235,7 +242,18 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			promptText = MaskWords(promptText, flaggedWords)
 		}
 
-		if len(promptText) > MaxReplayPromptBytes {
+		origPromptBytes := len(promptText)
+		var replayChunks []string
+		if activeThread == nil {
+			replayChunks = splitReplayChunks(promptText, ReplayChunkBytes)
+			if len(replayChunks) > MaxReplayChunks {
+				return nil, &Error{
+					Code:      CodeContextWindowExceeded,
+					Message:   fmt.Sprintf("prompt size (%d bytes, %d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); compact the conversation and retry", len(promptText), len(replayChunks), MaxReplayChunks),
+					Retryable: false,
+				}
+			}
+		} else if len(promptText) > MaxReplayPromptBytes {
 			return nil, &Error{
 				Code:      CodeContextWindowExceeded,
 				Message:   fmt.Sprintf("prompt size (%d bytes) exceeds Gemini Web's safe single-turn limit (%d bytes); compact the conversation and retry", len(promptText), MaxReplayPromptBytes),
@@ -243,15 +261,63 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			}
 		}
 
+		sessCookies := sess.Cookies
+		var seedErr error
+		if len(replayChunks) > 1 {
+			totalChunks := len(replayChunks)
+			for i := 0; i < totalChunks-1; i++ {
+				part := replayChunks[i]
+				var seedPrompt string
+				if i == 0 {
+					seedPrompt = part + fmt.Sprintf("\n\n[Part %d/%d of conversation history. Reply with ONLY \"OK\" and nothing else. Do not answer or call tools yet.]", i+1, totalChunks)
+				} else {
+					seedPrompt = fmt.Sprintf("[Continued conversation history %d/%d]\n\n%s\n\n[Part %d/%d of conversation history. Reply with ONLY \"OK\" and nothing else. Do not answer or call tools yet.]", i+1, totalChunks, part, i+1, totalChunks)
+				}
+				seedRes, serr := a.Client.StreamGenerate(ctx, StreamGenerateRequest{
+					Base:        sess.Base,
+					Cookies:     sessCookies,
+					Tokens:      sess.Tokens,
+					Prompt:      seedPrompt,
+					Model:       model,
+					Level:       "low",
+					Language:    a.Language,
+					Conv:        conv,
+					Resp:        respID,
+					Attachments: nil,
+					OnGrow:      nil,
+				})
+				if serr != nil {
+					seedErr = serr
+					break
+				}
+				if len(seedRes.Cookies) > 0 {
+					sessCookies = seedRes.Cookies
+					a.Sessions.UpdateCookies(sess.CarID, sessCookies)
+				}
+				if seedRes.Conv == "" || seedRes.Resp == "" {
+					return nil, &Error{
+						Code:      CodeContextWindowExceeded,
+						Message:   fmt.Sprintf("chunked replay seeding part %d/%d returned empty thread identifiers", i+1, totalChunks),
+						Retryable: false,
+					}
+				}
+				conv = seedRes.Conv
+				respID = seedRes.Resp
+			}
+			if seedErr == nil {
+				promptText = fmt.Sprintf("[Continued conversation history %d/%d]\n\n%s", totalChunks, totalChunks, replayChunks[totalChunks-1])
+			}
+		}
+
 		var uploaded []UploadedAttachment
-		if len(rawAtts) > 0 {
+		if seedErr == nil && len(rawAtts) > 0 {
 			if uploadedCarID == sess.CarID && uploadedCount == len(rawAtts) && len(uploadedCache) == len(rawAtts) {
 				uploaded = uploadedCache
 			} else {
 				uploaded = make([]UploadedAttachment, 0, len(rawAtts))
 				var uploadErr error
 				for _, att := range rawAtts {
-					u, uerr := a.Client.UploadMedia(ctx, sess.Base, sess.Cookies, att.Data, att.Filename, att.MediaType)
+					u, uerr := a.Client.UploadMedia(ctx, sess.Base, sessCookies, att.Data, att.Filename, att.MediaType)
 					if uerr != nil {
 						uploadErr = uerr
 						break
@@ -273,9 +339,17 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 						}
 						continue
 					}
-					if ok && (gwErr.Code == CodeRateLimit || gwErr.Code == CodeTimeout || (gwErr.Code == CodeServer && gwErr.Retryable)) && carSwitches < MaxCarSwitches {
+					if ok && gwErr.Code == CodeRateLimit && carSwitches < MaxCarSwitches {
 						carSwitches++
-						a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+						switchCar(sess.CarID, CarCooldownForErr(gwErr))
+						uploadedCarID = ""
+						forceReplay = true
+						continue
+					}
+					if ok && (gwErr.Code == CodeTimeout || (gwErr.Code == CodeServer && gwErr.Retryable)) && platformSwitches < 1 && carSwitches < MaxCarSwitches {
+						platformSwitches++
+						carSwitches++
+						switchCar(sess.CarID, CarCooldownForErr(gwErr))
 						uploadedCarID = ""
 						forceReplay = true
 						continue
@@ -334,31 +408,31 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			}
 		}
 
-		streamRes, err := a.Client.StreamGenerate(ctx, StreamGenerateRequest{
-			Base:        sess.Base,
-			Cookies:     sess.Cookies,
-			Tokens:      sess.Tokens,
-			Prompt:      promptText,
-			Model:       model,
-			Level:       req.ReasoningEffort,
-			Language:    a.Language,
-			Conv:        conv,
-			Resp:        respID,
-			Attachments: uploaded,
-			OnGrow:      onGrow,
-		})
+		var streamRes *StreamResult
+		if seedErr != nil {
+			err = seedErr
+		} else {
+			streamRes, err = a.Client.StreamGenerate(ctx, StreamGenerateRequest{
+				Base:        sess.Base,
+				Cookies:     sessCookies,
+				Tokens:      sess.Tokens,
+				Prompt:      promptText,
+				Model:       model,
+				Level:       req.ReasoningEffort,
+				Language:    a.Language,
+				Conv:        conv,
+				Resp:        respID,
+				Attachments: uploaded,
+				OnGrow:      onGrow,
+			})
+		}
 		if err != nil {
 			if emittedText != "" {
 				if gwErr, ok := AsError(err); ok {
-					switch gwErr.Code {
-					case CodeAuth:
+					if gwErr.Code == CodeAuth {
 						a.Sessions.InvalidateIf(sess.CarID, true)
-					case CodeQuota, CodeRateLimit, CodeEmpty:
-						a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
-					case CodeServer:
-						if gwErr.Retryable {
-							a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
-						}
+					} else if ttl := CarCooldownForErr(gwErr); ttl > 0 {
+						a.Sessions.DropCarIf(sess.CarID, ttl)
 					}
 				}
 				return nil, err
@@ -405,16 +479,25 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			case CodeQuota:
 				if fastCarSwitches < MaxFastCarSwitches {
 					fastCarSwitches++
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+					switchCar(sess.CarID, CarCooldownForErr(gwErr))
 					forceReplay = true
 					continue
 				}
 				return nil, err
-			case CodeRateLimit, CodeTimeout:
-				// TIMEOUT already spent 45-120s; skip same-car retry and switch cars directly.
+			case CodeRateLimit:
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+					switchCar(sess.CarID, CarCooldownForErr(gwErr))
+					forceReplay = true
+					continue
+				}
+				return nil, err
+			case CodeTimeout:
+				// TIMEOUT already spent 45-120s; switch cars at most once without writing global cooldown.
+				if platformSwitches < 1 && carSwitches < MaxCarSwitches {
+					platformSwitches++
+					carSwitches++
+					switchCar(sess.CarID, 0)
 					forceReplay = true
 					continue
 				}
@@ -429,17 +512,23 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if gwErr.UpstreamCode == UpstreamCodeAccountUnavailable {
 					if fastCarSwitches < MaxFastCarSwitches {
 						fastCarSwitches++
-						a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+						switchCar(sess.CarID, CarCooldownForErr(gwErr))
 						forceReplay = true
 						continue
 					}
 					return nil, err
 				}
-				if gwErr.Retryable && carSwitches < MaxCarSwitches {
-					carSwitches++
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
-					forceReplay = true
-					continue
+				if gwErr.Retryable {
+					isPlatform := gwErr.UpstreamCode != UpstreamCodeThreadDead
+					if (!isPlatform || platformSwitches < 1) && carSwitches < MaxCarSwitches {
+						if isPlatform {
+							platformSwitches++
+						}
+						carSwitches++
+						switchCar(sess.CarID, CarCooldownForErr(gwErr))
+						forceReplay = true
+						continue
+					}
 				}
 				return nil, err
 			case CodeTransport:
@@ -462,7 +551,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				}
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(CodeEmpty, 0))
+					switchCar(sess.CarID, CarCooldownForErr(gwErr))
 					forceReplay = true
 					continue
 				}
@@ -470,7 +559,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			case CodeUnknown:
 				if gwErr.UpstreamCode != 0 && !unknownSwitched {
 					unknownSwitched = true
-					a.Sessions.DropCar(sess.CarID, CarCooldownFor(gwErr.Code, gwErr.UpstreamCode))
+					switchCar(sess.CarID, CarCooldownForErr(gwErr))
 					forceReplay = true
 					continue
 				}
@@ -543,12 +632,12 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				forceReplay = true
 				continue
 			}
-			largeReplay := activeThread == nil && len(promptText) >= LargeReplayApologyBytes
+			largeReplay := activeThread == nil && (len(replayChunks) > 1 || origPromptBytes >= LargeReplayApologyBytes)
 			cannedErr := func() error {
 				if largeReplay {
 					return &Error{
 						Code:      CodeContextWindowExceeded,
-						Message:   fmt.Sprintf("every car returned a canned %s on large replay (%d bytes)", cannedKind, len(promptText)),
+						Message:   fmt.Sprintf("every car returned a canned %s on large replay (%d bytes)", cannedKind, origPromptBytes),
 						Retryable: false,
 					}
 				}
@@ -578,7 +667,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				apologyCount = 0
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
-					a.Sessions.DropCar(sess.CarID, TransientCarTTL)
+					switchCar(sess.CarID, 0)
 					forceReplay = true
 					continue
 				}
@@ -729,18 +818,33 @@ func extractTextAndAttachmentCount(content any) (string, int) {
 	}
 }
 
+func isDirectUserMessage(m ChatMessage) bool {
+	if strings.ToLower(strings.TrimSpace(m.Role)) != "user" {
+		return false
+	}
+	text, attCount := extractTextAndAttachmentCount(m.Content)
+	trimmed := strings.TrimLeft(text, " \t\r\n")
+	if trimmed == "" {
+		return attCount > 0
+	}
+	if strings.HasPrefix(trimmed, "<system-reminder>") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "time sampled while preparing turn ") || strings.HasPrefix(lower, "background subagent ") {
+		return false
+	}
+	return true
+}
+
 func latestDirectUserText(msgs []ChatMessage) string {
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) != "user" {
+		if !isDirectUserMessage(msgs[i]) {
 			continue
 		}
 		text, _ := extractTextAndAttachmentCount(msgs[i].Content)
 		trimmed := strings.TrimLeft(text, " \t\r\n")
-		if trimmed == "" || strings.HasPrefix(trimmed, "<system-reminder>") {
-			continue
-		}
-		lower := strings.ToLower(trimmed)
-		if strings.HasPrefix(lower, "time sampled while preparing turn ") || strings.HasPrefix(lower, "background subagent ") {
+		if trimmed == "" {
 			continue
 		}
 		return trimmed
@@ -862,6 +966,51 @@ func formatMessageLine(m ChatMessage) (string, []RawAttachment) {
 	}
 }
 
+func splitReplayChunks(prompt string, maxBytes int) []string {
+	if maxBytes <= 0 {
+		maxBytes = ReplayChunkBytes
+	}
+	if len(prompt) <= MaxReplayPromptBytes && utf8.RuneCountInString(prompt) <= MaxReplayPromptBytes {
+		return []string{prompt}
+	}
+	var chunks []string
+	rem := prompt
+	for len(rem) > 0 {
+		if len(rem) <= maxBytes && utf8.RuneCountInString(rem) <= maxBytes {
+			chunks = append(chunks, rem)
+			break
+		}
+		cut := maxBytes
+		if cut > len(rem) {
+			cut = len(rem)
+		}
+		if cut < len(rem) {
+			for cut > 0 && !utf8.RuneStart(rem[cut]) {
+				cut--
+			}
+		}
+		if cut == 0 {
+			_, sz := utf8.DecodeRuneInString(rem)
+			cut = sz
+		}
+		window := rem[:cut]
+		minCut := cut / 2
+		if idx := strings.LastIndex(window, "\n\n"); idx > 0 && idx >= minCut {
+			chunks = append(chunks, rem[:idx])
+			rem = rem[idx+2:]
+			continue
+		}
+		if idx := strings.LastIndexByte(window, '\n'); idx > 0 && idx >= minCut {
+			chunks = append(chunks, rem[:idx])
+			rem = rem[idx+1:]
+			continue
+		}
+		chunks = append(chunks, rem[:cut])
+		rem = rem[cut:]
+	}
+	return chunks
+}
+
 func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment) {
 	var sections []string
 	if head != "" {
@@ -880,18 +1029,62 @@ func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment)
 				break
 			}
 		}
-		attStart := freshStart - ReplayAttachmentTail
-		if attStart < 0 {
-			attStart = 0
+		lastUserIdx, prevUserIdx := -1, -1
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if isDirectUserMessage(msgs[i]) {
+				if lastUserIdx < 0 {
+					lastUserIdx = i
+				} else {
+					prevUserIdx = i
+					break
+				}
+			}
 		}
-		var lines []string
+		lines := make([]string, 0, len(msgs))
+		msgAtts := make([][]RawAttachment, len(msgs))
 		for i, m := range msgs {
 			line, a := formatMessageLine(m)
-			if i >= attStart {
-				atts = append(atts, a...)
-			}
+			msgAtts[i] = a
 			if line != "" {
 				lines = append(lines, line)
+			}
+		}
+		hasAttFromLastUser := false
+		if lastUserIdx >= 0 {
+			for i := lastUserIdx; i < len(msgs); i++ {
+				if len(msgAtts[i]) == 0 {
+					continue
+				}
+				if i >= freshStart || strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "user" {
+					hasAttFromLastUser = true
+					break
+				}
+			}
+		}
+		keepPrevUser := false
+		if !hasAttFromLastUser && prevUserIdx >= 0 && lastUserIdx > prevUserIdx {
+			hasToolBetween := false
+			for i := prevUserIdx + 1; i < lastUserIdx; i++ {
+				if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "tool" {
+					hasToolBetween = true
+					break
+				}
+			}
+			keepPrevUser = !hasToolBetween
+		}
+		for i, a := range msgAtts {
+			if len(a) == 0 {
+				continue
+			}
+			if i >= freshStart {
+				atts = append(atts, a...)
+				continue
+			}
+			if strings.ToLower(strings.TrimSpace(msgs[i].Role)) != "user" {
+				continue
+			}
+			if (lastUserIdx >= 0 && i >= lastUserIdx) || (keepPrevUser && i == prevUserIdx) {
+				atts = append(atts, a...)
 			}
 		}
 		if len(lines) > 0 {
