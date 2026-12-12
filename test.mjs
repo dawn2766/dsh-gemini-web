@@ -9,7 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks } from './src/adapter.mjs'
+import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -2809,8 +2809,8 @@ await check('a history past the prompt ceiling still reaches the site, so compac
     } catch {}
     return bodies.length
   }
-  // Both are refused before hitting the wire (capped at MAX_REPLAY_CHUNKS /
-  // MAX_AUX_REPLAY_CHUNKS) so absurd multi-dozen-MB payloads never loop.
+  // Both are refused before hitting the wire (single-turn cap for regular turns,
+  // MAX_AUX_REPLAY_CHUNKS for auxiliary calls) so absurd payloads never loop.
   assert.equal(await ask(undefined), 0, 'a prompt past the replay cap is never uploaded')
   assert.equal(await ask('compaction'), 0, 'a summary past the auxiliary replay cap is never uploaded')
   // Below the body limit, a large summary does reach the site.
@@ -2826,7 +2826,7 @@ await check('a history past the prompt ceiling still reaches the site, so compac
   assert.ok(bodies.length > 0, 'a multi-megabyte summary reached the site')
 })
 
-await check('a non-auxiliary prompt past MAX_REPLAY_CHUNKS fails fast with CONTEXT_WINDOW_EXCEEDED before upload', async () => {
+await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with CONTEXT_WINDOW_EXCEEDED before upload', async () => {
   const bodies = []
   let imageReads = 0
   globalThis.fetch = async (url, init) => {
@@ -2846,7 +2846,7 @@ await check('a non-auxiliary prompt past MAX_REPLAY_CHUNKS fails fast with CONTE
       return { data: new Uint8Array([1]), mediaType: 'image/png' }
     },
   })
-  const overChunks = 'x'.repeat(REPLAY_CHUNK_BYTES * MAX_REPLAY_CHUNKS + 4096)
+  const overSingle = 'x'.repeat(MAX_REPLAY_PROMPT_BYTES + 4096)
   let caught
   try {
     for await (const _ of adapter.generate({
@@ -2855,7 +2855,7 @@ await check('a non-auxiliary prompt past MAX_REPLAY_CHUNKS fails fast with CONTE
         role: 'user',
         content: [
           { type: 'image', attachment: { attachmentId: 'sha256:img', mediaType: 'image/png', bytes: 1, name: 'a.png' } },
-          { type: 'text', text: overChunks },
+          { type: 'text', text: overSingle },
         ],
       }],
     })) {}
@@ -2865,17 +2865,17 @@ await check('a non-auxiliary prompt past MAX_REPLAY_CHUNKS fails fast with CONTE
   assert.equal(caught?.code, CODES.CONTEXT_WINDOW_EXCEEDED, 'oversized non-auxiliary prompt reports CONTEXT_WINDOW_EXCEEDED')
   assert.equal(caught?.retryable, false, 'error is non-retryable so DSH compacts immediately')
   assert.equal(bodies.length, 0, 'fails fast before hitting the network')
-  assert.equal(imageReads, 0, 'skips attachment upload when prompt exceeds MAX_REPLAY_CHUNKS')
+  assert.equal(imageReads, 0, 'skips attachment upload when prompt exceeds MAX_REPLAY_PROMPT_BYTES')
 
-  // Auxiliary compaction call of the same size chunks under the higher auxiliary ceiling.
+  // Auxiliary compaction call of the same size chunk-seeds under MAX_AUX_REPLAY_CHUNKS.
   try {
     for await (const _ of adapter.generate({
       model: 'gemini-neon',
       purpose: 'compaction',
-      messages: [{ role: 'user', content: [{ type: 'text', text: overChunks }] }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: overSingle }] }],
     })) {}
   } catch {}
-  assert.ok(bodies.length > 0, 'auxiliary compaction bypasses MAX_REPLAY_CHUNKS ceiling')
+  assert.ok(bodies.length > 0, 'auxiliary compaction chunk-seeds past single-turn limit')
 })
 
 await check('auxiliary compaction chunk-seeds safely up to MAX_AUX_REPLAY_CHUNKS without polluting threads', async () => {
@@ -2903,12 +2903,13 @@ await check('auxiliary compaction chunk-seeds safely up to MAX_AUX_REPLAY_CHUNKS
     readAccount: async () => ({ language: 'zh-CN' }),
     readImage: async () => undefined,
   })
-  const fiveChunkAux = 'a'.repeat(REPLAY_CHUNK_BYTES * MAX_REPLAY_CHUNKS + 4096)
+  const fiveChunkAux = 'a'.repeat(REPLAY_CHUNK_BYTES * 4 + 4096)
   const out = []
   for await (const c of adapter.generate({
     model: 'gemini-neon',
     purpose: 'compaction',
     reasoningEffort: 'high',
+    system: 'SYSTEM_COMPACT_HEAD_MARKER',
     messages: [{ role: 'user', content: [{ type: 'text', text: fiveChunkAux }] }],
   })) out.push(c)
 
@@ -2917,11 +2918,14 @@ await check('auxiliary compaction chunk-seeds safely up to MAX_AUX_REPLAY_CHUNKS
     assert.equal(calls[i].hasOnGrow, false, `seed turn ${i + 1} does not stream`)
     assert.equal(calls[i].payload.level, levelOf('low'), `seed turn ${i + 1} uses low thinking level`)
     assert.ok(Buffer.byteLength(calls[i].payload.inner[0][0], 'utf8') <= MAX_REPLAY_PROMPT_BYTES, `seed turn ${i + 1} stays under cliff`)
+    assert.equal(calls[i].payload.inner[0][0].includes('SYSTEM_COMPACT_HEAD_MARKER'), false, `seed turn ${i + 1} omits head so truncation cannot strip it`)
     if (i > 0) assert.deepEqual(calls[i].payload.inner[2], ['c-aux', `r-aux-${i}`], `seed turn ${i + 1} chains conv/resp`)
   }
   assert.equal(calls[4].hasOnGrow, true, 'final compaction turn streams')
   assert.equal(calls[4].payload.level, levelOf('high'), 'final compaction turn uses requested level')
   assert.deepEqual(calls[4].payload.inner[2], ['c-aux', 'r-aux-4'], 'final turn continues last seed')
+  assert.ok(calls[4].payload.inner[0][0].includes('SYSTEM_COMPACT_HEAD_MARKER'), 'final turn carries full head')
+  assert.ok(Buffer.byteLength(calls[4].payload.inner[0][0], 'utf8') <= MAX_REPLAY_PROMPT_BYTES, 'final turn with head stays under cliff')
   assert.equal(adapter.threads.size, 0, 'auxiliary compaction never caches into adapter.threads')
   assert.equal(out.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'Compacted summary ready for continuation.')
 
@@ -5242,7 +5246,7 @@ await check('splitReplayChunks splits on paragraph, line, code-point, and double
   assert.ok(emojiChunks.every((c) => !/[\ud800-\udfff]/.test(c.replace(/[\ud800-\udbff][\udc00-\udfff]/g, ''))), 'no broken surrogate pairs')
 })
 
-await check('chunked thread seeding pre-warms large unthreaded replay with low level and uploads images once before final chunk', async () => {
+await check('auxiliary chunked thread seeding pre-warms large replay with low level, keeps head on final turn, and uploads images once before final chunk', async () => {
   const calls = []
   let uploads = 0
   const site = {
@@ -5276,7 +5280,9 @@ await check('chunked thread seeding pre-warms large unthreaded replay with low l
   const chunks = []
   for await (const c of adapter.generate({
     model: 'gemini-neon',
+    purpose: 'compaction',
     reasoningEffort: 'high',
+    system: 'COMPACT_INSTRUCTIONS_HEAD',
     messages: [{
       role: 'user',
       content: [
@@ -5292,10 +5298,11 @@ await check('chunked thread seeding pre-warms large unthreaded replay with low l
   assert.equal(calls[0].payload.level, levelOf('low'), 'seed turn uses low thinking level')
   assert.equal(calls[0].payload.inner[0][3], null, 'seed turn carries no images')
   assert.ok(calls[0].payload.inner[0][0].includes('[Part 1/2 of conversation history. Reply with ONLY "OK"'))
+  assert.equal(calls[0].payload.inner[0][0].includes('COMPACT_INSTRUCTIONS_HEAD'), false, 'seed turn omits head')
   assert.equal(calls[1].hasOnGrow, true, 'final turn streams via onGrow')
   assert.equal(calls[1].payload.level, levelOf('high'), 'final turn uses requested thinking level')
   assert.deepEqual(calls[1].payload.inner[2], ['c-seed', 'r-seed-1'], 'final turn continues seeded thread')
-  assert.ok(calls[1].payload.inner[0][0].startsWith('[Continued conversation history 2/2]\n\n'))
+  assert.ok(calls[1].payload.inner[0][0].startsWith('COMPACT_INSTRUCTIONS_HEAD\n\n[Continued conversation history 2/2]\n\n'))
   assert.ok(Array.isArray(calls[1].payload.inner[0][3]) && calls[1].payload.inner[0][3].length === 1, 'final turn carries uploaded image')
   const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
   assert.equal(text, 'Final answer after chunked replay seeding, long enough to stream.')
@@ -5316,6 +5323,7 @@ await check('chunked thread seeding pre-warms large unthreaded replay with low l
   await assert.rejects(async () => {
     for await (const _ of badSeedAdapter.generate({
       model: 'gemini-neon',
+      purpose: 'compaction',
       messages: [{ role: 'user', content: [{ type: 'text', text: bigPart }] }],
     })) {}
   }, (err) => err.code === CODES.CONTEXT_WINDOW_EXCEEDED && err.retryable === false)

@@ -86,9 +86,6 @@ export const MAX_REPLAY_ESCAPED_BYTES = 750 * 1024
 export const REPLAY_CHUNK_BYTES = 600 * 1024
 export const REPLAY_CHUNK_ESCAPED_BYTES = 680 * 1024
 
-/** Maximum replay chunks for non-auxiliary turns (~2.4 MiB / ~550K–600K tokens). */
-export const MAX_REPLAY_CHUNKS = 4
-
 /** Higher seeding cap for auxiliary calls such as compaction (~7.0 MiB raw). */
 export const MAX_AUX_REPLAY_CHUNKS = 12
 
@@ -2212,40 +2209,68 @@ export class GeminiWebAdapter {
         emittedRawPrefix = ''
       }
       let raw
+      let rawBody = ''
       if (threaded && pendingThreadedPrompt !== undefined) {
         raw = pendingThreadedPrompt
+      } else if (threaded) {
+        raw = promptOf(options.messages, head, true, hasTools)
       } else {
-        raw = promptOf(options.messages, head, threaded, hasTools)
-        if (!threaded && internalExchanges.length > 0) {
-          raw = `${raw}\n\n${formatInternalExchanges(internalExchanges, false)}`
+        rawBody = promptOf(options.messages, '', false, hasTools)
+        if (internalExchanges.length > 0) {
+          rawBody = `${rawBody}\n\n${formatInternalExchanges(internalExchanges, false)}`
         }
+        raw = head === '' ? rawBody : (rawBody === '' ? head : `${head}\n\n${rawBody}`)
       }
       const prompt = masked.size === 0 ? raw : maskWords(raw, masked)
       lastPromptBytes = Buffer.byteLength(prompt, 'utf8')
       const retryHint = isAuxiliary
         ? 'trim or split the compaction input and retry.'
         : 'compact the conversation and retry.'
-      if (threaded && (lastPromptBytes > MAX_REPLAY_PROMPT_BYTES || doubleEscapedBytes(prompt) > MAX_REPLAY_ESCAPED_BYTES)) {
-        throw new GeminiWebError(
-          `Prompt size (${lastPromptBytes} bytes) exceeds Gemini Web's safe single-turn limit (${MAX_REPLAY_PROMPT_BYTES} bytes / ${MAX_REPLAY_ESCAPED_BYTES} escaped bytes); ${retryHint}`,
-          CODES.CONTEXT_WINDOW_EXCEEDED,
-          { retryable: false },
-        )
-      }
-      const maxChunks = isAuxiliary ? MAX_AUX_REPLAY_CHUNKS : MAX_REPLAY_CHUNKS
-      if (!threaded && lastPromptBytes > maxChunks * REPLAY_CHUNK_BYTES) {
-        const estChunks = Math.ceil(lastPromptBytes / REPLAY_CHUNK_BYTES)
-        throw new GeminiWebError(
-          `Prompt size (${lastPromptBytes} bytes, ~${estChunks} chunks) exceeds Gemini Web's replay ceiling (${maxChunks} chunks); ${retryHint}`,
-          CODES.CONTEXT_WINDOW_EXCEEDED,
-          { retryable: false },
-        )
-      }
-      const chunks = !threaded ? splitReplayChunks(prompt) : [prompt]
-      if (chunks.length > 1) {
-        if (chunks.length > maxChunks) {
+      const fitsSingleTurn = (text) => Buffer.byteLength(text, 'utf8') <= MAX_REPLAY_PROMPT_BYTES
+        && doubleEscapedBytes(text) <= MAX_REPLAY_ESCAPED_BYTES
+      if (!fitsSingleTurn(prompt)) {
+        // Non-auxiliary turns never chunk-seed: Gemini Web truncates oversized
+        // historical seed turns to ~5 KB on the next turn, silently dropping
+        // earlier history and tool/system preambles. Fail fast so DSH compacts.
+        if (threaded || !isAuxiliary) {
           throw new GeminiWebError(
-            `Prompt size (${lastPromptBytes} bytes, ${chunks.length} chunks) exceeds Gemini Web's replay ceiling (${maxChunks} chunks); ${retryHint}`,
+            `Prompt size (${lastPromptBytes} bytes) exceeds Gemini Web's safe single-turn limit (${MAX_REPLAY_PROMPT_BYTES} bytes / ${MAX_REPLAY_ESCAPED_BYTES} escaped bytes); ${retryHint}`,
+            CODES.CONTEXT_WINDOW_EXCEEDED,
+            { retryable: false },
+          )
+        }
+        if (lastPromptBytes > MAX_AUX_REPLAY_CHUNKS * REPLAY_CHUNK_BYTES) {
+          const estChunks = Math.ceil(lastPromptBytes / REPLAY_CHUNK_BYTES)
+          throw new GeminiWebError(
+            `Prompt size (${lastPromptBytes} bytes, ~${estChunks} chunks) exceeds Gemini Web's replay ceiling (${MAX_AUX_REPLAY_CHUNKS} chunks); ${retryHint}`,
+            CODES.CONTEXT_WINDOW_EXCEEDED,
+            { retryable: false },
+          )
+        }
+        const maskedHead = masked.size === 0 ? head : maskWords(head, masked)
+        const maskedBody = masked.size === 0 ? rawBody : maskWords(rawBody, masked)
+        const chunks = splitReplayChunks(maskedBody)
+        const buildFinalPrompt = (part, total) => {
+          const continued = `[Continued conversation history ${total}/${total}]\n\n${part}`
+          return maskedHead === '' ? continued : `${maskedHead}\n\n${continued}`
+        }
+        // Keep head (system instructions) in the final turn so upstream history
+        // truncation of seed turns never strips it.
+        if (maskedHead !== '' && chunks.length > 0 && !fitsSingleTurn(buildFinalPrompt(chunks[chunks.length - 1], chunks.length))) {
+          const availBytes = Math.min(REPLAY_CHUNK_BYTES - 1, MAX_REPLAY_PROMPT_BYTES - Buffer.byteLength(maskedHead, 'utf8') - 128)
+          const availEscaped = Math.min(REPLAY_CHUNK_ESCAPED_BYTES - 1, MAX_REPLAY_ESCAPED_BYTES - doubleEscapedBytes(maskedHead) - 256)
+          if (availBytes <= 0 || availEscaped <= 0) {
+            throw new GeminiWebError(
+              `Prompt head (${Buffer.byteLength(maskedHead, 'utf8')} bytes) exceeds Gemini Web's safe single-turn limit; ${retryHint}`,
+              CODES.CONTEXT_WINDOW_EXCEEDED,
+              { retryable: false },
+            )
+          }
+          chunks.push(...splitReplayChunks(chunks.pop(), availBytes, availEscaped))
+        }
+        if (chunks.length > MAX_AUX_REPLAY_CHUNKS) {
+          throw new GeminiWebError(
+            `Prompt size (${lastPromptBytes} bytes, ${chunks.length} chunks) exceeds Gemini Web's replay ceiling (${MAX_AUX_REPLAY_CHUNKS} chunks); ${retryHint}`,
             CODES.CONTEXT_WINDOW_EXCEEDED,
             { retryable: false },
           )
@@ -2274,7 +2299,9 @@ export class GeminiWebAdapter {
         }
         await uploadAll()
         turnSignal.throwIfAborted()
-        const finalPrompt = `[Continued conversation history ${chunks.length}/${chunks.length}]\n\n${chunks[chunks.length - 1]}`
+        const finalPrompt = chunks.length > 1
+          ? buildFinalPrompt(chunks[chunks.length - 1], chunks.length)
+          : prompt
         return this.site.streamTurn(session, {
           inner: buildInner(finalPrompt, seedThread, {
             mode,

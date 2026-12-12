@@ -583,7 +583,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("doubleEscapedBytes(%q) = %d, want %d", sample, got, want)
 		}
 		// High-escape payload under MaxReplayPromptBytes still splits when double-escaped exceeds MaxReplayEscapedBytes.
-		denseChunks := splitReplayChunks(strings.Repeat(`"`, 200*1024), ReplayChunkBytes)
+		denseChunks := splitReplayChunks(strings.Repeat(`"`, 200*1024), ReplayChunkBytes, ReplayChunkEscapedBytes)
 		if len(denseChunks) != 2 {
 			t.Fatalf("expected 2 chunks for high-escape payload, got %d", len(denseChunks))
 		}
@@ -596,7 +596,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		// ~704 KiB multi-byte UTF-8 prompt split across paragraph boundaries -> 2 chunks.
 		para := strings.Repeat("测试", 500) + "\n\n"
 		bigPrompt := strings.Repeat(para, 240)
-		chunks := splitReplayChunks(bigPrompt, ReplayChunkBytes)
+		chunks := splitReplayChunks(bigPrompt, ReplayChunkBytes, ReplayChunkEscapedBytes)
 		if len(chunks) != 2 {
 			t.Fatalf("expected 2 chunks, got %d", len(chunks))
 		}
@@ -608,14 +608,18 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 
 		res, err := adapter.Complete(context.Background(), ChatRequest{
 			Model:           "gemini-neon",
+			Purpose:         "compaction",
 			ReasoningEffort: "high",
-			Messages: []ChatMessage{{
-				Role: "user",
-				Content: []any{
-					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,SU1BR0U="}},
-					map[string]any{"type": "text", "text": bigPrompt},
+			Messages: []ChatMessage{
+				{Role: "system", Content: "SYSTEM_SEED_HEAD"},
+				{
+					Role: "user",
+					Content: []any{
+						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,SU1BR0U="}},
+						map[string]any{"type": "text", "text": bigPrompt},
+					},
 				},
-			}},
+			},
 		}, StreamCallbacks{})
 		if err != nil {
 			t.Fatalf("Complete() error = %v", err)
@@ -635,12 +639,15 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		if reqHasImg[0] || !reqHasImg[1] {
 			t.Fatalf("unexpected attachment placement: seed=%v final=%v, want false/true", reqHasImg[0], reqHasImg[1])
 		}
-		if !strings.Contains(reqPrompts[0], `[Part 1/2 of conversation history. Reply with ONLY "OK"`) || !strings.HasPrefix(reqPrompts[1], "[Continued conversation history 2/2]\n\n") {
-			t.Fatalf("unexpected chunk markers")
+		if !strings.Contains(reqPrompts[0], `[Part 1/2 of conversation history. Reply with ONLY "OK"`) || strings.Contains(reqPrompts[0], "SYSTEM_SEED_HEAD") {
+			t.Fatalf("unexpected seed chunk markers or head leaked into seed turn")
+		}
+		if !strings.Contains(reqPrompts[1], "SYSTEM_SEED_HEAD") || !strings.Contains(reqPrompts[1], "[Continued conversation history 2/2]\n\n") {
+			t.Fatalf("final chunk missing head or continuation marker")
 		}
 	})
 
-	t.Run("prompt exceeding MaxReplayChunks fails fast with CONTEXT_WINDOW_EXCEEDED before network calls", func(t *testing.T) {
+	t.Run("non-auxiliary prompt exceeding MaxReplayPromptBytes fails fast with CONTEXT_WINDOW_EXCEEDED before network calls", func(t *testing.T) {
 		var calls atomic.Int32
 		srv := makeServer("ok", &calls)
 		defer srv.Close()
@@ -649,7 +656,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
 		adapter := NewAdapter(client, sessions, "zh-CN")
 
-		overCap := strings.Repeat("x", MaxReplayChunks*ReplayChunkBytes+64*1024)
+		overCap := strings.Repeat("x", MaxReplayPromptBytes+4096)
 		_, err := adapter.Complete(context.Background(), ChatRequest{
 			Model:    "gemini-neon",
 			Messages: []ChatMessage{{Role: "user", Content: overCap}},
@@ -735,7 +742,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
 		adapter := NewAdapter(client, sessions, "zh-CN")
 
-		fiveChunks := strings.Repeat("x", MaxReplayChunks*ReplayChunkBytes+64*1024)
+		fiveChunks := strings.Repeat("x", 4*ReplayChunkBytes+64*1024)
 		res, err := adapter.Complete(context.Background(), ChatRequest{
 			Model:           "gemini-neon",
 			ReasoningEffort: "high",

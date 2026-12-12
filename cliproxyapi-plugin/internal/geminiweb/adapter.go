@@ -39,9 +39,6 @@ const (
 	ReplayChunkBytes        = 600 * 1024
 	ReplayChunkEscapedBytes = 680 * 1024
 
-	// MaxReplayChunks caps chunked thread seeding before failing fast with CONTEXT_WINDOW_EXCEEDED.
-	MaxReplayChunks = 4
-
 	// MaxAuxReplayChunks caps chunked thread seeding for auxiliary calls such as compaction.
 	MaxAuxReplayChunks = 12
 )
@@ -228,6 +225,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 
 		var promptText string
+		var bodyText string
 		var rawAtts []RawAttachment
 		conv, respID := "", ""
 		if activeThread != nil {
@@ -241,45 +239,81 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			}
 			rawAtts = atts
 		} else {
-			replayText, atts := formatFullReplay(head, nonSys)
-			promptText = replayText
+			body, atts := formatFullReplay("", nonSys)
+			bodyText = body
+			switch {
+			case head == "":
+				promptText = bodyText
+			case bodyText == "":
+				promptText = head
+			default:
+				promptText = head + "\n\n" + bodyText
+			}
 			rawAtts = atts
 		}
 
+		maskedHead := head
 		if len(flaggedWords) > 0 {
 			promptText = MaskWords(promptText, flaggedWords)
+			maskedHead = MaskWords(maskedHead, flaggedWords)
+			bodyText = MaskWords(bodyText, flaggedWords)
 		}
 
 		origPromptBytes := len(promptText)
-		maxChunks := MaxReplayChunks
 		retryHint := "compact the conversation and retry"
 		if isAuxiliary {
-			maxChunks = MaxAuxReplayChunks
 			retryHint = "trim or split the compaction input and retry"
 		}
+		fitsSingleTurn := func(s string) bool {
+			return len(s) <= MaxReplayPromptBytes && doubleEscapedBytes(s) <= MaxReplayEscapedBytes
+		}
 		var replayChunks []string
-		if activeThread == nil {
-			if origPromptBytes > maxChunks*ReplayChunkBytes {
+		buildFinalPrompt := func(part string, total int) string {
+			continued := fmt.Sprintf("[Continued conversation history %d/%d]\n\n%s", total, total, part)
+			if maskedHead == "" {
+				return continued
+			}
+			return maskedHead + "\n\n" + continued
+		}
+		if !fitsSingleTurn(promptText) {
+			// Non-auxiliary turns never chunk-seed: Gemini Web truncates oversized
+			// historical seed turns to ~5 KB on the next turn, silently dropping
+			// earlier history and tool/system preambles. Fail fast so callers compact.
+			if activeThread != nil || !isAuxiliary {
+				return nil, &Error{
+					Code:      CodeContextWindowExceeded,
+					Message:   fmt.Sprintf("prompt size (%d bytes, %d escaped bytes) exceeds Gemini Web's safe single-turn limit (%d / %d bytes); %s", origPromptBytes, doubleEscapedBytes(promptText), MaxReplayPromptBytes, MaxReplayEscapedBytes, retryHint),
+					Retryable: false,
+				}
+			}
+			if origPromptBytes > MaxAuxReplayChunks*ReplayChunkBytes {
 				estChunks := (origPromptBytes + ReplayChunkBytes - 1) / ReplayChunkBytes
 				return nil, &Error{
 					Code:      CodeContextWindowExceeded,
-					Message:   fmt.Sprintf("prompt size (%d bytes, ~%d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, estChunks, maxChunks, retryHint),
+					Message:   fmt.Sprintf("prompt size (%d bytes, ~%d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, estChunks, MaxAuxReplayChunks, retryHint),
 					Retryable: false,
 				}
 			}
-			replayChunks = splitReplayChunks(promptText, ReplayChunkBytes)
-			if len(replayChunks) > maxChunks {
+			replayChunks = splitReplayChunks(bodyText, ReplayChunkBytes, ReplayChunkEscapedBytes)
+			if maskedHead != "" && len(replayChunks) > 0 && !fitsSingleTurn(buildFinalPrompt(replayChunks[len(replayChunks)-1], len(replayChunks))) {
+				availBytes := min(ReplayChunkBytes-1, MaxReplayPromptBytes-len(maskedHead)-128)
+				availEscaped := min(ReplayChunkEscapedBytes-1, MaxReplayEscapedBytes-doubleEscapedBytes(maskedHead)-256)
+				if availBytes <= 0 || availEscaped <= 0 {
+					return nil, &Error{
+						Code:      CodeContextWindowExceeded,
+						Message:   fmt.Sprintf("prompt head (%d bytes) exceeds Gemini Web's safe single-turn limit; %s", len(maskedHead), retryHint),
+						Retryable: false,
+					}
+				}
+				tail := replayChunks[len(replayChunks)-1]
+				replayChunks = append(replayChunks[:len(replayChunks)-1], splitReplayChunks(tail, availBytes, availEscaped)...)
+			}
+			if len(replayChunks) > MaxAuxReplayChunks {
 				return nil, &Error{
 					Code:      CodeContextWindowExceeded,
-					Message:   fmt.Sprintf("prompt size (%d bytes, %d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, len(replayChunks), maxChunks, retryHint),
+					Message:   fmt.Sprintf("prompt size (%d bytes, %d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, len(replayChunks), MaxAuxReplayChunks, retryHint),
 					Retryable: false,
 				}
-			}
-		} else if origPromptBytes > MaxReplayPromptBytes || doubleEscapedBytes(promptText) > MaxReplayEscapedBytes {
-			return nil, &Error{
-				Code:      CodeContextWindowExceeded,
-				Message:   fmt.Sprintf("prompt size (%d bytes, %d escaped bytes) exceeds Gemini Web's safe single-turn limit (%d / %d bytes); %s", origPromptBytes, doubleEscapedBytes(promptText), MaxReplayPromptBytes, MaxReplayEscapedBytes, retryHint),
-				Retryable: false,
 			}
 		}
 
@@ -327,7 +361,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				respID = seedRes.Resp
 			}
 			if seedErr == nil {
-				promptText = fmt.Sprintf("[Continued conversation history %d/%d]\n\n%s", totalChunks, totalChunks, replayChunks[totalChunks-1])
+				promptText = buildFinalPrompt(replayChunks[totalChunks-1], totalChunks)
 			}
 		}
 
@@ -1009,16 +1043,19 @@ func doubleEscapedBytes(s string) int {
 	return len(s) + extra
 }
 
-func splitReplayChunks(prompt string, maxBytes int) []string {
+func splitReplayChunks(prompt string, maxBytes, maxEscaped int) []string {
 	if maxBytes <= 0 {
 		maxBytes = ReplayChunkBytes
 	}
-	singleBytes, singleEscaped := maxBytes, maxBytes
-	chunkEscaped := maxBytes
+	if maxEscaped <= 0 {
+		maxEscaped = maxBytes
+	}
+	singleBytes, singleEscaped := maxBytes, maxEscaped
+	chunkEscaped := maxEscaped
 	if maxBytes >= ReplayChunkBytes {
 		singleBytes = MaxReplayPromptBytes
 		singleEscaped = MaxReplayEscapedBytes
-		chunkEscaped = ReplayChunkEscapedBytes
+		chunkEscaped = max(maxEscaped, ReplayChunkEscapedBytes)
 	}
 	fits := func(s string, bLimit, eLimit int) bool {
 		return len(s) <= bLimit && doubleEscapedBytes(s) <= eLimit
