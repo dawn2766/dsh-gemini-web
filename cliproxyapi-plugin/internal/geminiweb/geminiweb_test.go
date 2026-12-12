@@ -668,22 +668,22 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		var reqConvs []string
 		var reqLevels []int
 		var reqPromptLens []int
-		var srvURL string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/auth/login":
-				_, _ = w.Write([]byte(`{"code":1,"data":{"token":"tok"}}`))
-			case "/user/get_car_list":
-				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","isAvailable":true}]}}`))
-			case "/user/enter_car":
-				_, _ = fmt.Fprintf(w, `{"code":1,"data":{"carURL":%q}}`, srvURL)
-			case "/app":
-				_, _ = w.Write([]byte(`"SNlM0e":"at","FdrFJe":"fsid","cfb2h":"bl"`))
-			case "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate":
-				bodyBytes, _ := io.ReadAll(r.Body)
-				vals, _ := url.ParseQuery(string(bodyBytes))
+			case "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "share-session=abc; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","status":1,"usage":{"five_hour":{"remaining_percent":90}}}],"total":1}}`))
+			case "/auth/loginSession":
+				w.Header().Add("Set-Cookie", "car=car-1; Path=/")
+				_, _ = w.Write([]byte(`{"code":1,"data":"/app"}`))
+			case "/app/":
+				_, _ = w.Write([]byte(`<html>"SNlM0e":"at_tok","FdrFJe":"fsid_tok","cfb2h":"bl_tok"</html>`))
+			case rpcPath:
+				_ = r.ParseForm()
 				var outer []any
-				_ = json.Unmarshal([]byte(vals.Get("f.req")), &outer)
+				_ = json.Unmarshal([]byte(r.FormValue("f.req")), &outer)
 				var inner []any
 				if len(outer) > 1 {
 					if s, ok := outer[1].(string); ok {
@@ -729,7 +729,6 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 				http.NotFound(w, r)
 			}
 		}))
-		srvURL = srv.URL
 		defer srv.Close()
 
 		client, _ := NewSiteClient("")
