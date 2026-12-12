@@ -394,7 +394,7 @@ function mayBeEnvelope(text) {
 }
 
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
-const THREADED_TOOLS_REMINDER = 'To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.'
+const THREADED_TOOLS_REMINDER = 'You are in a local session, not a sandbox, and tool calls run on the user\'s machine. To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.'
 
 function requiredParamsOf(tool) {
   const req = tool?.parameters?.required

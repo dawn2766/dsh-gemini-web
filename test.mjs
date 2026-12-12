@@ -4458,7 +4458,7 @@ await check('host environment and markdown link notes inject on non-auxiliary he
       && prompts[0].indexOf('The user is interacting through this client') < prompts[0].indexOf('In Markdown file links,'),
     'host environment and markdown notes follow system prompt at tail of head',
   )
-  assert.ok(prompts[1].startsWith('To call a tool, reply with ONLY'), 'turn 2 keeps compact protocol reminder')
+  assert.ok(prompts[1].startsWith('You are in a local session, not a sandbox, and tool calls run on the user\'s machine. To call a tool, reply with ONLY'), 'turn 2 keeps compact local-session and protocol reminder')
   assert.ok(!prompts[1].includes('cannot see Gemini\'s web UI or Canvas'), 'turn 2 omits host environment note')
   assert.ok(!prompts[1].includes('forward slashes'), 'turn 2 omits forward-slash link rule')
   assert.ok(prompts[2].includes('The user is interacting through this client and cannot see Gemini\'s web UI or Canvas'), 'non-auxiliary turn without tools still gets host environment note')

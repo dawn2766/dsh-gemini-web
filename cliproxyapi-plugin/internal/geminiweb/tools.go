@@ -12,7 +12,7 @@ const (
 	// so tool JSON envelopes and canned apologies never leak as text.
 	HoldBackChars = 40
 
-	ThreadedToolsReminder = `To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.`
+	ThreadedToolsReminder = `You are in a local session, not a sandbox, and tool calls run on the user's machine. To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.`
 
 	HostEnvironmentNote = `You are running inside a local client session, not an isolated sandbox or cloud workspace. Any offered tools execute locally on the user's machine under session permissions, so call them directly for local files, shell tasks, and deliverables. Never claim you are in a sandbox or cloud workspace, or that you cannot access the user's machine or this session's tools. The user is interacting through this client and cannot see Gemini's web UI or Canvas, so never refer to them. Attachments and deliverables go through the client.`
 
