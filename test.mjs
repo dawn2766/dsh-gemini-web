@@ -9,7 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks } from './src/adapter.mjs'
+import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks, splitReplayTail, truncateToLimits } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -2878,17 +2878,20 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with
   assert.ok(bodies.length > 0, 'auxiliary compaction chunk-seeds past single-turn limit')
 })
 
-await check('auxiliary compaction chunk-seeds safely up to MAX_AUX_REPLAY_CHUNKS without polluting threads', async () => {
+await check('auxiliary compaction uses stateless rolling summary + right-aligned tail up to MAX_AUX_REPLAY_CHUNKS', async () => {
   const calls = []
   const site = {
     streamTurn: async (_session, payload, onGrow) => {
       calls.push({ payload, hasOnGrow: typeof onGrow === 'function' })
       const idx = calls.length
       if (idx < 5) {
-        return { text: 'OK', steps: [], conv: 'c-aux', resp: `r-aux-${idx}`, media: [] }
+        const sumText = idx === 3
+          ? `SUMMARY_${idx}_${'S'.repeat(ROLLING_SUMMARY_MAX_BYTES + 4096)}`
+          : `SUMMARY_${idx}_KEY_DECISIONS`
+        return { text: sumText, steps: [], conv: `c-aux-${idx}`, resp: `r-aux-${idx}`, media: [] }
       }
       onGrow?.({ steps: [], text: 'Compacted summary ready for continuation.', media: [] })
-      return { text: 'Compacted summary ready for continuation.', steps: [], conv: 'c-aux', resp: 'r-aux-5', media: [] }
+      return { text: 'Compacted summary ready for continuation.', steps: [], conv: 'c-aux-5', resp: 'r-aux-5', media: [] }
     },
   }
   const adapter = new GeminiWebAdapter({
@@ -2903,7 +2906,7 @@ await check('auxiliary compaction chunk-seeds safely up to MAX_AUX_REPLAY_CHUNKS
     readAccount: async () => ({ language: 'zh-CN' }),
     readImage: async () => undefined,
   })
-  const fiveChunkAux = 'a'.repeat(REPLAY_CHUNK_BYTES * 4 + 4096)
+  const fiveChunkAux = `${'a'.repeat(REPLAY_CHUNK_BYTES * 3 + 4096)}\n\n${'z'.repeat(600 * 1024)}TAIL_END_MARKER`
   const out = []
   for await (const c of adapter.generate({
     model: 'gemini-neon',
@@ -2913,25 +2916,37 @@ await check('auxiliary compaction chunk-seeds safely up to MAX_AUX_REPLAY_CHUNKS
     messages: [{ role: 'user', content: [{ type: 'text', text: fiveChunkAux }] }],
   })) out.push(c)
 
-  assert.equal(calls.length, 5, '5-chunk compaction uses 4 low-level seed turns + 1 final turn')
+  assert.equal(calls.length, 5, '5-chunk compaction uses 4 low-level rolling summary turns + 1 final turn')
   for (let i = 0; i < 4; i++) {
-    assert.equal(calls[i].hasOnGrow, false, `seed turn ${i + 1} does not stream`)
-    assert.equal(calls[i].payload.level, levelOf('low'), `seed turn ${i + 1} uses low thinking level`)
-    assert.ok(Buffer.byteLength(calls[i].payload.inner[0][0], 'utf8') <= MAX_REPLAY_PROMPT_BYTES, `seed turn ${i + 1} stays under cliff`)
-    assert.equal(calls[i].payload.inner[0][0].includes('SYSTEM_COMPACT_HEAD_MARKER'), false, `seed turn ${i + 1} omits head so truncation cannot strip it`)
-    if (i > 0) assert.deepEqual(calls[i].payload.inner[2], ['c-aux', `r-aux-${i}`], `seed turn ${i + 1} chains conv/resp`)
+    const text = calls[i].payload.inner[0][0]
+    assert.equal(calls[i].hasOnGrow, false, `summary turn ${i + 1} does not stream`)
+    assert.equal(calls[i].payload.level, levelOf('low'), `summary turn ${i + 1} uses low thinking level`)
+    assert.equal(calls[i].payload.inner[2], null, `summary turn ${i + 1} is stateless`)
+    assert.ok(Buffer.byteLength(text, 'utf8') <= MAX_REPLAY_PROMPT_BYTES, `summary turn ${i + 1} stays under cliff`)
+    assert.equal(text.includes('SYSTEM_COMPACT_HEAD_MARKER'), false, `summary turn ${i + 1} omits head`)
+    assert.ok(text.includes(`[Conversation excerpt ${i + 1}/4]`), `summary turn ${i + 1} labels excerpt`)
+    if (i > 0) assert.ok(text.includes('[Previous summary]'), `summary turn ${i + 1} includes rolling summary`)
   }
+  const turn4Prompt = calls[3].payload.inner[0][0]
+  const prevStart = turn4Prompt.indexOf('[Previous summary]\n') + '[Previous summary]\n'.length
+  const prevEnd = turn4Prompt.indexOf('\n\n[Conversation excerpt 4/4]')
+  const carriedSummary = turn4Prompt.slice(prevStart, prevEnd)
+  assert.ok(carriedSummary.startsWith('SUMMARY_3_'), 'turn 4 carries turn 3 rolling summary')
+  assert.ok(Buffer.byteLength(carriedSummary, 'utf8') <= ROLLING_SUMMARY_MAX_BYTES, 'rolling summary is truncated to byte cap')
+
   assert.equal(calls[4].hasOnGrow, true, 'final compaction turn streams')
   assert.equal(calls[4].payload.level, levelOf('high'), 'final compaction turn uses requested level')
-  assert.deepEqual(calls[4].payload.inner[2], ['c-aux', 'r-aux-4'], 'final turn continues last seed')
+  assert.equal(calls[4].payload.inner[2], null, 'final turn is stateless')
   assert.ok(calls[4].payload.inner[0][0].includes('SYSTEM_COMPACT_HEAD_MARKER'), 'final turn carries full head')
+  assert.ok(calls[4].payload.inner[0][0].includes('[Earlier conversation summary]\nSUMMARY_4_KEY_DECISIONS'), 'final turn carries rolling summary')
+  assert.ok(calls[4].payload.inner[0][0].includes('[Recent conversation]\n') && calls[4].payload.inner[0][0].includes('TAIL_END_MARKER'), 'final turn preserves right-aligned tail')
   assert.ok(Buffer.byteLength(calls[4].payload.inner[0][0], 'utf8') <= MAX_REPLAY_PROMPT_BYTES, 'final turn with head stays under cliff')
   assert.equal(adapter.threads.size, 0, 'auxiliary compaction never caches into adapter.threads')
   assert.equal(out.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'Compacted summary ready for continuation.')
 
   // Past MAX_AUX_REPLAY_CHUNKS fails fast with 0 network calls.
   const preCalls = calls.length
-  const overAux = 'b'.repeat(REPLAY_CHUNK_BYTES * MAX_AUX_REPLAY_CHUNKS + 4096)
+  const overAux = 'b'.repeat(REPLAY_CHUNK_BYTES * MAX_AUX_REPLAY_CHUNKS + 100 * 1024)
   let caught
   try {
     for await (const _ of adapter.generate({
@@ -4938,6 +4953,46 @@ await check('pruning ephemeral timestamps or developer notices preserves threade
   assert.deepEqual(seenConvs, [undefined, 'c-keep'])
 })
 
+await check('isEphemeralTimestamp matches <system-reminder>-wrapped timestamps without breaking historyDigest or leaking into replay', async () => {
+  const seenConvs = []
+  const seenPrompts = []
+  const site = {
+    streamTurn: async (_s, payload) => {
+      seenConvs.push(payload.inner[2]?.[0])
+      seenPrompts.push(payload.inner[0][0])
+      return { text: 'First reply', steps: [], conv: 'c-keep-wrap', resp: 'r-1', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      current: { base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 },
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }),
+      warm() {},
+      invalidate() { return true },
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const u1 = { role: 'user', content: [{ type: 'text', text: 'hello wrapped ts' }] }
+  const wrappedTs1 = { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nTime sampled while preparing turn 1, step 1: 2026-12-12T22:29:49+08:00[Asia/Shanghai]\n</system-reminder>' }] }
+  const wrappedTs2 = { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nTime sampled while preparing turn 2, step 1: 2026-12-12T22:30:00+08:00[Asia/Shanghai]\n</system-reminder>' }] }
+  for await (const _ of adapter.generate({ sessionId: 'wrap-ts-1', model: 'gemini-neon', messages: [wrappedTs1, u1] })) {}
+  const msgs2 = [
+    u1,
+    { role: 'assistant', content: [{ type: 'text', text: 'First reply' }] },
+    wrappedTs2,
+    { role: 'user', content: [{ type: 'text', text: 'follow up' }] },
+  ]
+  for await (const _ of adapter.generate({ sessionId: 'wrap-ts-1', model: 'gemini-neon', messages: msgs2 })) {}
+  assert.deepEqual(seenConvs, [undefined, 'c-keep-wrap'], 'wrapped ephemeral timestamp does not break thread historyDigest')
+
+  adapter.threads.clear()
+  for await (const _ of adapter.generate({ sessionId: 'wrap-ts-replay', model: 'gemini-neon', messages: [wrappedTs1, u1, { role: 'assistant', content: [{ type: 'text', text: 'First reply' }] }, { role: 'user', content: [{ type: 'text', text: 'replay check' }] }] })) {}
+  assert.ok(!seenPrompts[2].includes('Time sampled while preparing turn 1'), 'wrapped ephemeral timestamp does not leak into replay')
+  assert.ok(seenPrompts[2].includes('hello wrapped ts'), 'real user message survives replay')
+})
+
 await check('fast quota switches use separate budget (up to 12) and do not exhaust slow car switches', async () => {
   let calls = 0
   let carIdx = 1
@@ -5244,9 +5299,24 @@ await check('splitReplayChunks splits on paragraph, line, code-point, and double
   assert.equal(emojiChunks.join(''), emoji)
   assert.ok(emojiChunks.every((c) => Buffer.byteLength(c, 'utf8') <= 18))
   assert.ok(emojiChunks.every((c) => !/[\ud800-\udfff]/.test(c.replace(/[\ud800-\udbff][\udc00-\udfff]/g, ''))), 'no broken surrogate pairs')
+
+  const tailBody = `${'a'.repeat(50)}\n\n${'b'.repeat(40)}\n\n${'c'.repeat(50)}`
+  const { prefix: tPrefix, tail: tTail } = splitReplayTail(tailBody, 100, 100)
+  assert.equal(tPrefix + tTail, tailBody)
+  assert.ok(Buffer.byteLength(tTail, 'utf8') <= 100 && doubleEscapedBytes(tTail) <= 100)
+  assert.ok(tTail.endsWith('c'.repeat(50)), 'tail keeps the verbatim end')
+  assert.ok(tTail.startsWith('c'.repeat(10)) || tTail.startsWith('b'.repeat(10)), 'tail snaps forward to a paragraph boundary')
+
+  const emojiTail = splitReplayTail('😀'.repeat(20), 18, 18)
+  assert.equal(emojiTail.prefix + emojiTail.tail, '😀'.repeat(20))
+  assert.ok(Buffer.byteLength(emojiTail.tail, 'utf8') <= 18)
+  assert.ok(!/[\ud800-\udfff]/.test(emojiTail.tail.replace(/[\ud800-\udbff][\udc00-\udfff]/g, '')), 'splitReplayTail never splits surrogate pairs')
+
+  assert.equal(truncateToLimits('😀'.repeat(10), 18, 18), '😀'.repeat(4))
+  assert.ok(doubleEscapedBytes(truncateToLimits('"'.repeat(50), 50, 40)) <= 40)
 })
 
-await check('auxiliary chunked thread seeding pre-warms large replay with low level, keeps head on final turn, and uploads images once before final chunk', async () => {
+await check('auxiliary rolling compaction summarizes prefix statelessly with low level, keeps head + tail on final turn, and uploads images once before final turn', async () => {
   const calls = []
   let uploads = 0
   const site = {
@@ -5258,10 +5328,10 @@ await check('auxiliary chunked thread seeding pre-warms large replay with low le
       calls.push({ payload, hasOnGrow: typeof onGrow === 'function' })
       const idx = calls.length
       if (idx === 1) {
-        return { text: 'OK', steps: [], conv: 'c-seed', resp: 'r-seed-1', media: [] }
+        return { text: 'Earlier summary of part A.', steps: [], conv: 'c-sum', resp: 'r-sum-1', media: [] }
       }
-      onGrow?.({ steps: [], text: 'Final answer after chunked replay seeding, long enough to stream.', media: [] })
-      return { text: 'Final answer after chunked replay seeding, long enough to stream.', steps: [], conv: 'c-seed', resp: 'r-seed-2', media: [] }
+      onGrow?.({ steps: [], text: 'Final answer after rolling compaction, long enough to stream.', media: [] })
+      return { text: 'Final answer after rolling compaction, long enough to stream.', steps: [], conv: 'c-final', resp: 'r-final-2', media: [] }
     },
   }
   const adapter = new GeminiWebAdapter({
@@ -5276,7 +5346,7 @@ await check('auxiliary chunked thread seeding pre-warms large replay with low le
     readAccount: async () => ({ language: 'zh-CN' }),
     readImage: async () => ({ data: new Uint8Array([1, 2]), mediaType: 'image/png' }),
   })
-  const bigPart = `${'a'.repeat(350 * 1024)}\n\n${'b'.repeat(350 * 1024)}`
+  const bigPart = `${'a'.repeat(350 * 1024)}\n\n${'b'.repeat(350 * 1024)}RECENT_TAIL_END`
   const chunks = []
   for await (const c of adapter.generate({
     model: 'gemini-neon',
@@ -5292,26 +5362,28 @@ await check('auxiliary chunked thread seeding pre-warms large replay with low le
     }],
   })) chunks.push(c)
 
-  assert.equal(calls.length, 2, '2 chunks -> 1 seed turn + 1 final turn')
-  assert.equal(uploads, 1, 'images uploaded once right before final chunk')
-  assert.equal(calls[0].hasOnGrow, false, 'seed turn does not stream to user')
-  assert.equal(calls[0].payload.level, levelOf('low'), 'seed turn uses low thinking level')
-  assert.equal(calls[0].payload.inner[0][3], null, 'seed turn carries no images')
-  assert.ok(calls[0].payload.inner[0][0].includes('[Part 1/2 of conversation history. Reply with ONLY "OK"'))
-  assert.equal(calls[0].payload.inner[0][0].includes('COMPACT_INSTRUCTIONS_HEAD'), false, 'seed turn omits head')
+  assert.equal(calls.length, 2, '2 chunks -> 1 rolling summary turn + 1 final turn')
+  assert.equal(uploads, 1, 'images uploaded once right before final turn')
+  assert.equal(calls[0].hasOnGrow, false, 'summary turn does not stream to user')
+  assert.equal(calls[0].payload.level, levelOf('low'), 'summary turn uses low thinking level')
+  assert.equal(calls[0].payload.inner[2], null, 'summary turn is stateless')
+  assert.equal(calls[0].payload.inner[0][3], null, 'summary turn carries no images')
+  assert.ok(calls[0].payload.inner[0][0].includes('[Conversation excerpt 1/1]'))
+  assert.equal(calls[0].payload.inner[0][0].includes('COMPACT_INSTRUCTIONS_HEAD'), false, 'summary turn omits head')
   assert.equal(calls[1].hasOnGrow, true, 'final turn streams via onGrow')
   assert.equal(calls[1].payload.level, levelOf('high'), 'final turn uses requested thinking level')
-  assert.deepEqual(calls[1].payload.inner[2], ['c-seed', 'r-seed-1'], 'final turn continues seeded thread')
-  assert.ok(calls[1].payload.inner[0][0].startsWith('COMPACT_INSTRUCTIONS_HEAD\n\n[Continued conversation history 2/2]\n\n'))
+  assert.equal(calls[1].payload.inner[2], null, 'final turn is stateless')
+  assert.ok(calls[1].payload.inner[0][0].startsWith('COMPACT_INSTRUCTIONS_HEAD\n\n[Earlier conversation summary]\nEarlier summary of part A.\n\n[Recent conversation]\n'))
+  assert.ok(calls[1].payload.inner[0][0].includes('RECENT_TAIL_END'), 'final turn preserves verbatim tail end')
   assert.ok(Array.isArray(calls[1].payload.inner[0][3]) && calls[1].payload.inner[0][3].length === 1, 'final turn carries uploaded image')
   const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
-  assert.equal(text, 'Final answer after chunked replay seeding, long enough to stream.')
+  assert.equal(text, 'Final answer after rolling compaction, long enough to stream.')
 
-  // Missing conv/resp from seed turn fails fast with non-retryable CONTEXT_WINDOW_EXCEEDED.
-  const badSeedAdapter = new GeminiWebAdapter({
+  // Empty summary text from rolling summary turn fails fast with non-retryable CONTEXT_WINDOW_EXCEEDED.
+  const emptySummaryAdapter = new GeminiWebAdapter({
     site: {
-      uploadImage: async () => { throw new Error('must not upload if seed fails') },
-      streamTurn: async () => ({ text: 'OK', steps: [], conv: undefined, resp: undefined, media: [] }),
+      uploadImage: async () => { throw new Error('must not upload if rolling summary fails') },
+      streamTurn: async () => ({ text: '   ', steps: [], conv: 'c-sum', resp: 'r-sum-1', media: [] }),
     },
     sessions: {
       ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
@@ -5321,7 +5393,7 @@ await check('auxiliary chunked thread seeding pre-warms large replay with low le
     readImage: async () => undefined,
   })
   await assert.rejects(async () => {
-    for await (const _ of badSeedAdapter.generate({
+    for await (const _ of emptySummaryAdapter.generate({
       model: 'gemini-neon',
       purpose: 'compaction',
       messages: [{ role: 'user', content: [{ type: 'text', text: bigPart }] }],

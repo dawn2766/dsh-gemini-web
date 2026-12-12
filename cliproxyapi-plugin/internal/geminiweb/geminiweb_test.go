@@ -485,7 +485,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("chunked thread seeding chains conv/resp and uploads attachments only before final chunk", func(t *testing.T) {
+	t.Run("auxiliary rolling summary is stateless, preserves right-aligned tail, and uploads attachments only before final turn", func(t *testing.T) {
 		var (
 			mu         sync.Mutex
 			events     []string
@@ -554,11 +554,11 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 				reqHasImg = append(reqHasImg, hasImg)
 				mu.Unlock()
 
-				answer := "OK"
-				convOut, respOut := "c_seed1", "r_seed1"
+				answer := "ROLLING_SUMMARY_1"
+				convOut, respOut := "c_sum1", "r_sum1"
 				if callIdx > 0 {
-					answer = "Final seeded answer after receiving all history chunks cleanly."
-					convOut, respOut = "c_seed1", "r_final"
+					answer = "Final compacted answer after rolling summary and verbatim tail."
+					convOut, respOut = "c_final", "r_final"
 				}
 				payload := []any{nil, []any{convOut, respOut}, nil, nil, []any{[]any{"rc_1", []any{answer}}}}
 				innerBytes, _ := json.Marshal(payload)
@@ -595,7 +595,8 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 
 		// ~704 KiB multi-byte UTF-8 prompt split across paragraph boundaries -> 2 chunks.
 		para := strings.Repeat("测试", 500) + "\n\n"
-		bigPrompt := strings.Repeat(para, 240)
+		tailSentinel := "RECENT_TAIL_SENTINEL_XYZ"
+		bigPrompt := strings.Repeat(para, 240) + tailSentinel
 		chunks := splitReplayChunks(bigPrompt, ReplayChunkBytes, ReplayChunkEscapedBytes)
 		if len(chunks) != 2 {
 			t.Fatalf("expected 2 chunks, got %d", len(chunks))
@@ -624,14 +625,14 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Complete() error = %v", err)
 		}
-		if !strings.Contains(res.Content, "Final seeded answer") {
+		if !strings.Contains(res.Content, "Final compacted answer") {
 			t.Fatalf("unexpected final content: %q", res.Content)
 		}
 		if strings.Join(events, ",") != "stream-1,upload,stream-2" {
 			t.Fatalf("unexpected event order: %v, want [stream-1 upload stream-2]", events)
 		}
-		if reqConvs[0] != "" || reqConvs[1] != "c_seed1" {
-			t.Fatalf("unexpected conv chaining: %v", reqConvs)
+		if reqConvs[0] != "" || reqConvs[1] != "" {
+			t.Fatalf("expected stateless empty convs, got %v", reqConvs)
 		}
 		if reqLevels[0] != 1 || reqLevels[1] != 2 {
 			t.Fatalf("unexpected thinking levels: seed=%d final=%d, want 1/2", reqLevels[0], reqLevels[1])
@@ -639,11 +640,14 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		if reqHasImg[0] || !reqHasImg[1] {
 			t.Fatalf("unexpected attachment placement: seed=%v final=%v, want false/true", reqHasImg[0], reqHasImg[1])
 		}
-		if !strings.Contains(reqPrompts[0], `[Part 1/2 of conversation history. Reply with ONLY "OK"`) || strings.Contains(reqPrompts[0], "SYSTEM_SEED_HEAD") {
-			t.Fatalf("unexpected seed chunk markers or head leaked into seed turn")
+		if !strings.Contains(reqPrompts[0], "[Conversation excerpt 1/1]") || strings.Contains(reqPrompts[0], "SYSTEM_SEED_HEAD") {
+			t.Fatalf("unexpected rolling summary prompt or head leaked into summary turn")
 		}
-		if !strings.Contains(reqPrompts[1], "SYSTEM_SEED_HEAD") || !strings.Contains(reqPrompts[1], "[Continued conversation history 2/2]\n\n") {
-			t.Fatalf("final chunk missing head or continuation marker")
+		if !strings.Contains(reqPrompts[1], "SYSTEM_SEED_HEAD") ||
+			!strings.Contains(reqPrompts[1], "[Earlier conversation summary]\nROLLING_SUMMARY_1") ||
+			!strings.Contains(reqPrompts[1], "[Recent conversation]\n") ||
+			!strings.Contains(reqPrompts[1], tailSentinel) {
+			t.Fatalf("final prompt missing head, rolling summary, or verbatim tail")
 		}
 	})
 
@@ -670,11 +674,12 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("auxiliary compaction chunk-seeds up to MaxAuxReplayChunks without caching thread and rejects over cap", func(t *testing.T) {
+	t.Run("auxiliary compaction runs stateless multi-chunk rolling summary up to MaxAuxReplayChunks without caching thread and rejects over cap", func(t *testing.T) {
 		var mu sync.Mutex
 		var reqConvs []string
 		var reqLevels []int
 		var reqPromptLens []int
+		var reqPrompts []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/frontend-api/login":
@@ -697,11 +702,11 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 						_ = json.Unmarshal([]byte(s), &inner)
 					}
 				}
-				promptLen := 0
+				promptStr := ""
 				if len(inner) > 0 {
 					if seg, ok := inner[0].([]any); ok && len(seg) > 0 {
 						if ps, ok := seg[0].(string); ok {
-							promptLen = len(ps)
+							promptStr = ps
 						}
 					}
 				}
@@ -721,10 +726,11 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 				callIdx := len(reqPromptLens)
 				reqConvs = append(reqConvs, convStr)
 				reqLevels = append(reqLevels, levelVal)
-				reqPromptLens = append(reqPromptLens, promptLen)
+				reqPromptLens = append(reqPromptLens, len(promptStr))
+				reqPrompts = append(reqPrompts, promptStr)
 				mu.Unlock()
 
-				answer := "OK"
+				answer := fmt.Sprintf("SUMMARY_%d", callIdx+1)
 				if callIdx == 4 {
 					answer = "Compacted summary from five chunks."
 				}
@@ -742,7 +748,8 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
 		adapter := NewAdapter(client, sessions, "zh-CN")
 
-		fiveChunks := strings.Repeat("x", 4*ReplayChunkBytes+64*1024)
+		tailSentinel := "MULTI_CHUNK_TAIL_END"
+		fiveChunks := strings.Repeat("x", 3*ReplayChunkBytes+700*1024) + tailSentinel
 		res, err := adapter.Complete(context.Background(), ChatRequest{
 			Model:           "gemini-neon",
 			ReasoningEffort: "high",
@@ -761,17 +768,28 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 		for i := 0; i < 4; i++ {
 			if reqLevels[i] != 1 {
-				t.Fatalf("seed %d level = %d, want 1 (low)", i, reqLevels[i])
+				t.Fatalf("summary %d level = %d, want 1 (low)", i, reqLevels[i])
 			}
 			if reqPromptLens[i] > MaxReplayPromptBytes {
-				t.Fatalf("seed %d prompt bytes = %d > %d", i, reqPromptLens[i], MaxReplayPromptBytes)
+				t.Fatalf("summary %d prompt bytes = %d > %d", i, reqPromptLens[i], MaxReplayPromptBytes)
 			}
-			if i > 0 && reqConvs[i] != "c_aux" {
-				t.Fatalf("seed %d conv = %q, want c_aux", i, reqConvs[i])
+			if reqConvs[i] != "" {
+				t.Fatalf("summary %d conv = %q, want empty (stateless)", i, reqConvs[i])
+			}
+			if !strings.Contains(reqPrompts[i], fmt.Sprintf("[Conversation excerpt %d/4]", i+1)) {
+				t.Fatalf("summary %d missing excerpt header", i)
+			}
+			if i > 0 && !strings.Contains(reqPrompts[i], fmt.Sprintf("[Previous summary]\nSUMMARY_%d", i)) {
+				t.Fatalf("summary %d missing previous rolling summary", i)
 			}
 		}
-		if reqLevels[4] != 2 || reqConvs[4] != "c_aux" {
-			t.Fatalf("final chunk level=%d conv=%q, want 2/c_aux", reqLevels[4], reqConvs[4])
+		if reqLevels[4] != 2 || reqConvs[4] != "" {
+			t.Fatalf("final turn level=%d conv=%q, want 2/empty", reqLevels[4], reqConvs[4])
+		}
+		if !strings.Contains(reqPrompts[4], "[Earlier conversation summary]\nSUMMARY_4") ||
+			!strings.Contains(reqPrompts[4], "[Recent conversation]\n") ||
+			!strings.Contains(reqPrompts[4], tailSentinel) {
+			t.Fatalf("final turn missing rolling summary or right-aligned tail")
 		}
 		adapter.mu.Lock()
 		threadCount := len(adapter.threads)
@@ -781,7 +799,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 
 		// Exceeding MaxAuxReplayChunks fails fast with 0 additional network calls.
-		overAux := strings.Repeat("y", MaxAuxReplayChunks*ReplayChunkBytes+64*1024)
+		overAux := strings.Repeat("y", MaxAuxReplayChunks*MaxReplayPromptBytes+64*1024)
 		_, err = adapter.Complete(context.Background(), ChatRequest{
 			Model:    "gemini-neon",
 			Purpose:  "compaction",
@@ -959,6 +977,112 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 		if got := a.matchThread(k1, "car-1", headHash, editedNext); got != nil {
 			t.Fatalf("expected matchThread to reject diverged assistant reply, got %+v", got)
+		}
+	})
+
+	t.Run("truncateToLimits respects UTF-8 rune boundaries and escaped byte cap", func(t *testing.T) {
+		if got := truncateToLimits("abc", 10, 20); got != "abc" {
+			t.Fatalf("unchanged = %q, want abc", got)
+		}
+		if got := truncateToLimits("abc", 0, 10); got != "" {
+			t.Fatalf("zero limit = %q, want empty", got)
+		}
+		cjk := "测试中文字符" // 6 runes * 3 bytes = 18 bytes
+		gotCJK := truncateToLimits(cjk, 10, 100)
+		if !utf8.ValidString(gotCJK) || len(gotCJK) > 10 || gotCJK != "测试中" {
+			t.Fatalf("gotCJK = %q (bytes=%d valid=%v), want 测试中", gotCJK, len(gotCJK), utf8.ValidString(gotCJK))
+		}
+		// Each quote has doubleEscapedBytes == 4.
+		quotes := strings.Repeat(`"`, 10)
+		gotEsc := truncateToLimits(quotes, 100, 13)
+		if gotEsc != `"""` || doubleEscapedBytes(gotEsc) > 13 {
+			t.Fatalf("gotEsc = %q (escaped=%d), want 3 quotes", gotEsc, doubleEscapedBytes(gotEsc))
+		}
+	})
+
+	t.Run("splitReplayTail preserves right-aligned tail, snaps cleanly, and avoids splitting runes", func(t *testing.T) {
+		if p, tail := splitReplayTail("short", 100, 100); p != "" || tail != "short" {
+			t.Fatalf("fits = (%q, %q), want (\"\", \"short\")", p, tail)
+		}
+		// Paragraph snap when boundary is in first half of tail.
+		bodyPara := "aaaa\n\nbbbbbbbbbb\n\ncccccccccc"
+		p, tail := splitReplayTail(bodyPara, 20, 100)
+		if p != "aaaa\n\nbbbbbbbbbb" || tail != "cccccccccc" {
+			t.Fatalf("para snap = (%q, %q), want (%q, %q)", p, tail, "aaaa\n\nbbbbbbbbbb", "cccccccccc")
+		}
+		// Line snap when no paragraph boundary exists in first half of tail.
+		bodyLine := "aaaa\nbbbbbb\ncccccccccc"
+		p2, tail2 := splitReplayTail(bodyLine, 15, 100)
+		if p2 != "aaaa\nbbbbbb" || tail2 != "cccccccccc" {
+			t.Fatalf("line snap = (%q, %q), want (%q, %q)", p2, tail2, "aaaa\nbbbbbb", "cccccccccc")
+		}
+		// Multi-byte UTF-8 without newlines never splits a rune.
+		cjk := strings.Repeat("测", 10) // 30 bytes
+		p3, tail3 := splitReplayTail(cjk, 10, 100)
+		if !utf8.ValidString(p3) || !utf8.ValidString(tail3) || p3+tail3 != cjk || len(tail3) > 10 {
+			t.Fatalf("cjk split = (%q, %q), len(tail)=%d", p3, tail3, len(tail3))
+		}
+		// Escaped byte cap binds before raw byte cap.
+		quotes := strings.Repeat(`"`, 10)
+		p4, tail4 := splitReplayTail(quotes, 100, 12)
+		if p4+tail4 != quotes || tail4 != `"""` || doubleEscapedBytes(tail4) > 12 {
+			t.Fatalf("escaped split = (%q, %q), escaped=%d", p4, tail4, doubleEscapedBytes(tail4))
+		}
+	})
+
+	t.Run("isEphemeralTimestamp and matchThread ignore ephemeral timestamps and developer messages", func(t *testing.T) {
+		tsPlain := ChatMessage{Role: "user", Content: "  time sampled while preparing turn 3: 2026-01-01T00:00:00Z"}
+		tsWrapped := ChatMessage{Role: "user", Content: "<system-reminder>\nTime sampled while preparing turn 4: 2026-01-01T00:00:05Z\n</system-reminder>"}
+		tsWithImg := ChatMessage{
+			Role: "user",
+			Content: []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,SU1BR0U="}},
+				map[string]any{"type": "text", "text": "Time sampled while preparing turn 5"},
+			},
+		}
+		normalUser := ChatMessage{Role: "user", Content: "hello world"}
+		if !isEphemeralTimestamp(tsPlain) || !isEphemeralTimestamp(tsWrapped) {
+			t.Fatal("expected plain and system-reminder-wrapped timestamps to match isEphemeralTimestamp")
+		}
+		if isEphemeralTimestamp(tsWithImg) || isEphemeralTimestamp(normalUser) || isEphemeralTimestamp(ChatMessage{Role: "assistant", Content: "Time sampled while preparing turn 1"}) {
+			t.Fatal("unexpected isEphemeralTimestamp positive")
+		}
+		if !isIgnoredHistoryMessage(ChatMessage{Role: "developer", Content: "internal"}) || !isIgnoredHistoryMessage(tsWrapped) {
+			t.Fatal("expected developer and ephemeral timestamp messages to be ignored in history")
+		}
+
+		a := NewAdapter(nil, nil, "zh-CN")
+		msgs1 := []ChatMessage{{Role: "user", Content: "topic T"}, tsPlain}
+		k := computeThreadKey("bob", msgs1)
+		headHash := hashString("head")
+		a.saveThread(k, "car-1", "c1", "r1", headHash, msgs1, &ChatResult{Content: "reply 1"})
+
+		// Next turn drops the old timestamp and adds a developer notice before the assistant reply.
+		nextMsgs := []ChatMessage{
+			{Role: "user", Content: "topic T"},
+			{Role: "developer", Content: "tool update"},
+			{Role: "assistant", Content: "reply 1"},
+			tsWrapped,
+			{Role: "user", Content: "follow up"},
+		}
+		if got := a.matchThread(k, "car-1", headHash, nextMsgs); got == nil {
+			t.Fatal("expected matchThread to ignore ephemeral timestamps and developer messages")
+		}
+
+		// formatFullReplay skips ignored history messages before freshStart.
+		replayMsgs := []ChatMessage{
+			{Role: "user", Content: "first"},
+			tsPlain,
+			{Role: "developer", Content: "dev-hidden"},
+			{Role: "assistant", Content: "reply 1"},
+			{Role: "user", Content: "second"},
+		}
+		replayText, _ := formatFullReplay("", replayMsgs)
+		if strings.Contains(replayText, "time sampled") || strings.Contains(replayText, "dev-hidden") {
+			t.Fatalf("formatFullReplay leaked ignored history message: %q", replayText)
+		}
+		if !strings.Contains(replayText, "User: first") || !strings.Contains(replayText, "User: second") {
+			t.Fatalf("formatFullReplay missing expected messages: %q", replayText)
 		}
 	})
 

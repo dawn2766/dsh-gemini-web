@@ -35,11 +35,15 @@ const (
 	MaxReplayPromptBytes  = 660 * 1024
 	MaxReplayEscapedBytes = 750 * 1024
 
-	// ReplayChunkBytes and ReplayChunkEscapedBytes cap each seeded chunk.
-	ReplayChunkBytes        = 600 * 1024
-	ReplayChunkEscapedBytes = 680 * 1024
+	// ReplayChunkBytes and ReplayChunkEscapedBytes cap each summarized prefix chunk.
+	ReplayChunkBytes        = 560 * 1024
+	ReplayChunkEscapedBytes = 640 * 1024
 
-	// MaxAuxReplayChunks caps chunked thread seeding for auxiliary calls such as compaction.
+	// RollingSummaryMaxBytes and RollingSummaryMaxEscapedBytes cap the rolling summary.
+	RollingSummaryMaxBytes        = 32 * 1024
+	RollingSummaryMaxEscapedBytes = 40 * 1024
+
+	// MaxAuxReplayChunks caps rolling-summary + tail turns for auxiliary calls such as compaction.
 	MaxAuxReplayChunks = 12
 )
 
@@ -131,7 +135,6 @@ type threadEntry struct {
 	Conv           string
 	Resp           string
 	HeadHash       string
-	MsgCount       int
 	HistoryHash    string
 	LastAssistHash string
 	Turns          int
@@ -267,14 +270,8 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		fitsSingleTurn := func(s string) bool {
 			return len(s) <= MaxReplayPromptBytes && doubleEscapedBytes(s) <= MaxReplayEscapedBytes
 		}
-		var replayChunks []string
-		buildFinalPrompt := func(part string, total int) string {
-			continued := fmt.Sprintf("[Continued conversation history %d/%d]\n\n%s", total, total, part)
-			if maskedHead == "" {
-				return continued
-			}
-			return maskedHead + "\n\n" + continued
-		}
+		var prefixChunks []string
+		var tail string
 		if !fitsSingleTurn(promptText) {
 			// Non-auxiliary turns never chunk-seed: Gemini Web truncates oversized
 			// historical seed turns to ~5 KB on the next turn, silently dropping
@@ -286,32 +283,32 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					Retryable: false,
 				}
 			}
-			if origPromptBytes > MaxAuxReplayChunks*ReplayChunkBytes {
-				estChunks := (origPromptBytes + ReplayChunkBytes - 1) / ReplayChunkBytes
+			if origPromptBytes > MaxAuxReplayChunks*MaxReplayPromptBytes {
+				estChunks := (origPromptBytes + MaxReplayPromptBytes - 1) / MaxReplayPromptBytes
 				return nil, &Error{
 					Code:      CodeContextWindowExceeded,
 					Message:   fmt.Sprintf("prompt size (%d bytes, ~%d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, estChunks, MaxAuxReplayChunks, retryHint),
 					Retryable: false,
 				}
 			}
-			replayChunks = splitReplayChunks(bodyText, ReplayChunkBytes, ReplayChunkEscapedBytes)
-			if maskedHead != "" && len(replayChunks) > 0 && !fitsSingleTurn(buildFinalPrompt(replayChunks[len(replayChunks)-1], len(replayChunks))) {
-				availBytes := min(ReplayChunkBytes-1, MaxReplayPromptBytes-len(maskedHead)-128)
-				availEscaped := min(ReplayChunkEscapedBytes-1, MaxReplayEscapedBytes-doubleEscapedBytes(maskedHead)-256)
-				if availBytes <= 0 || availEscaped <= 0 {
-					return nil, &Error{
-						Code:      CodeContextWindowExceeded,
-						Message:   fmt.Sprintf("prompt head (%d bytes) exceeds Gemini Web's safe single-turn limit; %s", len(maskedHead), retryHint),
-						Retryable: false,
-					}
-				}
-				tail := replayChunks[len(replayChunks)-1]
-				replayChunks = append(replayChunks[:len(replayChunks)-1], splitReplayChunks(tail, availBytes, availEscaped)...)
-			}
-			if len(replayChunks) > MaxAuxReplayChunks {
+			tailMaxBytes := MaxReplayPromptBytes - len(maskedHead) - RollingSummaryMaxBytes - 512
+			tailMaxEscaped := MaxReplayEscapedBytes - doubleEscapedBytes(maskedHead) - RollingSummaryMaxEscapedBytes - 1024
+			if tailMaxBytes <= 0 || tailMaxEscaped <= 0 {
 				return nil, &Error{
 					Code:      CodeContextWindowExceeded,
-					Message:   fmt.Sprintf("prompt size (%d bytes, %d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, len(replayChunks), MaxAuxReplayChunks, retryHint),
+					Message:   fmt.Sprintf("prompt head (%d bytes) exceeds Gemini Web's safe single-turn limit; %s", len(maskedHead), retryHint),
+					Retryable: false,
+				}
+			}
+			var prefix string
+			prefix, tail = splitReplayTail(bodyText, tailMaxBytes, tailMaxEscaped)
+			if prefix != "" {
+				prefixChunks = splitReplayChunks(prefix, ReplayChunkBytes, ReplayChunkEscapedBytes)
+			}
+			if len(prefixChunks)+1 > MaxAuxReplayChunks {
+				return nil, &Error{
+					Code:      CodeContextWindowExceeded,
+					Message:   fmt.Sprintf("prompt size (%d bytes, %d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, len(prefixChunks)+1, MaxAuxReplayChunks, retryHint),
 					Retryable: false,
 				}
 			}
@@ -319,26 +316,25 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 
 		sessCookies := sess.Cookies
 		var seedErr error
-		if len(replayChunks) > 1 {
-			totalChunks := len(replayChunks)
-			for i := 0; i < totalChunks-1; i++ {
-				part := replayChunks[i]
-				var seedPrompt string
+		if len(prefixChunks) > 0 {
+			var rollingSummary string
+			for i, part := range prefixChunks {
+				var sumPrompt string
 				if i == 0 {
-					seedPrompt = part + fmt.Sprintf("\n\n[Part %d/%d of conversation history. Reply with ONLY \"OK\" and nothing else. Do not answer or call tools yet.]", i+1, totalChunks)
+					sumPrompt = fmt.Sprintf("Summarize the following conversation excerpt concisely for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the summary.\n\n[Conversation excerpt 1/%d]\n%s", len(prefixChunks), part)
 				} else {
-					seedPrompt = fmt.Sprintf("[Continued conversation history %d/%d]\n\n%s\n\n[Part %d/%d of conversation history. Reply with ONLY \"OK\" and nothing else. Do not answer or call tools yet.]", i+1, totalChunks, part, i+1, totalChunks)
+					sumPrompt = fmt.Sprintf("Update the running summary with the next conversation excerpt for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the updated summary.\n\n[Previous summary]\n%s\n\n[Conversation excerpt %d/%d]\n%s", rollingSummary, i+1, len(prefixChunks), part)
 				}
-				seedRes, serr := a.Client.StreamGenerate(ctx, StreamGenerateRequest{
+				sumRes, serr := a.Client.StreamGenerate(ctx, StreamGenerateRequest{
 					Base:        sess.Base,
 					Cookies:     sessCookies,
 					Tokens:      sess.Tokens,
-					Prompt:      seedPrompt,
+					Prompt:      sumPrompt,
 					Model:       model,
 					Level:       "low",
 					Language:    a.Language,
-					Conv:        conv,
-					Resp:        respID,
+					Conv:        "",
+					Resp:        "",
 					Attachments: nil,
 					OnGrow:      nil,
 				})
@@ -346,22 +342,34 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					seedErr = serr
 					break
 				}
-				if len(seedRes.Cookies) > 0 {
-					sessCookies = seedRes.Cookies
+				if len(sumRes.Cookies) > 0 {
+					sessCookies = sumRes.Cookies
 					a.Sessions.UpdateCookies(sess.CarID, sessCookies)
 				}
-				if seedRes.Conv == "" || seedRes.Resp == "" {
+				summaryText := strings.TrimSpace(sumRes.Text)
+				if summaryText == "" {
 					return nil, &Error{
 						Code:      CodeContextWindowExceeded,
-						Message:   fmt.Sprintf("chunked replay seeding part %d/%d returned empty thread identifiers", i+1, totalChunks),
+						Message:   fmt.Sprintf("rolling summarization part %d/%d returned empty summary", i+1, len(prefixChunks)),
 						Retryable: false,
 					}
 				}
-				conv = seedRes.Conv
-				respID = seedRes.Resp
+				rollingSummary = truncateToLimits(summaryText, RollingSummaryMaxBytes, RollingSummaryMaxEscapedBytes)
 			}
 			if seedErr == nil {
-				promptText = buildFinalPrompt(replayChunks[totalChunks-1], totalChunks)
+				var finalParts []string
+				if maskedHead != "" {
+					finalParts = append(finalParts, maskedHead)
+				}
+				if rollingSummary != "" {
+					finalParts = append(finalParts, "[Earlier conversation summary]\n"+rollingSummary)
+				}
+				if tail != "" {
+					finalParts = append(finalParts, "[Recent conversation]\n"+tail)
+				}
+				promptText = strings.Join(finalParts, "\n\n")
+				conv = ""
+				respID = ""
 			}
 		}
 
@@ -688,7 +696,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				forceReplay = true
 				continue
 			}
-			largeReplay := activeThread == nil && (len(replayChunks) > 1 || origPromptBytes >= LargeReplayApologyBytes)
+			largeReplay := activeThread == nil && (len(prefixChunks) > 0 || origPromptBytes >= LargeReplayApologyBytes)
 			cannedErr := func() error {
 				if largeReplay {
 					return &Error{
@@ -893,6 +901,26 @@ func isDirectUserMessage(m ChatMessage) bool {
 	return true
 }
 
+func isEphemeralTimestamp(m ChatMessage) bool {
+	if strings.ToLower(strings.TrimSpace(m.Role)) != "user" {
+		return false
+	}
+	text, attCount := extractTextAndAttachmentCount(m.Content)
+	if attCount > 0 {
+		return false
+	}
+	trimmed := strings.TrimLeft(text, " \t\r\n")
+	if strings.HasPrefix(trimmed, "<system-reminder>") {
+		trimmed = strings.TrimLeft(trimmed[len("<system-reminder>"):], " \t\r\n")
+	}
+	return strings.HasPrefix(strings.ToLower(trimmed), "time sampled while preparing turn ")
+}
+
+func isIgnoredHistoryMessage(m ChatMessage) bool {
+	role := strings.ToLower(strings.TrimSpace(m.Role))
+	return role == "system" || role == "developer" || isEphemeralTimestamp(m)
+}
+
 func latestDirectUserText(msgs []ChatMessage) string {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if !isDirectUserMessage(msgs[i]) {
@@ -1043,6 +1071,73 @@ func doubleEscapedBytes(s string) int {
 	return len(s) + extra
 }
 
+// truncateToLimits truncates s from the end to fit both raw UTF-8 byte and
+// double-escaped byte limits without splitting a UTF-8 rune.
+func truncateToLimits(s string, maxBytes, maxEscaped int) string {
+	if maxBytes <= 0 || maxEscaped <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= maxBytes && doubleEscapedBytes(s) <= maxEscaped {
+		return s
+	}
+	lo, hi := 0, min(len(s), maxBytes)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if doubleEscapedBytes(s[:mid]) <= maxEscaped {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	cut := lo
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// splitReplayTail performs a right-aligned split where tail is the largest
+// suffix of body fitting (maxBytes, maxEscaped), snapping the cut forward to a
+// paragraph or line boundary when that keeps at least half of the tail.
+func splitReplayTail(body string, maxBytes, maxEscaped int) (string, string) {
+	if body == "" || maxBytes <= 0 || maxEscaped <= 0 {
+		return body, ""
+	}
+	if len(body) <= maxBytes && doubleEscapedBytes(body) <= maxEscaped {
+		return "", body
+	}
+	minStart := len(body) - maxBytes
+	if minStart < 0 {
+		minStart = 0
+	}
+	lo, hi := minStart, len(body)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if doubleEscapedBytes(body[mid:]) <= maxEscaped {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	start := lo
+	for start < len(body) && !utf8.RuneStart(body[start]) {
+		start++
+	}
+	if start >= len(body) {
+		return body, ""
+	}
+	tailLen := len(body) - start
+	maxSnap := tailLen / 2
+	window := body[start : start+maxSnap]
+	if idx := strings.Index(window, "\n\n"); idx >= 0 {
+		return body[:start+idx], body[start+idx+2:]
+	}
+	if idx := strings.IndexByte(window, '\n'); idx >= 0 {
+		return body[:start+idx], body[start+idx+1:]
+	}
+	return body[:start], body[start:]
+}
+
 func splitReplayChunks(prompt string, maxBytes, maxEscaped int) []string {
 	if maxBytes <= 0 {
 		maxBytes = ReplayChunkBytes
@@ -1050,23 +1145,16 @@ func splitReplayChunks(prompt string, maxBytes, maxEscaped int) []string {
 	if maxEscaped <= 0 {
 		maxEscaped = maxBytes
 	}
-	singleBytes, singleEscaped := maxBytes, maxEscaped
-	chunkEscaped := maxEscaped
-	if maxBytes >= ReplayChunkBytes {
-		singleBytes = MaxReplayPromptBytes
-		singleEscaped = MaxReplayEscapedBytes
-		chunkEscaped = max(maxEscaped, ReplayChunkEscapedBytes)
-	}
 	fits := func(s string, bLimit, eLimit int) bool {
 		return len(s) <= bLimit && doubleEscapedBytes(s) <= eLimit
 	}
-	if fits(prompt, singleBytes, singleEscaped) {
+	if fits(prompt, maxBytes, maxEscaped) {
 		return []string{prompt}
 	}
 	var chunks []string
 	rem := prompt
 	for len(rem) > 0 {
-		if fits(rem, maxBytes, chunkEscaped) {
+		if fits(rem, maxBytes, maxEscaped) {
 			chunks = append(chunks, rem)
 			break
 		}
@@ -1076,7 +1164,7 @@ func splitReplayChunks(prompt string, maxBytes, maxEscaped int) []string {
 		}
 		for lo < hi {
 			mid := (lo + hi + 1) / 2
-			if fits(rem[:mid], maxBytes, chunkEscaped) {
+			if fits(rem[:mid], maxBytes, maxEscaped) {
 				lo = mid
 			} else {
 				hi = mid - 1
@@ -1142,6 +1230,9 @@ func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment)
 		lines := make([]string, 0, len(msgs))
 		msgAtts := make([][]RawAttachment, len(msgs))
 		for i, m := range msgs {
+			if i < freshStart && isIgnoredHistoryMessage(m) {
+				continue
+			}
 			line, a := formatMessageLine(m)
 			msgAtts[i] = a
 			if line != "" {
@@ -1244,7 +1335,14 @@ func computeThreadKey(user string, msgs []ChatMessage) string {
 }
 
 func hashMessages(msgs []ChatMessage) string {
-	raw, _ := json.Marshal(msgs)
+	filtered := make([]ChatMessage, 0, len(msgs))
+	for _, m := range msgs {
+		if isIgnoredHistoryMessage(m) {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	raw, _ := json.Marshal(filtered)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])[:32]
 }
@@ -1273,10 +1371,6 @@ func (a *Adapter) matchThread(key, carID, headHash string, msgs []ChatMessage) *
 		delete(a.threads, key)
 		return nil
 	}
-	if len(msgs) <= entry.MsgCount {
-		delete(a.threads, key)
-		return nil
-	}
 	// Verify prior history prefix and last assistant message match the saved thread.
 	lastAssist := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -1285,7 +1379,7 @@ func (a *Adapter) matchThread(key, carID, headHash string, msgs []ChatMessage) *
 			break
 		}
 	}
-	if lastAssist < 0 || lastAssist != entry.MsgCount {
+	if lastAssist < 0 {
 		delete(a.threads, key)
 		return nil
 	}
@@ -1314,7 +1408,6 @@ func (a *Adapter) saveThread(key, carID, conv, respID, headHash string, msgs []C
 		Conv:           conv,
 		Resp:           respID,
 		HeadHash:       headHash,
-		MsgCount:       len(msgs),
 		HistoryHash:    hashMessages(msgs),
 		LastAssistHash: hashAssistantMessage(assistMsg),
 		Turns:          turns,

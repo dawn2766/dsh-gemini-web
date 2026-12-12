@@ -82,9 +82,13 @@ export const LARGE_REPLAY_APOLOGY_BYTES = 300 * 1024
 export const MAX_REPLAY_PROMPT_BYTES = 660 * 1024
 export const MAX_REPLAY_ESCAPED_BYTES = 750 * 1024
 
-/** Per-chunk raw UTF-8 and double-escaped ceilings during chunked thread seeding. */
-export const REPLAY_CHUNK_BYTES = 600 * 1024
-export const REPLAY_CHUNK_ESCAPED_BYTES = 680 * 1024
+/** Per-chunk raw UTF-8 and double-escaped ceilings during rolling compaction summarization. */
+export const REPLAY_CHUNK_BYTES = 560 * 1024
+export const REPLAY_CHUNK_ESCAPED_BYTES = 640 * 1024
+
+/** Caps for the rolling summary carried between intermediate turns and into the final turn. */
+export const ROLLING_SUMMARY_MAX_BYTES = 32 * 1024
+export const ROLLING_SUMMARY_MAX_ESCAPED_BYTES = 40 * 1024
 
 /** Higher seeding cap for auxiliary calls such as compaction (~7.0 MiB raw). */
 export const MAX_AUX_REPLAY_CHUNKS = 12
@@ -107,6 +111,64 @@ export function doubleEscapedBytes(text) {
 }
 
 /**
+ * Truncate `text` from the end so it fits both UTF-8 byte and double-escaped
+ * byte limits without splitting a UTF-16 surrogate pair.
+ */
+export function truncateToLimits(text, maxBytes, maxEscaped) {
+  if (maxBytes <= 0 || maxEscaped <= 0 || text.length === 0) return ''
+  const fits = (s) => Buffer.byteLength(s, 'utf8') <= maxBytes && doubleEscapedBytes(s) <= maxEscaped
+  if (fits(text)) return text
+  let lo = 0
+  let hi = Math.min(text.length, maxBytes)
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (fits(text.slice(0, mid))) lo = mid
+    else hi = mid - 1
+  }
+  let end = lo
+  if (end > 0 && end < text.length) {
+    const prev = text.charCodeAt(end - 1)
+    const next = text.charCodeAt(end)
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--
+  }
+  return text.slice(0, end)
+}
+
+/**
+ * Right-aligned split returning `{ prefix, tail }` where `tail` is the largest
+ * suffix of `body` fitting `(maxBytes, maxEscaped)`, snapping the cut forward
+ * to a paragraph (`\n\n`) or line (`\n`) boundary when that keeps at least half
+ * of the tail, and never splitting UTF-16 surrogate pairs.
+ */
+export function splitReplayTail(body, maxBytes, maxEscaped) {
+  const fits = (s) => Buffer.byteLength(s, 'utf8') <= maxBytes && doubleEscapedBytes(s) <= maxEscaped
+  if (fits(body)) return { prefix: '', tail: body }
+  if (maxBytes <= 0 || maxEscaped <= 0) return { prefix: body, tail: '' }
+  let lo = Math.max(0, body.length - maxBytes)
+  let hi = body.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (fits(body.slice(mid))) hi = mid
+    else lo = mid + 1
+  }
+  let start = lo
+  if (start > 0 && start < body.length) {
+    const prev = body.charCodeAt(start - 1)
+    const curr = body.charCodeAt(start)
+    if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) start++
+  }
+  const maxSnap = start + Math.floor((body.length - start) / 2)
+  const para = body.indexOf('\n\n', start)
+  if (para >= 0 && para + 2 <= maxSnap) {
+    start = para + 2
+  } else {
+    const nl = body.indexOf('\n', start)
+    if (nl >= 0 && nl + 1 <= maxSnap) start = nl + 1
+  }
+  return { prefix: body.slice(0, start), tail: body.slice(start) }
+}
+
+/**
  * Split an oversized unthreaded replay prompt into ordered chunks that each stay
  * within both raw UTF-8 and double-JSON-escaped byte limits, preferring paragraph
  * (`\n\n`), line (`\n`), and Unicode code-point boundaries.
@@ -116,10 +178,8 @@ export function doubleEscapedBytes(text) {
  * @returns {string[]} one or more non-empty chunks.
  */
 export function splitReplayChunks(prompt, maxBytes = REPLAY_CHUNK_BYTES, maxEscaped = maxBytes >= REPLAY_CHUNK_BYTES ? REPLAY_CHUNK_ESCAPED_BYTES : maxBytes) {
-  const singleBytes = maxBytes >= REPLAY_CHUNK_BYTES ? MAX_REPLAY_PROMPT_BYTES : maxBytes
-  const singleEscaped = maxBytes >= REPLAY_CHUNK_BYTES ? MAX_REPLAY_ESCAPED_BYTES : maxEscaped
   const fits = (s, bLimit, eLimit) => Buffer.byteLength(s, 'utf8') <= bLimit && doubleEscapedBytes(s) <= eLimit
-  if (fits(prompt, singleBytes, singleEscaped)) return [prompt]
+  if (fits(prompt, maxBytes, maxEscaped)) return [prompt]
   const chunks = []
   let offset = 0
   while (offset < prompt.length) {
@@ -542,7 +602,8 @@ function freshOf(messages) {
 /** Whether a user message is an injected step timestamp rather than dialogue. */
 function isEphemeralTimestamp(message) {
   if (message?.role !== 'user' || imageCountOf(message) > 0) return false
-  return /^Time sampled while preparing turn \d+/i.test(textOf(message).trimStart())
+  const body = textOf(message).trimStart().replace(/^<system-reminder>\s*/i, '')
+  return /^Time sampled while preparing turn \d+/i.test(body)
 }
 
 /** Whether a user message is a harness `<system-reminder>` wrapper. */
@@ -2239,7 +2300,7 @@ export class GeminiWebAdapter {
             { retryable: false },
           )
         }
-        if (lastPromptBytes > MAX_AUX_REPLAY_CHUNKS * REPLAY_CHUNK_BYTES) {
+        if (lastPromptBytes > MAX_AUX_REPLAY_CHUNKS * MAX_REPLAY_PROMPT_BYTES) {
           const estChunks = Math.ceil(lastPromptBytes / REPLAY_CHUNK_BYTES)
           throw new GeminiWebError(
             `Prompt size (${lastPromptBytes} bytes, ~${estChunks} chunks) exceeds Gemini Web's replay ceiling (${MAX_AUX_REPLAY_CHUNKS} chunks); ${retryHint}`,
@@ -2249,61 +2310,56 @@ export class GeminiWebAdapter {
         }
         const maskedHead = masked.size === 0 ? head : maskWords(head, masked)
         const maskedBody = masked.size === 0 ? rawBody : maskWords(rawBody, masked)
-        const chunks = splitReplayChunks(maskedBody)
-        const buildFinalPrompt = (part, total) => {
-          const continued = `[Continued conversation history ${total}/${total}]\n\n${part}`
-          return maskedHead === '' ? continued : `${maskedHead}\n\n${continued}`
-        }
-        // Keep head (system instructions) in the final turn so upstream history
-        // truncation of seed turns never strips it.
-        if (maskedHead !== '' && chunks.length > 0 && !fitsSingleTurn(buildFinalPrompt(chunks[chunks.length - 1], chunks.length))) {
-          const availBytes = Math.min(REPLAY_CHUNK_BYTES - 1, MAX_REPLAY_PROMPT_BYTES - Buffer.byteLength(maskedHead, 'utf8') - 128)
-          const availEscaped = Math.min(REPLAY_CHUNK_ESCAPED_BYTES - 1, MAX_REPLAY_ESCAPED_BYTES - doubleEscapedBytes(maskedHead) - 256)
-          if (availBytes <= 0 || availEscaped <= 0) {
-            throw new GeminiWebError(
-              `Prompt head (${Buffer.byteLength(maskedHead, 'utf8')} bytes) exceeds Gemini Web's safe single-turn limit; ${retryHint}`,
-              CODES.CONTEXT_WINDOW_EXCEEDED,
-              { retryable: false },
-            )
-          }
-          chunks.push(...splitReplayChunks(chunks.pop(), availBytes, availEscaped))
-        }
-        if (chunks.length > MAX_AUX_REPLAY_CHUNKS) {
+        const tailMaxBytes = MAX_REPLAY_PROMPT_BYTES - Buffer.byteLength(maskedHead, 'utf8') - ROLLING_SUMMARY_MAX_BYTES - 512
+        const tailMaxEscaped = MAX_REPLAY_ESCAPED_BYTES - doubleEscapedBytes(maskedHead) - ROLLING_SUMMARY_MAX_ESCAPED_BYTES - 1024
+        if (tailMaxBytes <= 0 || tailMaxEscaped <= 0) {
           throw new GeminiWebError(
-            `Prompt size (${lastPromptBytes} bytes, ${chunks.length} chunks) exceeds Gemini Web's replay ceiling (${MAX_AUX_REPLAY_CHUNKS} chunks); ${retryHint}`,
+            `Prompt head (${Buffer.byteLength(maskedHead, 'utf8')} bytes) exceeds Gemini Web's safe single-turn limit; ${retryHint}`,
             CODES.CONTEXT_WINDOW_EXCEEDED,
             { retryable: false },
           )
         }
-        const seedLevel = levelOf('low')
-        let seedThread
-        for (let i = 0; i < chunks.length - 1; i++) {
-          const prefix = i === 0 ? '' : `[Continued conversation history ${i + 1}/${chunks.length}]\n\n`
-          const seedPrompt = `${prefix}${chunks[i]}\n\n[Part ${i + 1}/${chunks.length} of conversation history. Reply with ONLY "OK" and nothing else. Do not answer or call tools yet.]`
-          const seedTurn = await this.site.streamTurn(session, {
-            inner: buildInner(seedPrompt, seedThread, { mode, level: seedLevel, language }),
+        const { prefix, tail } = splitReplayTail(maskedBody, tailMaxBytes, tailMaxEscaped)
+        const prefixChunks = prefix === '' ? [] : splitReplayChunks(prefix, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES)
+        if (prefixChunks.length + 1 > MAX_AUX_REPLAY_CHUNKS) {
+          throw new GeminiWebError(
+            `Prompt size (${lastPromptBytes} bytes, ${prefixChunks.length + 1} chunks) exceeds Gemini Web's replay ceiling (${MAX_AUX_REPLAY_CHUNKS} chunks); ${retryHint}`,
+            CODES.CONTEXT_WINDOW_EXCEEDED,
+            { retryable: false },
+          )
+        }
+        const sumLevel = levelOf('low')
+        let rollingSummary = ''
+        for (let i = 0; i < prefixChunks.length; i++) {
+          const sumPrompt = i === 0
+            ? `Summarize the following conversation excerpt concisely for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the summary.\n\n[Conversation excerpt 1/${prefixChunks.length}]\n${prefixChunks[i]}`
+            : `Update the running summary with the next conversation excerpt for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the updated summary.\n\n[Previous summary]\n${rollingSummary}\n\n[Conversation excerpt ${i + 1}/${prefixChunks.length}]\n${prefixChunks[i]}`
+          const sumTurn = await this.site.streamTurn(session, {
+            inner: buildInner(sumPrompt, undefined, { mode, level: sumLevel, language }),
             mode,
-            level: seedLevel,
+            level: sumLevel,
             language,
           }, undefined, turnSignal)
           turnSignal.throwIfAborted()
-          if (seedTurn.conv && seedTurn.resp) {
-            seedThread = { conv: seedTurn.conv, resp: seedTurn.resp }
-          } else {
+          const summaryText = (sumTurn.text ?? '').trim()
+          if (summaryText === '') {
             throw new GeminiWebError(
-              `Chunked replay seeding (${i + 1}/${chunks.length}) returned no upstream thread ids; ${retryHint}`,
+              `Rolling compaction summary (${i + 1}/${prefixChunks.length}) returned empty text; ${retryHint}`,
               CODES.CONTEXT_WINDOW_EXCEEDED,
               { retryable: false },
             )
           }
+          rollingSummary = truncateToLimits(summaryText, ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES)
         }
         await uploadAll()
         turnSignal.throwIfAborted()
-        const finalPrompt = chunks.length > 1
-          ? buildFinalPrompt(chunks[chunks.length - 1], chunks.length)
-          : prompt
+        const finalParts = []
+        if (maskedHead !== '') finalParts.push(maskedHead)
+        if (rollingSummary !== '') finalParts.push(`[Earlier conversation summary]\n${rollingSummary}`)
+        if (tail !== '') finalParts.push(`[Recent conversation]\n${tail}`)
+        const finalPrompt = finalParts.join('\n\n')
         return this.site.streamTurn(session, {
-          inner: buildInner(finalPrompt, seedThread, {
+          inner: buildInner(finalPrompt, undefined, {
             mode,
             level,
             language,
