@@ -73,34 +73,58 @@ const APOLOGY_RETRIES = 1
 export const LARGE_REPLAY_APOLOGY_BYTES = 300 * 1024
 
 /**
- * Single-turn prompt byte/char ceiling safely below Gemini Web's ~725–751 KiB /
- * 686K–746K char drop-off cliff. Unthreaded replays above this ceiling are seeded
- * across sequential chunks on a fresh upstream thread.
+ * Single-turn prompt ceilings safely below Gemini Web's silent drop-off cliff
+ * (~725–751 KiB UTF-8 / ~686K–746K chars / ~785–854 KiB f.req JSON).
+ * Since UTF-8 byte length is always >= UTF-16 length and rune count, capping raw
+ * UTF-8 bytes bounds char count automatically while capping double-JSON-escaped
+ * bytes guards high-escape code/JSON payloads.
  */
-export const MAX_REPLAY_PROMPT_BYTES = 600 * 1024
+export const MAX_REPLAY_PROMPT_BYTES = 660 * 1024
+export const MAX_REPLAY_ESCAPED_BYTES = 750 * 1024
 
-/** Per-chunk UTF-8 byte and char ceiling when seeding a large replay across turns. */
-export const REPLAY_CHUNK_BYTES = 480 * 1024
+/** Per-chunk raw UTF-8 and double-escaped ceilings during chunked thread seeding. */
+export const REPLAY_CHUNK_BYTES = 600 * 1024
+export const REPLAY_CHUNK_ESCAPED_BYTES = 680 * 1024
 
-/** Maximum replay chunks for non-auxiliary turns (~1.9 MiB / ~450K tokens). */
+/** Maximum replay chunks for non-auxiliary turns (~2.4 MiB / ~550K–600K tokens). */
 export const MAX_REPLAY_CHUNKS = 4
 
 /**
+ * Exact UTF-8 byte length of `text` after the two `JSON.stringify` passes that
+ * wrap `inner[0][0]` into `f.req`, computed in one O(n) pass with no allocation.
+ * @param {string} text - raw prompt slice.
+ * @returns {number} double-JSON-escaped UTF-8 byte length.
+ */
+export function doubleEscapedBytes(text) {
+  let extra = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c === 0x5c || c === 0x22) extra += 3
+    else if (c === 0x0a || c === 0x0d || c === 0x09 || c === 0x08 || c === 0x0c) extra += 2
+    else if (c < 0x20) extra += 6
+  }
+  return Buffer.byteLength(text, 'utf8') + extra
+}
+
+/**
  * Split an oversized unthreaded replay prompt into ordered chunks that each stay
- * within both UTF-8 byte and UTF-16 char limits, preferring paragraph (`\n\n`),
- * line (`\n`), and Unicode code-point boundaries.
+ * within both raw UTF-8 and double-JSON-escaped byte limits, preferring paragraph
+ * (`\n\n`), line (`\n`), and Unicode code-point boundaries.
  * @param {string} prompt - full replay prompt.
- * @param {number} [maxBytes] - per-chunk UTF-8 byte & char ceiling.
+ * @param {number} [maxBytes] - per-chunk raw UTF-8 byte ceiling.
+ * @param {number} [maxEscaped] - per-chunk double-JSON-escaped byte ceiling.
  * @returns {string[]} one or more non-empty chunks.
  */
-export function splitReplayChunks(prompt, maxBytes = REPLAY_CHUNK_BYTES) {
-  const singleLimit = maxBytes >= REPLAY_CHUNK_BYTES ? MAX_REPLAY_PROMPT_BYTES : maxBytes
-  if (Buffer.byteLength(prompt, 'utf8') <= singleLimit && prompt.length <= singleLimit) return [prompt]
+export function splitReplayChunks(prompt, maxBytes = REPLAY_CHUNK_BYTES, maxEscaped = maxBytes >= REPLAY_CHUNK_BYTES ? REPLAY_CHUNK_ESCAPED_BYTES : maxBytes) {
+  const singleBytes = maxBytes >= REPLAY_CHUNK_BYTES ? MAX_REPLAY_PROMPT_BYTES : maxBytes
+  const singleEscaped = maxBytes >= REPLAY_CHUNK_BYTES ? MAX_REPLAY_ESCAPED_BYTES : maxEscaped
+  const fits = (s, bLimit, eLimit) => Buffer.byteLength(s, 'utf8') <= bLimit && doubleEscapedBytes(s) <= eLimit
+  if (fits(prompt, singleBytes, singleEscaped)) return [prompt]
   const chunks = []
   let offset = 0
   while (offset < prompt.length) {
     const rest = prompt.slice(offset)
-    if (Buffer.byteLength(rest, 'utf8') <= maxBytes && rest.length <= maxBytes) {
+    if (fits(rest, maxBytes, maxEscaped)) {
       chunks.push(rest)
       break
     }
@@ -108,8 +132,7 @@ export function splitReplayChunks(prompt, maxBytes = REPLAY_CHUNK_BYTES) {
     let hi = Math.min(prompt.length, offset + maxBytes)
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1
-      const slice = prompt.slice(offset, mid)
-      if (Buffer.byteLength(slice, 'utf8') <= maxBytes && slice.length <= maxBytes) lo = mid
+      if (fits(prompt.slice(offset, mid), maxBytes, maxEscaped)) lo = mid
       else hi = mid - 1
     }
     let end = lo
@@ -1449,11 +1472,9 @@ function reconcileRewrittenTail(emitted, candidate) {
 /** Latest direct human user message text (ignoring system/assistant/tool history, reminders, and subagent notices). */
 function latestDirectUserText(messages) {
   for (let i = (messages?.length ?? 0) - 1; i >= 0; i--) {
-    const message = messages[i]
-    if (message?.role !== 'user' || isSystemReminder(message) || isEphemeralTimestamp(message)) continue
-    const text = textOf(message).trimStart()
-    if (text.length === 0 || /^Background subagent\b/i.test(text)) continue
-    return text
+    if (!isDirectUserMessage(messages[i])) continue
+    const text = textOf(messages[i]).trimStart()
+    if (text.length > 0) return text
   }
   return ''
 }
@@ -2189,6 +2210,13 @@ export class GeminiWebAdapter {
       }
       const prompt = masked.size === 0 ? raw : maskWords(raw, masked)
       lastPromptBytes = Buffer.byteLength(prompt, 'utf8')
+      if (threaded && !isAuxiliary && (lastPromptBytes > MAX_REPLAY_PROMPT_BYTES || doubleEscapedBytes(prompt) > MAX_REPLAY_ESCAPED_BYTES)) {
+        throw new GeminiWebError(
+          `Prompt size (${lastPromptBytes} bytes) exceeds Gemini Web's safe single-turn limit (${MAX_REPLAY_PROMPT_BYTES} bytes / ${MAX_REPLAY_ESCAPED_BYTES} escaped bytes); compact the conversation and retry.`,
+          CODES.CONTEXT_WINDOW_EXCEEDED,
+          { retryable: false },
+        )
+      }
       const chunks = !threaded && !isAuxiliary ? splitReplayChunks(prompt) : [prompt]
       if (chunks.length > 1) {
         if (chunks.length > MAX_REPLAY_CHUNKS) {
@@ -2212,7 +2240,7 @@ export class GeminiWebAdapter {
           turnSignal.throwIfAborted()
           if (seedTurn.conv && seedTurn.resp) {
             seedThread = { conv: seedTurn.conv, resp: seedTurn.resp }
-          } else if (!isAuxiliary) {
+          } else {
             throw new GeminiWebError(
               `Chunked replay seeding (${i + 1}/${chunks.length}) returned no upstream thread ids; compact the conversation and retry.`,
               CODES.CONTEXT_WINDOW_EXCEEDED,

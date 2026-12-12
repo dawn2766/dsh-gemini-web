@@ -575,16 +575,34 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
 		adapter := NewAdapter(client, sessions, "zh-CN")
 
-		// ~660 KiB multi-byte UTF-8 prompt split across paragraph boundaries -> 2 chunks.
+		// Verify doubleEscapedBytes matches two json.Marshal passes (minus outer quotes).
+		sample := "line1\n\"quoted\"\\path\t<tag>&\x01中文😀"
+		m1, _ := json.Marshal(sample)
+		m2, _ := json.Marshal(string(m1))
+		if got, want := doubleEscapedBytes(sample), len(m2)-6; got != want {
+			t.Fatalf("doubleEscapedBytes(%q) = %d, want %d", sample, got, want)
+		}
+		// High-escape payload under MaxReplayPromptBytes still splits when double-escaped exceeds MaxReplayEscapedBytes.
+		denseChunks := splitReplayChunks(strings.Repeat(`"`, 200*1024), ReplayChunkBytes)
+		if len(denseChunks) != 2 {
+			t.Fatalf("expected 2 chunks for high-escape payload, got %d", len(denseChunks))
+		}
+		for i, c := range denseChunks {
+			if len(c) > ReplayChunkBytes || doubleEscapedBytes(c) > ReplayChunkEscapedBytes {
+				t.Fatalf("dense chunk %d oversized: raw=%d escaped=%d", i, len(c), doubleEscapedBytes(c))
+			}
+		}
+
+		// ~704 KiB multi-byte UTF-8 prompt split across paragraph boundaries -> 2 chunks.
 		para := strings.Repeat("测试", 500) + "\n\n"
-		bigPrompt := strings.Repeat(para, 220)
+		bigPrompt := strings.Repeat(para, 240)
 		chunks := splitReplayChunks(bigPrompt, ReplayChunkBytes)
 		if len(chunks) != 2 {
 			t.Fatalf("expected 2 chunks, got %d", len(chunks))
 		}
 		for i, c := range chunks {
-			if !utf8.ValidString(c) || len(c) > ReplayChunkBytes || utf8.RuneCountInString(c) > ReplayChunkBytes {
-				t.Fatalf("chunk %d invalid or oversized: bytes=%d valid=%v", i, len(c), utf8.ValidString(c))
+			if !utf8.ValidString(c) || len(c) > ReplayChunkBytes || doubleEscapedBytes(c) > ReplayChunkEscapedBytes {
+				t.Fatalf("chunk %d invalid or oversized: bytes=%d escaped=%d valid=%v", i, len(c), doubleEscapedBytes(c), utf8.ValidString(c))
 			}
 		}
 

@@ -29,12 +29,15 @@ const (
 	// callers can compact while keeping the 400K window for threaded turns.
 	LargeReplayApologyBytes = 300 * 1024
 
-	// MaxReplayPromptBytes is the single-turn prompt byte ceiling above which
-	// full replays are split into seeded chunks to avoid silent truncation.
-	MaxReplayPromptBytes = 600 * 1024
+	// MaxReplayPromptBytes and MaxReplayEscapedBytes are the dual single-turn
+	// ceilings (raw UTF-8 and double-JSON-escaped f.req payload) safely below
+	// Gemini Web's silent truncation cliff.
+	MaxReplayPromptBytes  = 660 * 1024
+	MaxReplayEscapedBytes = 750 * 1024
 
-	// ReplayChunkBytes is the per-chunk byte ceiling during chunked thread seeding.
-	ReplayChunkBytes = 480 * 1024
+	// ReplayChunkBytes and ReplayChunkEscapedBytes cap each seeded chunk.
+	ReplayChunkBytes        = 600 * 1024
+	ReplayChunkEscapedBytes = 680 * 1024
 
 	// MaxReplayChunks caps chunked thread seeding before failing fast with CONTEXT_WINDOW_EXCEEDED.
 	MaxReplayChunks = 4
@@ -253,10 +256,10 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					Retryable: false,
 				}
 			}
-		} else if len(promptText) > MaxReplayPromptBytes {
+		} else if len(promptText) > MaxReplayPromptBytes || doubleEscapedBytes(promptText) > MaxReplayEscapedBytes {
 			return nil, &Error{
 				Code:      CodeContextWindowExceeded,
-				Message:   fmt.Sprintf("prompt size (%d bytes) exceeds Gemini Web's safe single-turn limit (%d bytes); compact the conversation and retry", len(promptText), MaxReplayPromptBytes),
+				Message:   fmt.Sprintf("prompt size (%d bytes, %d escaped bytes) exceeds Gemini Web's safe single-turn limit (%d / %d bytes); compact the conversation and retry", len(promptText), doubleEscapedBytes(promptText), MaxReplayPromptBytes, MaxReplayEscapedBytes),
 				Retryable: false,
 			}
 		}
@@ -966,24 +969,64 @@ func formatMessageLine(m ChatMessage) (string, []RawAttachment) {
 	}
 }
 
+// doubleEscapedBytes returns the exact UTF-8 byte length of s after the two
+// encoding/json.Marshal passes that wrap inner[0][0] inside f.req.
+func doubleEscapedBytes(s string) int {
+	extra := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\', '"':
+			extra += 3
+		case '\n', '\r', '\t':
+			extra += 2
+		case '<', '>', '&':
+			extra += 6
+		default:
+			if s[i] < 0x20 {
+				extra += 6
+			}
+		}
+	}
+	return len(s) + extra
+}
+
 func splitReplayChunks(prompt string, maxBytes int) []string {
 	if maxBytes <= 0 {
 		maxBytes = ReplayChunkBytes
 	}
-	if len(prompt) <= MaxReplayPromptBytes && utf8.RuneCountInString(prompt) <= MaxReplayPromptBytes {
+	singleBytes, singleEscaped := maxBytes, maxBytes
+	chunkEscaped := maxBytes
+	if maxBytes >= ReplayChunkBytes {
+		singleBytes = MaxReplayPromptBytes
+		singleEscaped = MaxReplayEscapedBytes
+		chunkEscaped = ReplayChunkEscapedBytes
+	}
+	fits := func(s string, bLimit, eLimit int) bool {
+		return len(s) <= bLimit && doubleEscapedBytes(s) <= eLimit
+	}
+	if fits(prompt, singleBytes, singleEscaped) {
 		return []string{prompt}
 	}
 	var chunks []string
 	rem := prompt
 	for len(rem) > 0 {
-		if len(rem) <= maxBytes && utf8.RuneCountInString(rem) <= maxBytes {
+		if fits(rem, maxBytes, chunkEscaped) {
 			chunks = append(chunks, rem)
 			break
 		}
-		cut := maxBytes
-		if cut > len(rem) {
-			cut = len(rem)
+		lo, hi := 1, maxBytes
+		if hi > len(rem) {
+			hi = len(rem)
 		}
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			if fits(rem[:mid], maxBytes, chunkEscaped) {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		cut := lo
 		if cut < len(rem) {
 			for cut > 0 && !utf8.RuneStart(rem[cut]) {
 				cut--

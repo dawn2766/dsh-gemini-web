@@ -9,7 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_REPLAY_CHUNKS, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, restoreLocalLinks, splitReplayChunks } from './src/adapter.mjs'
+import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -5130,19 +5130,30 @@ await check('SessionManager does not cool down or probe other cars on TRANSPORT 
   assert.equal(mgr.rejectedCars.size, 0)
 })
 
-await check('splitReplayChunks splits on paragraph, line, and Unicode code-point boundaries within byte & char ceilings', () => {
+await check('splitReplayChunks splits on paragraph, line, code-point, and double-escaped JSON ceilings', () => {
   assert.deepEqual(splitReplayChunks('short text'), ['short text'])
   const paraText = `${'a'.repeat(60)}\n\n${'b'.repeat(60)}\n\n${'c'.repeat(60)}`
   const paraChunks = splitReplayChunks(paraText, 80)
   assert.equal(paraChunks.join(''), paraText)
   assert.equal(paraChunks.length, 3)
-  assert.ok(paraChunks.every((c) => Buffer.byteLength(c, 'utf8') <= 80 && c.length <= 80))
+  assert.ok(paraChunks.every((c) => Buffer.byteLength(c, 'utf8') <= 80 && doubleEscapedBytes(c) <= 80))
+
+  // doubleEscapedBytes matches two JSON.stringify passes (excluding outer quotes).
+  const sample = 'line1\n"quoted"\\path\t\x01中文😀'
+  const exact = Buffer.byteLength(JSON.stringify(JSON.stringify(sample)), 'utf8') - 6
+  assert.equal(doubleEscapedBytes(sample), exact, 'doubleEscapedBytes matches exact double JSON.stringify length')
+
+  // High-escape payload under MAX_REPLAY_PROMPT_BYTES still splits when double-escaped bytes exceed MAX_REPLAY_ESCAPED_BYTES.
+  const dense = '"'.repeat(200 * 1024) // 200 KiB raw, 800 KiB double-escaped (> 750 KiB)
+  const denseChunks = splitReplayChunks(dense)
+  assert.equal(denseChunks.length, 2)
+  assert.ok(denseChunks.every((c) => Buffer.byteLength(c, 'utf8') <= REPLAY_CHUNK_BYTES && doubleEscapedBytes(c) <= REPLAY_CHUNK_ESCAPED_BYTES))
 
   // Multi-byte CJK + emoji surrogate pairs never split mid-code-point and obey UTF-8 byte cap.
   const emoji = '😀'.repeat(30) // 4 bytes, 2 UTF-16 code units each
   const emojiChunks = splitReplayChunks(emoji, 18)
   assert.equal(emojiChunks.join(''), emoji)
-  assert.ok(emojiChunks.every((c) => Buffer.byteLength(c, 'utf8') <= 18 && c.length <= 18))
+  assert.ok(emojiChunks.every((c) => Buffer.byteLength(c, 'utf8') <= 18))
   assert.ok(emojiChunks.every((c) => !/[\ud800-\udfff]/.test(c.replace(/[\ud800-\udbff][\udc00-\udfff]/g, ''))), 'no broken surrogate pairs')
 })
 
