@@ -28,6 +28,18 @@ const (
 	// every-car canned refusal is classified as CONTEXT_WINDOW_EXCEEDED so
 	// callers can compact while keeping the 400K window for threaded turns.
 	LargeReplayApologyBytes = 300 * 1024
+
+	// MaxReplayPromptBytes is the single-turn prompt byte ceiling above which
+	// Gemini Web empirically begins silently dropping inner[0][0] prompt text
+	// (~740–820 KiB). Failing fast with CONTEXT_WINDOW_EXCEEDED lets callers
+	// compact before hitting silent truncation.
+	MaxReplayPromptBytes = 640 * 1024
+
+	// ReplayAttachmentTail bounds how many historical messages before the fresh
+	// turn are scanned for attachment re-upload during a full replay. Keeps
+	// recent multi-turn image follow-ups intact while preventing ancient
+	// screenshots from being re-uploaded into unrelated later turns.
+	ReplayAttachmentTail = 6
 )
 
 // ChatMessage is an OpenAI-compatible chat message.
@@ -221,6 +233,14 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 
 		if len(flaggedWords) > 0 {
 			promptText = MaskWords(promptText, flaggedWords)
+		}
+
+		if len(promptText) > MaxReplayPromptBytes {
+			return nil, &Error{
+				Code:      CodeContextWindowExceeded,
+				Message:   fmt.Sprintf("prompt size (%d bytes) exceeds Gemini Web's safe single-turn limit (%d bytes); compact the conversation and retry", len(promptText), MaxReplayPromptBytes),
+				Retryable: false,
+			}
 		}
 
 		var uploaded []UploadedAttachment
@@ -853,10 +873,23 @@ func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment)
 		atts = append(atts, a...)
 		sections = append(sections, text)
 	} else {
+		freshStart := 0
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "assistant" {
+				freshStart = i + 1
+				break
+			}
+		}
+		attStart := freshStart - ReplayAttachmentTail
+		if attStart < 0 {
+			attStart = 0
+		}
 		var lines []string
-		for _, m := range msgs {
+		for i, m := range msgs {
 			line, a := formatMessageLine(m)
-			atts = append(atts, a...)
+			if i >= attStart {
+				atts = append(atts, a...)
+			}
 			if line != "" {
 				lines = append(lines, line)
 			}

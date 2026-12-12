@@ -9,7 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, restoreLocalLinks } from './src/adapter.mjs'
+import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_ATTACHMENT_TAIL, restoreLocalLinks } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -982,6 +982,33 @@ await check('a replayed history re-uploads its images, without narrating them', 
   assert.ok(decoded.includes('image/jpeg'), 'the image reference reached the site')
   assert.ok(decoded.includes('/blob/abc'), 'the uploaded blob path reached the site')
   assert.ok(!decoded.includes('另附'), 'the prompt added no attachment bookkeeping')
+})
+
+await check('a replayed history skips ancient images beyond REPLAY_ATTACHMENT_TAIL', async () => {
+  // Ancient screenshots from earlier turns must not be re-uploaded into an
+  // unrelated later replay, while recent images within the tail still ride along.
+  const readIds = []
+  const messages = [
+    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:ancient', mediaType: 'image/png', bytes: 1, name: 'old.png' } }, { type: 'text', text: 'old image' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'saw old' }] },
+  ]
+  for (let i = 0; i < REPLAY_ATTACHMENT_TAIL; i++) {
+    messages.push(
+      i === REPLAY_ATTACHMENT_TAIL - 2
+        ? { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:recent', mediaType: 'image/png', bytes: 1, name: 'recent.png' } }, { type: 'text', text: `turn ${i}` }] }
+        : { role: i % 2 === 0 ? 'user' : 'assistant', content: [{ type: 'text', text: `msg ${i}` }] },
+    )
+  }
+  messages.push({ role: 'assistant', content: [{ type: 'text', text: 'last assistant' }] })
+  messages.push({ role: 'user', content: [{ type: 'text', text: 'current question' }] })
+  await sentBodies({
+    readImage: async (ref) => {
+      readIds.push(ref.attachmentId)
+      return { data: new Uint8Array([1]), mediaType: 'image/png' }
+    },
+    messages,
+  })
+  assert.deepEqual(readIds, ['sha256:recent'], 'only images within REPLAY_ATTACHMENT_TAIL are re-uploaded')
 })
 
 await check('every parallel tool result reaches the prompt', async () => {
@@ -2736,6 +2763,58 @@ await check('a history past the prompt ceiling still reaches the site, so compac
     })) {}
   } catch {}
   assert.ok(bodies.length > 0, 'a multi-megabyte summary reached the site')
+})
+
+await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with CONTEXT_WINDOW_EXCEEDED before upload', async () => {
+  const bodies = []
+  let imageReads = 0
+  globalThis.fetch = async (url, init) => {
+    bodies.push(String(init?.body ?? ''))
+    return new Response('', { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => {
+      imageReads++
+      return { data: new Uint8Array([1]), mediaType: 'image/png' }
+    },
+  })
+  const overCap = 'x'.repeat(MAX_REPLAY_PROMPT_BYTES + 1024)
+  let caught
+  try {
+    for await (const _ of adapter.generate({
+      model: 'gemini-neon',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image', attachment: { attachmentId: 'sha256:img', mediaType: 'image/png', bytes: 1, name: 'a.png' } },
+          { type: 'text', text: overCap },
+        ],
+      }],
+    })) {}
+  } catch (e) {
+    caught = e
+  }
+  assert.equal(caught?.code, CODES.CONTEXT_WINDOW_EXCEEDED, 'oversized non-auxiliary prompt reports CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(caught?.retryable, false, 'error is non-retryable so DSH compacts immediately')
+  assert.equal(bodies.length, 0, 'fails fast before hitting the network')
+  assert.equal(imageReads, 0, 'skips attachment upload when prompt already exceeds safe limit')
+
+  // Auxiliary compaction call of the same size still reaches the site.
+  try {
+    for await (const _ of adapter.generate({
+      model: 'gemini-neon',
+      purpose: 'compaction',
+      messages: [{ role: 'user', content: [{ type: 'text', text: overCap }] }],
+    })) {}
+  } catch {}
+  assert.ok(bodies.length > 0, 'auxiliary compaction bypasses MAX_REPLAY_PROMPT_BYTES')
 })
 
 await check('a filtered word is respelled and the same turn then succeeds', async () => {

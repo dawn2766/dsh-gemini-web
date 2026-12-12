@@ -483,6 +483,71 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 	})
 
+	t.Run("prompt past MaxReplayPromptBytes fails fast with CONTEXT_WINDOW_EXCEEDED before network calls", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := makeServer("ok", &calls)
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		adapter := NewAdapter(client, sessions, "zh-CN")
+
+		overCap := strings.Repeat("x", MaxReplayPromptBytes+1024)
+		_, err := adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-neon",
+			Messages: []ChatMessage{{Role: "user", Content: overCap}},
+		}, StreamCallbacks{})
+		gwErr, ok := AsError(err)
+		if !ok || gwErr.Code != CodeContextWindowExceeded || gwErr.Retryable {
+			t.Fatalf("got err=%v, want non-retryable CodeContextWindowExceeded", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 StreamGenerate calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("formatFullReplay skips ancient attachments beyond ReplayAttachmentTail", func(t *testing.T) {
+		msgs := []ChatMessage{
+			{
+				Role: "user",
+				Content: []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,QU5DSUVOVA=="}},
+					map[string]any{"type": "text", "text": "ancient image"},
+				},
+			},
+			{Role: "assistant", Content: "saw ancient"},
+		}
+		for i := 0; i < ReplayAttachmentTail; i++ {
+			if i == ReplayAttachmentTail-2 {
+				msgs = append(msgs, ChatMessage{
+					Role: "user",
+					Content: []any{
+						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,UkVDRU5U"}},
+						map[string]any{"type": "text", "text": "recent image"},
+					},
+				})
+			} else {
+				role := "user"
+				if i%2 == 1 {
+					role = "assistant"
+				}
+				msgs = append(msgs, ChatMessage{Role: role, Content: fmt.Sprintf("msg %d", i)})
+			}
+		}
+		msgs = append(msgs, ChatMessage{Role: "assistant", Content: "last assistant"})
+		msgs = append(msgs, ChatMessage{Role: "user", Content: "current question"})
+
+		_, atts := formatFullReplay("", msgs)
+		if len(atts) != 1 || string(atts[0].Data) != "RECENT" {
+			t.Fatalf("got %d attachments (%q), want 1 attachment with RECENT", len(atts), func() string {
+				if len(atts) > 0 {
+					return string(atts[0].Data)
+				}
+				return ""
+			}())
+		}
+	})
+
 	t.Run("HTTPStatusFor maps context.DeadlineExceeded to 504", func(t *testing.T) {
 		if got := HTTPStatusFor(context.DeadlineExceeded); got != http.StatusGatewayTimeout {
 			t.Fatalf("got %d, want %d", got, http.StatusGatewayTimeout)

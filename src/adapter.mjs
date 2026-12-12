@@ -72,6 +72,24 @@ const APOLOGY_RETRIES = 1
  */
 export const LARGE_REPLAY_APOLOGY_BYTES = 300 * 1024
 
+/**
+ * Non-auxiliary single-turn prompt byte ceiling. Empirically, Gemini Web silently
+ * drops `inner[0][0]` prompt text once a single-turn payload passes ~740–820 KiB,
+ * replying only to re-uploaded attachments or hallucinating. Failing fast here
+ * with CONTEXT_WINDOW_EXCEEDED lets DSH compact cleanly before hitting that cliff.
+ * Auxiliary calls (e.g. `purpose: 'compaction'`) bypass this cap so compaction
+ * itself is never deadlocked (still bounded by the site's 10 MiB body limit).
+ */
+export const MAX_REPLAY_PROMPT_BYTES = 640 * 1024
+
+/**
+ * Maximum number of historical replay messages (immediately preceding fresh
+ * messages) scanned for attachment re-upload when a turn falls back to full replay.
+ * Keeps recent multi-turn image follow-ups intact while preventing ancient
+ * screenshots from being re-uploaded into unrelated later turns.
+ */
+export const REPLAY_ATTACHMENT_TAIL = 6
+
 /** How many upstream turns one thread serves before history is replayed instead. */
 const MAX_THREAD_TURNS = 200
 
@@ -1499,7 +1517,9 @@ function argumentsOf(value, linkOpts) {
  * @returns {Promise<object[]>} upload payloads.
  */
 async function attachmentsOf(messages, threaded, { readImage, readFile, readLocalFile = readLocalMediaFile, cwd, log }, signal) {
-  const considered = threaded ? freshOf(messages) : [...replayWindow(messages), ...freshOf(messages)]
+  const considered = threaded
+    ? freshOf(messages)
+    : [...replayWindow(messages).slice(-REPLAY_ATTACHMENT_TAIL), ...freshOf(messages)]
   const items = []
   const seenIds = new Set()
   const seenPaths = new Set()
@@ -1911,7 +1931,7 @@ export class GeminiWebAdapter {
       }, turnSignal),
       turnAttachedFiles,
     )
-    let images = await collectAttachments()
+    let images
     let uploaded = []
     let uploadedFor
     let lastPromptBytes = 0
@@ -2039,6 +2059,10 @@ export class GeminiWebAdapter {
     /** Upload this request's images for the current session, once per session. */
     const uploadAll = async () => {
       if (uploadedFor === session) return
+      if (images === undefined) {
+        images = await collectAttachments()
+        attachmentsFullReplay = !threaded
+      }
       uploaded = images.length === 0
         ? []
         : (await mapLimit(images, IO_CONCURRENCY, (image) => this.site.uploadImage(session.base, session.cookies, image, turnSignal))).flat()
@@ -2058,8 +2082,6 @@ export class GeminiWebAdapter {
         emittedRawLen = 0
         emittedRawPrefix = ''
       }
-      await uploadAll()
-      turnSignal.throwIfAborted()
       let raw
       if (threaded && pendingThreadedPrompt !== undefined) {
         raw = pendingThreadedPrompt
@@ -2070,10 +2092,16 @@ export class GeminiWebAdapter {
         }
       }
       const prompt = masked.size === 0 ? raw : maskWords(raw, masked)
-      // The one real size limit is the site's 10MiB on the encoded body, and
-      // only streamTurn() can see that body. A second cap here would necessarily
-      // be a guess and would refuse prompts the site accepts.
       lastPromptBytes = Buffer.byteLength(prompt, 'utf8')
+      if (!isAuxiliary && lastPromptBytes > MAX_REPLAY_PROMPT_BYTES) {
+        throw new GeminiWebError(
+          `Prompt size (${lastPromptBytes} bytes) exceeds Gemini Web's safe single-turn limit (${MAX_REPLAY_PROMPT_BYTES} bytes); compact the conversation and retry.`,
+          CODES.CONTEXT_WINDOW_EXCEEDED,
+          { retryable: false },
+        )
+      }
+      await uploadAll()
+      turnSignal.throwIfAborted()
       return this.site.streamTurn(session, {
         inner: buildInner(prompt, thread, {
           mode,
@@ -2094,10 +2122,7 @@ export class GeminiWebAdapter {
       threaded = false
       pendingThreadedPrompt = undefined
       uploadedFor = undefined
-      if (!attachmentsFullReplay) {
-        images = await collectAttachments()
-        attachmentsFullReplay = true
-      }
+      if (!attachmentsFullReplay) images = undefined
     }
 
     /** Whether an error is instance/car-scoped and recoverable by switching cars.
@@ -2147,10 +2172,7 @@ export class GeminiWebAdapter {
       session = dropped === false
         ? await this.options.sessions.ensure(turnSignal)
         : await this.options.sessions.rebuild({ signal: turnSignal })
-      if (!attachmentsFullReplay) {
-        images = await collectAttachments()
-        attachmentsFullReplay = true
-      }
+      if (!attachmentsFullReplay) images = undefined
     }
 
     /**
@@ -2383,8 +2405,7 @@ export class GeminiWebAdapter {
             threaded = false
             pendingThreadedPrompt = undefined
             uploadedFor = undefined
-            images = await collectAttachments()
-            attachmentsFullReplay = true
+            images = undefined
           }
           if (roundStreamedText.length > 0) {
             committedText = streamedText
@@ -2449,10 +2470,7 @@ export class GeminiWebAdapter {
                 threaded = false
                 pendingThreadedPrompt = undefined
                 uploadedFor = undefined
-                if (!attachmentsFullReplay) {
-                  images = await collectAttachments()
-                  attachmentsFullReplay = true
-                }
+                if (!attachmentsFullReplay) images = undefined
                 roundExchanges.push({
                   call,
                   isError: false,
@@ -2516,8 +2534,7 @@ export class GeminiWebAdapter {
         if (switched) {
           if (newFiles.length > 0) {
             uploadedFor = undefined
-            images = await collectAttachments()
-            attachmentsFullReplay = true
+            images = undefined
           }
         } else if (switchFailed) {
           if (session === undefined) session = await this.options.sessions.ensure(turnSignal)
@@ -2525,10 +2542,7 @@ export class GeminiWebAdapter {
           threaded = false
           pendingThreadedPrompt = undefined
           uploadedFor = undefined
-          if (!attachmentsFullReplay || newFiles.length > 0) {
-            images = await collectAttachments()
-            attachmentsFullReplay = true
-          }
+          if (!attachmentsFullReplay || newFiles.length > 0) images = undefined
         } else if (turn.conv && turn.resp) {
           continueThreaded(turn, `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(roundExchanges, true)}`, newFiles)
         } else {
@@ -2536,8 +2550,7 @@ export class GeminiWebAdapter {
           threaded = false
           pendingThreadedPrompt = undefined
           uploadedFor = undefined
-          images = await collectAttachments()
-          attachmentsFullReplay = true
+          images = undefined
         }
         if (roundStreamedText.length > 0) {
           committedText = streamedText
