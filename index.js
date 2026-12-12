@@ -511,34 +511,6 @@ export function apply(ctx, config) {
   }, 'dsh-gemini-web: lifecycle')
 
   /**
-   * Admit one request, or answer it.
-   *
-   * The Host's own routes sit behind this fence; a route registered directly on
-   * `webServer` does not, so it is applied here — Host/Origin plus the browser
-   * session. A composition with no `connection` service has no browser clients
-   * to fence and is left to the transport.
-   * @returns {boolean} whether the request may proceed.
-   */
-  const admitted = (request, response) => {
-    let connection
-    try {
-      connection = typeof ctx.get === 'function' ? ctx.get('connection') : undefined
-    } catch {
-      connection = undefined
-    }
-    if (typeof connection?.requestRejection !== 'function') return true
-    let status
-    try {
-      status = connection.requestRejection(request)
-    } catch {
-      status = 403
-    }
-    if (typeof status !== 'number') return true
-    respond(response, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' })
-    return false
-  }
-
-  /**
    * Rebuild the site session within one page request's deadline.
    * @returns {Promise<void>} resolves once a session is held.
    */
@@ -689,8 +661,11 @@ export function apply(ctx, config) {
   /** Operations that write the credential record or mutate the active session. */
   const MUTATING = new Set(['save', 'saveLimits', 'forget', 'test', 'selectCar'])
 
-  const handle = async (request, response) => {
-    if (!admitted(request, response)) return
+  const handle = async (request, response, peer) => {
+    if (peer?.principal?.kind !== 'owner') {
+      respond(response, 403, { ok: false, error: 'forbidden' })
+      return
+    }
     const method = request.method ?? 'GET'
     if (method !== 'GET' && method !== 'POST') {
       respond(response, 405, { ok: false, error: 'method-not-allowed' })
@@ -757,7 +732,7 @@ export function apply(ctx, config) {
 
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'exact', path: ROUTE, handler: handle }),
+      () => webCtx.webServer.register({ kind: 'exact', auth: 'required', path: ROUTE, handler: handle }),
       'dsh-gemini-web: settings route',
     )
   })

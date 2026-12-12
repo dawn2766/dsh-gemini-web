@@ -957,8 +957,28 @@ await check('the adapter answers every method the registry calls', async () => {
   assert.equal(subject.imageRequestPricing('gemini-web', 'gemini-neon'), undefined)
   assert.deepEqual(
     subject.imageRequestTarget('gemini-web', 'gemini-neon', { width: 4, height: 3, bytes: 99 }),
-    { width: 4, height: 3, maxBytes: 99 },
+    { width: 4, height: 3, maxImageBytes: 99, imageTargetBytes: 99 },
   )
+})
+
+await check('multi-block system messages are separated by blank lines', async () => {
+  const sent = await sentBodies({
+    readImage: async () => undefined,
+    messages: [
+      {
+        role: 'system',
+        content: [
+          { type: 'text', text: 'Section A.' },
+          { type: 'text', text: '   ' },
+          { type: 'text', text: 'Section B.' },
+        ],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    ],
+  })
+  const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
+  const prompt = JSON.parse(JSON.parse(new URLSearchParams(generate.body).get('f.req'))[1])[0][0]
+  assert.match(prompt, /Section A\.\n\nSection B\./)
 })
 
 await check('a replayed history re-uploads its images, without narrating them', async () => {

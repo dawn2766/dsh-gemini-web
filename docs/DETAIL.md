@@ -91,8 +91,8 @@ The record is read and written only through the credentials seam
 | `test` | POST | Rebuild the session with the stored account |
 | `forget` | POST | Clear the user name and password |
 
-Guards: admitted through `connection.requestRejection` (Host/Origin fence plus
-browser-session auth) exactly like the Host's own routes; 16 KB body cap; a 10 s body
+Guards: registered with `auth: 'required'` on `webServer` and gated on an
+admitted `owner` Peer (`peer?.principal?.kind === 'owner'`); 16 KB body cap; a 10 s body
 read deadline; a JSON content type required on POST (a cross-origin form post cannot
 set one without a preflight, so this closes the CSRF gap on a composition that mounts
 no `connection` fence); JSON only; unknown operations refused; and a **GET may never

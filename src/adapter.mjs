@@ -440,8 +440,17 @@ function systemPromptOf(options) {
   if (typeof options?.system === 'string' && options.system.length > 0) parts.push(options.system)
   for (const message of options?.messages ?? []) {
     if (message?.role !== 'system') continue
-    const text = textOf(message)
-    if (text.length > 0) parts.push(text)
+    if (typeof message.content === 'string') {
+      const trimmed = message.content.trim()
+      if (trimmed.length > 0) parts.push(trimmed)
+      continue
+    }
+    if (!Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (block?.type !== 'text' || typeof block.text !== 'string') continue
+      const trimmed = block.text.trim()
+      if (trimmed.length > 0) parts.push(trimmed)
+    }
   }
   return parts.join('\n\n')
 }
@@ -1863,10 +1872,10 @@ export class GeminiWebAdapter {
    * @param {string} _provider - the registered route.
    * @param {string} _model - the exact model id.
    * @param {{ width: number, height: number, bytes: number }} image - normalized image reference.
-   * @returns {{ width: number, height: number, maxBytes: number }} the target.
+   * @returns {{ width: number, height: number, maxImageBytes: number, imageTargetBytes: number }} the target.
    */
   imageRequestTarget(_provider, _model, image) {
-    return { width: image.width, height: image.height, maxBytes: image.bytes }
+    return { width: image.width, height: image.height, maxImageBytes: image.bytes, imageTargetBytes: image.bytes }
   }
 
   /**

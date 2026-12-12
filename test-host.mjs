@@ -56,7 +56,6 @@ function fakeContext(options = {}) {
     logger: { warn: (message) => options.logs?.push(message) },
     get(name) {
       if (name === 'credentials') return options.credentials
-      if (name === 'connection') return options.connection
       if (name === 'attachments') return options.attachments
       return undefined
     },
@@ -163,11 +162,15 @@ function fakeResponse() {
   }
 }
 
+/** Admitted owner Peer passed by DSH webServer on `auth: 'required'` routes. */
+const OWNER_PEER = { principal: { kind: 'owner' } }
+
 /** Call the Settings route and read its JSON answer. */
-async function callRoute(route, method, body) {
+async function callRoute(route, method, body, peer = OWNER_PEER) {
+  const resolvedPeer = peer === null ? undefined : peer
   const request = fakeRequest(method, body)
   const response = fakeResponse()
-  const handled = route.handler(request, response)
+  const handled = route.handler(request, response, resolvedPeer)
   await request.start()
   await handled
   return { status: response.status, body: response.payload === '' ? undefined : JSON.parse(response.payload), response }
@@ -241,6 +244,7 @@ await check('the settings route is mounted at the documented path', async () => 
   apply(ctx)
   assert.equal(routes.length, 1)
   assert.equal(routes[0].kind, 'exact')
+  assert.equal(routes[0].auth, 'required')
   assert.equal(routes[0].path, '/__dsh-gemini-web/api')
 })
 
@@ -405,7 +409,7 @@ await check('a GET cannot mutate the account', async () => {
   const request = fakeRequest('GET', undefined)
   request.url = '/__dsh-gemini-web/api?op=forget'
   const response = fakeResponse()
-  await routes[0].handler(request, response)
+  await routes[0].handler(request, response, OWNER_PEER)
   assert.equal(response.status, 405)
   assert.equal([...credentials.raw.values()][0].payload.password, 's3cret')
 })
@@ -435,7 +439,7 @@ await check('a malformed body is refused', async () => {
     resume() {},
   }
   const response = fakeResponse()
-  await routes[0].handler(request, response)
+  await routes[0].handler(request, response, OWNER_PEER)
   assert.equal(response.status, 400)
 })
 
@@ -448,18 +452,21 @@ await check('a non-JSON body is refused before it is parsed', async () => {
   const request = fakeRequest('POST', { op: 'forget' })
   request.headers = { 'content-type': 'text/plain' }
   const response = fakeResponse()
-  await routes[0].handler(request, response)
+  await routes[0].handler(request, response, OWNER_PEER)
   assert.equal(response.status, 415)
   assert.equal(credentials.raw.size, 0)
 })
 
-await check('an unadmitted request is refused before it is read', async () => {
+await check('a missing or non-owner peer is refused before the body is read', async () => {
   const credentials = fakeCredentials()
-  const { ctx, routes } = fakeContext({ credentials, webServer: {}, connection: { requestRejection: () => 403 } })
+  const { ctx, routes } = fakeContext({ credentials, webServer: {} })
   apply(ctx)
-  const answer = await callRoute(routes[0], 'POST', { op: 'read' })
-  assert.equal(answer.status, 403)
-  assert.equal(answer.body.ok, false)
+  const missing = await callRoute(routes[0], 'POST', { op: 'read' }, null)
+  assert.equal(missing.status, 403)
+  assert.equal(missing.body.error, 'forbidden')
+  const viewer = await callRoute(routes[0], 'POST', { op: 'read' }, { principal: { kind: 'share-viewer' } })
+  assert.equal(viewer.status, 403)
+  assert.equal(viewer.body.error, 'forbidden')
 })
 
 await check('a missing credential store fails closed, not open', async () => {
@@ -513,7 +520,7 @@ await check('listCars and selectCar validate inputs and block GET mutations', as
   const getSelect = fakeRequest('GET', undefined)
   getSelect.url = '/__dsh-gemini-web/api?op=selectCar&carId=car-1'
   const getResp = fakeResponse()
-  await routes[0].handler(getSelect, getResp)
+  await routes[0].handler(getSelect, getResp, OWNER_PEER)
   assert.equal(getResp.status, 405)
 })
 
