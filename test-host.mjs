@@ -444,8 +444,8 @@ await check('a malformed body is refused', async () => {
 })
 
 await check('a non-JSON body is refused before it is parsed', async () => {
-  // A cross-origin form post cannot set a JSON content type without a preflight,
-  // so refusing one closes the CSRF gap on a composition with no connection fence.
+  // A cross-origin form post cannot set a JSON content type without a preflight;
+  // defense-in-depth alongside `webServer` `auth: 'required'` and the `owner` Peer gate.
   const credentials = fakeCredentials()
   const { ctx, routes } = fakeContext({ credentials, webServer: {} })
   apply(ctx)

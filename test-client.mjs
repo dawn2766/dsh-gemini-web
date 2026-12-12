@@ -666,6 +666,29 @@ await check('available cars render with quota and manual switch updates active c
   assert.ok(texts(tree).join(' ').includes('已切换到车道 pro-2002'))
 })
 
+await check('failed save clears stale car list so old account cars are not shown', async () => {
+  let failSave = false
+  const mounted = mount((body) => {
+    if (body.op === 'listCars') {
+      return { body: { ...configured, cars: [{ carId: 'stale-car', fiveHourRemaining: 90, weeklyRemaining: 90, cooldownUntil: null }] } }
+    }
+    if (body.op === 'save' && failSave) {
+      return { status: 400, body: { ...configured, ok: false, session: { live: false }, error: 'login rejected' } }
+    }
+    return { body: configured }
+  })
+  await mounted.mount()
+  let tree = await mounted.settle()
+  assert.ok(texts(tree).join(' ').includes('stale-car'))
+  failSave = true
+  const saveForm = elements(tree).find((el) => el.type === 'form')
+  assert.ok(saveForm !== undefined)
+  await saveForm.props.onSubmit({ preventDefault() {} })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  tree = await mounted.settle()
+  assert.equal(texts(tree).join(' ').includes('stale-car'), false, 'stale car list cleared after failed save')
+})
+
 await check('plan expiry renders tier, remaining days, expired, and unsubscribed states', async () => {
   const future = new Date(Date.now() + 5 * 86_400_000 + 3_600_000)
   const pad = (n) => String(n).padStart(2, '0')

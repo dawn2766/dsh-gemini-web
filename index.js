@@ -681,9 +681,9 @@ export function apply(ctx, config) {
     }
     let input
     if (method === 'POST') {
-      // A form post from another origin would need a CORS preflight to reach this
-      // with a JSON content type; refusing a non-JSON body closes that gap on a
-      // composition that mounts no `connection` fence.
+      // A cross-origin form post cannot set a JSON content type without a CORS
+      // preflight; rejecting non-JSON bodies is defense-in-depth alongside
+      // `webServer` `auth: 'required'` and the `owner` Peer gate above.
       const contentType = String(request.headers?.['content-type'] ?? '')
       if (!contentType.toLowerCase().includes('application/json')) {
         respond(response, 415, { ok: false, error: 'unsupported-media-type' })

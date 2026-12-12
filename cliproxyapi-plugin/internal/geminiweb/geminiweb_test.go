@@ -314,7 +314,7 @@ func TestAdapterEndToEndAndFailover(t *testing.T) {
 }
 
 func TestBuildHeadAppendsEnvironmentAndMarkdownNotes(t *testing.T) {
-	head := buildHead([]ToolDef{{Name: "read"}}, "CALLER-SYSTEM")
+	head := buildHead([]ToolDef{{Name: "read"}}, "CALLER-SYSTEM", false)
 	sysIdx := strings.Index(head, "CALLER-SYSTEM")
 	envIdx := strings.Index(head, HostEnvironmentNote)
 	mdIdx := strings.Index(head, MarkdownLinkNote)
@@ -324,9 +324,13 @@ func TestBuildHeadAppendsEnvironmentAndMarkdownNotes(t *testing.T) {
 	if !(sysIdx < envIdx && envIdx < mdIdx) {
 		t.Fatalf("unexpected section order: sys=%d env=%d md=%d", sysIdx, envIdx, mdIdx)
 	}
-	noTools := buildHead(nil, "")
+	noTools := buildHead(nil, "", false)
 	if !strings.Contains(noTools, HostEnvironmentNote) || !strings.Contains(noTools, MarkdownLinkNote) {
 		t.Fatalf("buildHead without tools missing notes: %q", noTools)
+	}
+	aux := buildHead(nil, "COMPACT", true)
+	if strings.Contains(aux, HostEnvironmentNote) || strings.Contains(aux, MarkdownLinkNote) {
+		t.Fatalf("auxiliary buildHead should omit environment/markdown notes: %q", aux)
 	}
 }
 
@@ -959,23 +963,27 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("expected distinct thread keys for different conversations of same user, both got %q", k1)
 		}
 		headHash := hashString("head")
-		a.saveThread(k1, "car-1", "c1", "r1", headHash, msgs1, &ChatResult{Content: "original reply"})
+		a.saveThread(k1, "car-1", 1, "c1", "r1", headHash, msgs1, &ChatResult{Content: "original reply"})
 
 		goodNext := []ChatMessage{
 			{Role: "user", Content: "topic A"},
 			{Role: "assistant", Content: "original reply"},
 			{Role: "user", Content: "follow up"},
 		}
-		if got := a.matchThread(k1, "car-1", headHash, goodNext); got == nil {
+		if got := a.matchThread(k1, "car-1", 1, headHash, goodNext); got == nil {
 			t.Fatal("expected matchThread to succeed on matching assistant reply")
 		}
+		if got := a.matchThread(k1, "car-1", 2, headHash, goodNext); got != nil {
+			t.Fatalf("expected matchThread to reject mismatched SessionEpoch, got %+v", got)
+		}
+		a.saveThread(k1, "car-1", 1, "c1", "r1", headHash, msgs1, &ChatResult{Content: "original reply"})
 
 		editedNext := []ChatMessage{
 			{Role: "user", Content: "topic A"},
 			{Role: "assistant", Content: "edited reply"},
 			{Role: "user", Content: "follow up"},
 		}
-		if got := a.matchThread(k1, "car-1", headHash, editedNext); got != nil {
+		if got := a.matchThread(k1, "car-1", 1, headHash, editedNext); got != nil {
 			t.Fatalf("expected matchThread to reject diverged assistant reply, got %+v", got)
 		}
 	})
@@ -1055,7 +1063,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		msgs1 := []ChatMessage{{Role: "user", Content: "topic T"}, tsPlain}
 		k := computeThreadKey("bob", msgs1)
 		headHash := hashString("head")
-		a.saveThread(k, "car-1", "c1", "r1", headHash, msgs1, &ChatResult{Content: "reply 1"})
+		a.saveThread(k, "car-1", 1, "c1", "r1", headHash, msgs1, &ChatResult{Content: "reply 1"})
 
 		// Next turn drops the old timestamp and adds a developer notice before the assistant reply.
 		nextMsgs := []ChatMessage{
@@ -1065,7 +1073,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			tsWrapped,
 			{Role: "user", Content: "follow up"},
 		}
-		if got := a.matchThread(k, "car-1", headHash, nextMsgs); got == nil {
+		if got := a.matchThread(k, "car-1", 1, headHash, nextMsgs); got == nil {
 			t.Fatal("expected matchThread to ignore ephemeral timestamps and developer messages")
 		}
 
@@ -1332,6 +1340,48 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		sessions.mu.Unlock()
 		if cooled != 0 {
 			t.Fatalf("expected 0 cooled cars on platform 5xx, got %d", cooled)
+		}
+	})
+
+	t.Run("computeThreadKey skips ephemeral timestamp messages", func(t *testing.T) {
+		k1 := computeThreadKey("u1", []ChatMessage{
+			{Role: "user", Content: "hello"},
+		})
+		k2 := computeThreadKey("u1", []ChatMessage{
+			{Role: "user", Content: "<system-reminder>Time sampled while preparing turn 1: 2026-01-01</system-reminder>"},
+			{Role: "user", Content: "hello"},
+		})
+		if k1 == "" || k1 != k2 {
+			t.Fatalf("expected identical thread keys when ephemeral timestamp precedes user message: %q vs %q", k1, k2)
+		}
+	})
+
+	t.Run("reconcileRewrittenTail recovers streaming after prefix URL rewrite", func(t *testing.T) {
+		emitted := "Check [file](https://gs.jurieo.com/gemini/official/search?q=%5Cu003cC%5Cu003a/a/b%5Cu002ego%5Cu003e) and keep reading this sentence"
+		candidate := "Check [file](https://gs.jurieo.com/gemini/official/search?q=https%5Cu003a//example%5Cu002ecom/search%3Fq%3Db%5Cu002ego) and keep reading this sentence plus new tail!"
+		got := reconcileRewrittenTail(emitted, candidate)
+		want := emitted + " plus new tail!"
+		if got != want {
+			t.Fatalf("reconcileRewrittenTail = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("DropCar records cooldown even when session is already nil", func(t *testing.T) {
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: "https://example.com", UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		sessions.DropCar("car-quota", QuotaCarTTL)
+		sessions.mu.Lock()
+		_, ok := sessions.cooldowns["car-quota"]
+		sessions.mu.Unlock()
+		if !ok {
+			t.Fatal("expected DropCar to record cooldown even when active session is nil")
+		}
+	})
+
+	t.Run("MissingRequiredArgsPrompt accepts explicit nil values", func(t *testing.T) {
+		defs := []ToolDef{{Name: "set", Parameters: map[string]any{"type": "object", "required": []any{"value"}}}}
+		if got := MissingRequiredArgsPrompt([]ParsedToolCall{{Name: "set", Arguments: map[string]any{"value": nil}}}, defs); got != "" {
+			t.Fatalf("expected explicit nil required arg to pass, got %q", got)
 		}
 	})
 }

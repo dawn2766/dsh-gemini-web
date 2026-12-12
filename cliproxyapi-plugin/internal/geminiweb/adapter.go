@@ -132,6 +132,7 @@ type StreamCallbacks struct {
 
 type threadEntry struct {
 	CarID          string
+	SessionEpoch   uint64
 	Conv           string
 	Resp           string
 	HeadHash       string
@@ -181,9 +182,10 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 	if model == "" {
 		model = "gemini-auto"
 	}
+	isAuxiliary := strings.TrimSpace(req.Purpose) != ""
 	tools, allowedTools := normalizeTools(req.Tools)
 	sysPrompt, nonSys := splitSystemAndMessages(req.Messages)
-	head := buildHead(tools, sysPrompt)
+	head := buildHead(tools, sysPrompt, isAuxiliary)
 	headHash := hashString(head)
 	threadKey := computeThreadKey(req.User, nonSys)
 
@@ -201,18 +203,35 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		flaggedWords     []string
 		flaggedSet       = make(map[string]bool)
 		forceReplay      = false
-		emittedSteps     string
 		uploadedCache    []UploadedAttachment
 		uploadedCarID    string
 		uploadedCount    int
 		avoidCarIDs      = make(map[string]struct{})
+		rollingMaskedLen int
+		rollingChunks    int
+		rollingDoneIdx   int
+		rollingSummary   string
 	)
 
 	switchCar := func(carID string, ttl time.Duration) {
 		if carID != "" {
 			avoidCarIDs[carID] = struct{}{}
 		}
-		a.Sessions.DropCarIf(carID, ttl)
+		uploadedCarID = ""
+		if ttl > 0 {
+			a.Sessions.DropCar(carID, ttl)
+		} else {
+			a.Sessions.DropCarIf(carID, 0)
+		}
+	}
+	cleanupBadCar := func(carID string, err error) {
+		if gwErr, ok := AsError(err); ok {
+			if gwErr.Code == CodeAuth {
+				a.Sessions.InvalidateIf(carID, true)
+			} else if ttl := CarCooldownForErr(gwErr); ttl > 0 {
+				a.Sessions.DropCar(carID, ttl)
+			}
+		}
 	}
 
 	for {
@@ -221,10 +240,9 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			return nil, err
 		}
 
-		isAuxiliary := strings.TrimSpace(req.Purpose) != ""
 		var activeThread *threadEntry
 		if !forceReplay && !isAuxiliary && threadKey != "" {
-			activeThread = a.matchThread(threadKey, sess.CarID, headHash, nonSys)
+			activeThread = a.matchThread(threadKey, sess.CarID, sess.SessionEpoch, headHash, nonSys)
 		}
 
 		var promptText string
@@ -317,8 +335,14 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		sessCookies := sess.Cookies
 		var seedErr error
 		if len(prefixChunks) > 0 {
-			var rollingSummary string
-			for i, part := range prefixChunks {
+			if rollingMaskedLen != origPromptBytes || rollingChunks != len(prefixChunks) {
+				rollingMaskedLen = origPromptBytes
+				rollingChunks = len(prefixChunks)
+				rollingDoneIdx = 0
+				rollingSummary = ""
+			}
+			for i := rollingDoneIdx; i < len(prefixChunks); i++ {
+				part := prefixChunks[i]
 				var sumPrompt string
 				if i == 0 {
 					sumPrompt = fmt.Sprintf("Summarize the following conversation excerpt concisely for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the summary.\n\n[Conversation excerpt 1/%d]\n%s", len(prefixChunks), part)
@@ -354,7 +378,16 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 						Retryable: false,
 					}
 				}
+				if kind := ClassifyCannedResponse(summaryText); kind != "" {
+					seedErr = &Error{
+						Code:      CodeServer,
+						Message:   fmt.Sprintf("rolling summarization part %d/%d returned canned %s", i+1, len(prefixChunks), kind),
+						Retryable: true,
+					}
+					break
+				}
 				rollingSummary = truncateToLimits(summaryText, RollingSummaryMaxBytes, RollingSummaryMaxEscapedBytes)
+				rollingDoneIdx = i + 1
 			}
 			if seedErr == nil {
 				var finalParts []string
@@ -418,6 +451,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 						forceReplay = true
 						continue
 					}
+					cleanupBadCar(sess.CarID, uploadErr)
 					return nil, uploadErr
 				}
 				uploadedCache = uploaded
@@ -427,10 +461,11 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 
 		var (
-			emittedText string
-			emittedOut  string // restored text actually sent through OnContent
-			holding     = true
-			hasTools    = len(tools) > 0
+			emittedSteps string
+			emittedText  string
+			emittedOut   string // restored text actually sent through OnContent
+			holding      = true
+			hasTools     = len(tools) > 0
 		)
 
 		// emitRestored streams the link-restored form of text, holding back an
@@ -466,9 +501,10 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				}
 				holding = false
 			}
-			if len(upd.Text) > len(emittedText) && strings.HasPrefix(upd.Text, emittedText) {
-				emittedText = upd.Text
-				emitRestored(upd.Text, false)
+			nextText := reconcileRewrittenTail(emittedText, upd.Text)
+			if len(nextText) > len(emittedText) && strings.HasPrefix(nextText, emittedText) {
+				emittedText = nextText
+				emitRestored(nextText, false)
 			}
 		}
 
@@ -492,13 +528,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 		if err != nil {
 			if emittedText != "" {
-				if gwErr, ok := AsError(err); ok {
-					if gwErr.Code == CodeAuth {
-						a.Sessions.InvalidateIf(sess.CarID, true)
-					} else if ttl := CarCooldownForErr(gwErr); ttl > 0 {
-						a.Sessions.DropCarIf(sess.CarID, ttl)
-					}
-				}
+				cleanupBadCar(sess.CarID, err)
 				return nil, err
 			}
 			gwErr, ok := AsError(err)
@@ -527,6 +557,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if gwErr.UpstreamCode == UpstreamCodeInvalidArg && activeThread != nil && !threadDead {
 					threadDead = true
 					a.dropThread(threadKey)
+					uploadedCarID = ""
 					forceReplay = true
 					continue
 				}
@@ -539,6 +570,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					forceReplay = true
 					continue
 				}
+				cleanupBadCar(sess.CarID, err)
 				return nil, err
 			case CodeQuota:
 				if fastCarSwitches < MaxFastCarSwitches {
@@ -547,6 +579,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					forceReplay = true
 					continue
 				}
+				cleanupBadCar(sess.CarID, err)
 				return nil, err
 			case CodeRateLimit:
 				if carSwitches < MaxCarSwitches {
@@ -555,6 +588,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					forceReplay = true
 					continue
 				}
+				cleanupBadCar(sess.CarID, err)
 				return nil, err
 			case CodeTimeout:
 				// TIMEOUT already spent 45-120s; switch cars at most once without writing global cooldown.
@@ -570,6 +604,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if gwErr.UpstreamCode == UpstreamCodeThreadDead && activeThread != nil && !threadDead {
 					threadDead = true
 					a.dropThread(threadKey)
+					uploadedCarID = ""
 					forceReplay = true
 					continue
 				}
@@ -580,6 +615,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 						forceReplay = true
 						continue
 					}
+					cleanupBadCar(sess.CarID, err)
 					return nil, err
 				}
 				if gwErr.Retryable {
@@ -594,6 +630,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 						continue
 					}
 				}
+				cleanupBadCar(sess.CarID, err)
 				return nil, err
 			case CodeTransport:
 				if !transRetried {
@@ -610,6 +647,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if activeThread != nil && !threadDead {
 					threadDead = true
 					a.dropThread(threadKey)
+					uploadedCarID = ""
 					forceReplay = true
 					continue
 				}
@@ -693,6 +731,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				threadDead = true
 				apologyCount++
 				a.dropThread(threadKey)
+				uploadedCarID = ""
 				forceReplay = true
 				continue
 			}
@@ -768,10 +807,9 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				})
 			}
 		} else {
-			result.Content = RestoreLocalLinks(streamRes.Text)
-			if strings.HasPrefix(streamRes.Text, emittedText) {
-				emitRestored(streamRes.Text, true)
-			}
+			finalText := reconcileRewrittenTail(emittedText, streamRes.Text)
+			result.Content = RestoreLocalLinks(finalText)
+			emitRestored(finalText, true)
 		}
 
 		promptTokens := estimateContextTokens(head, nonSys)
@@ -801,10 +839,43 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 
 		if !isAuxiliary && threadKey != "" && streamRes.Conv != "" && streamRes.Resp != "" {
-			a.saveThread(threadKey, sess.CarID, streamRes.Conv, streamRes.Resp, headHash, nonSys, result)
+			a.saveThread(threadKey, sess.CarID, sess.SessionEpoch, streamRes.Conv, streamRes.Resp, headHash, nonSys, result)
 		}
 		return result, nil
 	}
+}
+
+const invalidURLToken = "[invalid " + "URL]"
+
+// reconcileRewrittenTail recovers streaming when Gemini Web retroactively
+// rewrites an earlier link in upd.Text, breaking strings.HasPrefix(candidate, emitted).
+func reconcileRewrittenTail(emitted, candidate string) string {
+	if len(emitted) == 0 || strings.HasPrefix(candidate, emitted) {
+		return candidate
+	}
+	minLen := min(len(emitted), len(candidate))
+	lcp := 0
+	for lcp < minLen && emitted[lcp] == candidate[lcp] {
+		lcp++
+	}
+	emittedAfterLen := len(emitted) - lcp
+	maxAnchor := min(emittedAfterLen, 48)
+	for anchorLen := maxAnchor; anchorLen >= 6; anchorLen-- {
+		anchor := emitted[len(emitted)-anchorLen:]
+		if pos := strings.Index(candidate[lcp:], anchor); pos >= 0 {
+			return emitted + candidate[lcp+pos+anchorLen:]
+		}
+	}
+	if lastToken := strings.LastIndex(candidate, invalidURLToken); lastToken >= lcp {
+		rest := candidate[lastToken+len(invalidURLToken):]
+		for anchorLen := min(emittedAfterLen, 5); anchorLen >= 3; anchorLen-- {
+			anchor := emitted[len(emitted)-anchorLen:]
+			if strings.HasPrefix(rest, anchor) {
+				return emitted + rest[anchorLen:]
+			}
+		}
+	}
+	return emitted
 }
 
 func normalizeTools(tools []OpenAITool) ([]ToolDef, map[string]bool) {
@@ -936,7 +1007,7 @@ func latestDirectUserText(msgs []ChatMessage) string {
 	return ""
 }
 
-func buildHead(tools []ToolDef, sysPrompt string) string {
+func buildHead(tools []ToolDef, sysPrompt string, isAuxiliary bool) string {
 	var parts []string
 	if p := ToolsPreamble(tools); p != "" {
 		parts = append(parts, p)
@@ -944,7 +1015,9 @@ func buildHead(tools []ToolDef, sysPrompt string) string {
 	if strings.TrimSpace(sysPrompt) != "" {
 		parts = append(parts, strings.TrimSpace(sysPrompt))
 	}
-	parts = append(parts, HostEnvironmentNote, MarkdownLinkNote)
+	if !isAuxiliary {
+		parts = append(parts, HostEnvironmentNote, MarkdownLinkNote)
+	}
 	return strings.Join(parts, "\n\n")
 }
 
@@ -1318,6 +1391,9 @@ func hashString(s string) string {
 func computeThreadKey(user string, msgs []ChatMessage) string {
 	firstHash := ""
 	for _, m := range msgs {
+		if isIgnoredHistoryMessage(m) {
+			continue
+		}
 		if strings.ToLower(strings.TrimSpace(m.Role)) == "user" {
 			text, attCount := extractTextAndAttachmentCount(m.Content)
 			firstHash = hashString(fmt.Sprintf("%s\x00%d", text, attCount))
@@ -1335,16 +1411,19 @@ func computeThreadKey(user string, msgs []ChatMessage) string {
 }
 
 func hashMessages(msgs []ChatMessage) string {
-	filtered := make([]ChatMessage, 0, len(msgs))
+	h := sha256.New()
 	for _, m := range msgs {
 		if isIgnoredHistoryMessage(m) {
 			continue
 		}
-		filtered = append(filtered, m)
+		text, attCount := extractTextAndAttachmentCount(m.Content)
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%d", strings.ToLower(strings.TrimSpace(m.Role)), m.Name, m.ToolCallID, text, attCount)
+		for _, tc := range m.ToolCalls {
+			_, _ = fmt.Fprintf(h, "\x00%s\x00%s\x00%s", tc.ID, tc.Function.Name, tc.Function.Arguments)
+		}
+		_, _ = h.Write([]byte{0xff})
 	}
-	raw, _ := json.Marshal(filtered)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])[:32]
+	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
 func hashAssistantMessage(m ChatMessage) string {
@@ -1360,17 +1439,23 @@ func hashAssistantMessage(m ChatMessage) string {
 	return hashString(b.String())
 }
 
-func (a *Adapter) matchThread(key, carID, headHash string, msgs []ChatMessage) *threadEntry {
+func (a *Adapter) matchThread(key, carID string, epoch uint64, headHash string, msgs []ChatMessage) *threadEntry {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	entry, ok := a.threads[key]
 	if !ok {
+		a.mu.Unlock()
 		return nil
 	}
-	if entry.CarID != carID || entry.HeadHash != headHash || entry.Turns >= MaxThreadTurns || time.Since(entry.UpdatedAt) > SessionTTL {
+	if entry.CarID != carID || entry.SessionEpoch != epoch || entry.HeadHash != headHash || entry.Turns >= MaxThreadTurns || time.Since(entry.UpdatedAt) > SessionTTL {
 		delete(a.threads, key)
+		a.mu.Unlock()
 		return nil
 	}
+	expectedHist := entry.HistoryHash
+	expectedLast := entry.LastAssistHash
+	entryCopy := *entry
+	a.mu.Unlock()
+
 	// Verify prior history prefix and last assistant message match the saved thread.
 	lastAssist := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -1379,37 +1464,33 @@ func (a *Adapter) matchThread(key, carID, headHash string, msgs []ChatMessage) *
 			break
 		}
 	}
-	if lastAssist < 0 {
-		delete(a.threads, key)
+	if lastAssist < 0 || hashMessages(msgs[:lastAssist]) != expectedHist || (expectedLast != "" && hashAssistantMessage(msgs[lastAssist]) != expectedLast) {
+		a.dropThread(key)
 		return nil
 	}
-	if hashMessages(msgs[:lastAssist]) != entry.HistoryHash {
-		delete(a.threads, key)
-		return nil
-	}
-	if entry.LastAssistHash != "" && hashAssistantMessage(msgs[lastAssist]) != entry.LastAssistHash {
-		delete(a.threads, key)
-		return nil
-	}
-	return entry
+	return &entryCopy
 }
 
-func (a *Adapter) saveThread(key, carID, conv, respID, headHash string, msgs []ChatMessage, res *ChatResult) {
+func (a *Adapter) saveThread(key, carID string, epoch uint64, conv, respID, headHash string, msgs []ChatMessage, res *ChatResult) {
+	assistMsg := ChatMessage{Role: "assistant", Content: res.Content, ToolCalls: res.ToolCalls}
+	histHash := hashMessages(msgs)
+	lastAssistHash := hashAssistantMessage(assistMsg)
+	now := time.Now()
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	turns := 1
 	if prev, ok := a.threads[key]; ok && prev.Conv == conv {
 		turns = prev.Turns + 1
 	}
-	assistMsg := ChatMessage{Role: "assistant", Content: res.Content, ToolCalls: res.ToolCalls}
-	now := time.Now()
 	a.threads[key] = &threadEntry{
 		CarID:          carID,
+		SessionEpoch:   epoch,
 		Conv:           conv,
 		Resp:           respID,
 		HeadHash:       headHash,
-		HistoryHash:    hashMessages(msgs),
-		LastAssistHash: hashAssistantMessage(assistMsg),
+		HistoryHash:    histHash,
+		LastAssistHash: lastAssistHash,
 		Turns:          turns,
 		UpdatedAt:      now,
 	}

@@ -749,6 +749,12 @@ window.__ModuleLoader__.load({
             if (typeof body.configured === 'boolean') {
               setState(pickState(body))
               setPassword('')
+              if (operation === 'save') {
+                setCars(undefined)
+                setCarsNotice(undefined)
+                setCarsError(undefined)
+                carsLoadedRef.current = false
+              }
             }
             ;(onErr ?? setError)(body)
             return
@@ -950,7 +956,7 @@ window.__ModuleLoader__.load({
           limitsNotice === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'ok', role: 'status' }, t(limitsNotice)),
           h('div', { className: 'gmw-actions' },
             h('button', {
-              type: 'submit', className: 'gmw-btn gmw-btnPrimary', disabled: busy !== undefined,
+              type: 'submit', className: 'gmw-btn gmw-btnPrimary', disabled: busy !== undefined || switchingCar !== undefined,
             }, busy === 'saveLimits' ? t('savingLimits') : t('saveLimits')),
           ),
         ),

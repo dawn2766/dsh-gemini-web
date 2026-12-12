@@ -441,12 +441,13 @@ export class SessionManager {
     const account = await this._requireAccount()
     // Advance generation so an in-flight background rebuild cannot overwrite this explicit selection.
     const gen = ++this.generation
+    const combinedSignal = signal === undefined ? this.controller.signal : AbortSignal.any([signal, this.controller.signal])
     const enterTarget = async (jar) => {
-      const snapshot = await this.enter(account, jar, target, signal, gen)
+      const snapshot = await this.enter(account, jar, target, combinedSignal, gen)
       if (gen === this.generation) this.rejectedCars.delete(target)
       return snapshot
     }
-    return this._withAuthRetry(account, signal, enterTarget)
+    return this._withAuthRetry(account, combinedSignal, enterTarget)
   }
 
   /**
@@ -547,7 +548,7 @@ export class SessionManager {
     const rejected = new Set()
     if (!force && this.authCookies !== undefined && Date.now() - this.authAt < SESSION_TTL_MS) {
       try {
-        return await this.enterWithFallback(account, this.authCookies, rejected, signal, gen, avoidCarIds)
+        return await this.enterWithFallback(account, this.authCookies, rejected, signal, gen, avoidCarIds, false)
       } catch (error) {
         if (error?.code !== CODES.AUTH || signal?.aborted) throw error
         this.authCookies = undefined
@@ -559,7 +560,7 @@ export class SessionManager {
 
     // Nothing usable persisted (or forced refresh / expired login): one login, then a car.
     const loginCookies = await this._login(account, signal)
-    return this.enterWithFallback(account, loginCookies, rejected, signal, gen, avoidCarIds)
+    return this.enterWithFallback(account, loginCookies, rejected, signal, gen, avoidCarIds, true)
   }
 
   /**
@@ -571,7 +572,7 @@ export class SessionManager {
    * @param {number} [gen] - generation captured when this build began.
    * @returns {Promise<Snapshot>} the session, ready for RPC calls.
    */
-  async enterWithFallback(account, cookies, rejected, signal, gen = this.generation, avoidCarIds) {
+  async enterWithFallback(account, cookies, rejected, signal, gen = this.generation, avoidCarIds, freshLogin = false) {
     // Platform-level failures (abort, auth, transport, timeout, non-carScoped 5xx/server)
     // must stop immediately rather than cycling through and cooling down healthy cars.
     const shouldStop = (error) => Boolean(signal?.aborted)
@@ -584,7 +585,7 @@ export class SessionManager {
     const dead = new Set([...rejected, ...this.deadCars(), ...(avoidCarIds ?? [])])
     if (wanted !== undefined && !dead.has(wanted)) {
       try {
-        return await this.enter(account, cookies, wanted, signal, gen)
+        return await this.enter(account, cookies, wanted, signal, gen, { freshLogin })
       } catch (error) {
         if (shouldStop(error)) throw error
         const ttl = carCooldownFor(error?.code, error?.upstreamCode, { carScoped: error?.carScoped })
@@ -616,7 +617,7 @@ export class SessionManager {
     let lastError
     for (const car of candidates.slice(0, maxAttempts)) {
       try {
-        return await this.enter(account, cookies, car.carID, signal, gen)
+        return await this.enter(account, cookies, car.carID, signal, gen, { freshLogin })
       } catch (error) {
         lastError = error
         if (shouldStop(error)) throw error
@@ -654,9 +655,19 @@ export class SessionManager {
    * @param {number} [gen] - generation captured when this build began.
    * @returns {Promise<Snapshot>} the session.
    */
-  async enter(account, cookies, carId, signal, gen = this.generation) {
+  async enter(account, cookies, carId, signal, gen = this.generation, { freshLogin = false } = {}) {
     const bound = await this.site.enterCar(account.base, cookies, carId, account.carType, signal, { tries: CAR_TRIES })
-    const { tokens, cookies: all } = await this.site.pageTokens(account.base, bound, signal, { tries: CAR_TRIES })
+    let tokens
+    let all
+    try {
+      ({ tokens, cookies: all } = await this.site.pageTokens(account.base, bound, signal, { tries: CAR_TRIES }))
+    } catch (error) {
+      // After a fresh proxy login and successful enterCar, missing /app/ tokens indicate this car's Google session is dead.
+      if (freshLogin && error?.code === CODES.AUTH) {
+        throw new GeminiWebError(`car ${carId} has no valid Gemini session: ${error.message}`, CODES.SERVER, { carScoped: true, cause: error })
+      }
+      throw error
+    }
     /** @type {Snapshot} */
     const snapshot = {
       base: account.base,
