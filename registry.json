@@ -21,36 +21,36 @@
             "goos": "darwin",
             "goarch": "amd64",
             "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.22/gemini-web_0.1.22_darwin_amd64.zip",
-            "sha256": "d461e999ef47addd96dfacaa6b361500421325af0e209094d4be705a597b859a",
-            "size": 2977225
+            "sha256": "91655966411418daace6c601b18c3f732640032435dbfe614013a07af21ddf78",
+            "size": 2977217
           },
           {
             "goos": "darwin",
             "goarch": "arm64",
             "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.22/gemini-web_0.1.22_darwin_arm64.zip",
-            "sha256": "b415316c0dc509fca252daf94d48eb84b60267d9383489ea6c30a2b28fd0b217",
-            "size": 2729211
+            "sha256": "5295018e81aa713e1f54575b0e28fa9757a7fe13b588f8d5809846bdedba084a",
+            "size": 2729207
           },
           {
             "goos": "linux",
             "goarch": "amd64",
             "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.22/gemini-web_0.1.22_linux_amd64.zip",
-            "sha256": "9a66cf2e256b8468c9a8c7046194bbd63eaba088c2d6956a84c2a5f931fec744",
-            "size": 3132498
+            "sha256": "117e7fbfc4ebeaa1574ff5507ddceeca1dab03220a38186efc597616f61a310d",
+            "size": 3132551
           },
           {
             "goos": "linux",
             "goarch": "arm64",
             "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.22/gemini-web_0.1.22_linux_arm64.zip",
-            "sha256": "83ec419b9e485ffde583c66e9341fc8c4f90c90967c7709349d14dee0519edb2",
-            "size": 2824795
+            "sha256": "6ba2a625d5d762eb8663c79b881c47f05b615e913f020865fb3e77ce81dc55ae",
+            "size": 2824794
           },
           {
             "goos": "windows",
             "goarch": "amd64",
             "url": "https://github.com/dawn2766/dsh-gemini-web/releases/download/cliproxyapi-plugin-v0.1.22/gemini-web_0.1.22_windows_amd64.zip",
-            "sha256": "029c22b05f3dba4ab4b6d62493afc2d16c07a595a491550979c4a26d0b80388a",
-            "size": 3093945
+            "sha256": "cf6cbdb854dd5253b8d62b15c3f7576d7db997bdc2c57874ec347bf6648076aa",
+            "size": 3093944
           }
         ]
       }
