@@ -1,7 +1,6 @@
 package geminiweb
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -870,13 +869,12 @@ func (c *SiteClient) StreamGenerate(ctx context.Context, req StreamGenerateReque
 		upER       bool
 	)
 
-	reader := bufio.NewReaderSize(resp.Body, 32*1024)
 	buf := make([]byte, 16*1024)
 	stallTimer := time.AfterFunc(StallTimeout, cancelStream)
 	defer stallTimer.Stop()
 	for {
 		stallTimer.Reset(StallTimeout)
-		n, rerr := reader.Read(buf)
+		n, rerr := resp.Body.Read(buf)
 		stallTimer.Stop()
 		if n > 0 {
 			chunk := string(buf[:n])

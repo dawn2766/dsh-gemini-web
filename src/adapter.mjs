@@ -423,7 +423,7 @@ function missingRequiredArgs(calls, tools) {
       continue
     }
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue
-    const missing = req.filter((key) => obj[key] === undefined || obj[key] === null)
+    const missing = req.filter((key) => !Object.hasOwn(obj, key) || obj[key] === undefined)
     if (missing.length === 0) continue
     const entry = `${call.name}: missing ${missing.join(', ')}`
     if (!seen.has(entry)) {
@@ -1041,10 +1041,11 @@ function toolCallsOf(text, tools, { allowTail = true, linkOpts } = {}) {
   for (const candidate of rawCandidates) {
     if (seen.has(candidate.slice)) continue
     seen.add(candidate.slice)
+    if (!candidate.whole && !(allowTail && candidate.atTail)) continue
     const parsed = parseLooseJson(candidate.slice)
     if (parsed === undefined) continue
     const list = Array.isArray(parsed?.tool_calls)
-      ? (candidate.whole || (allowTail && candidate.atTail) ? parsed.tool_calls : [])
+      ? parsed.tool_calls
       : (candidate.whole && isSingleCall(parsed) ? [parsed] : [])
     const calls = []
     let invalidArgs = false
@@ -1997,7 +1998,6 @@ export class GeminiWebAdapter {
   /** Forget every upstream conversation; a rebuilt session invalidates all of them. */
   clearThreads() {
     this.threads.clear()
-    this.pendingAttachments.clear()
   }
 
   /**
@@ -2126,6 +2126,8 @@ export class GeminiWebAdapter {
     let pendingThreadedPrompt
     /** External calls pre-extracted when a mixed internal+external tool batch ran. */
     let mixedExternalCalls
+    /** External calls already parsed during the final `run()` iteration (`null` = not yet set). */
+    let finalParsedCalls = null
     /** Text committed in earlier internal rounds before a tail internal tool call looped. */
     let committedText = ''
     let roundStreamedText = ''
@@ -2258,6 +2260,8 @@ export class GeminiWebAdapter {
     const avoidCarIds = new Set()
     /** Words the content filter objected to, respelled for the next attempt. */
     const masked = new Set()
+    /** Resumable rolling compaction state across transient retries / car switches. */
+    let rollingState
 
     /** Run the payload against the current session and thread. */
     const turnOnce = async () => {
@@ -2328,12 +2332,14 @@ export class GeminiWebAdapter {
             { retryable: false },
           )
         }
-        const sumLevel = levelOf('low')
-        let rollingSummary = ''
-        for (let i = 0; i < prefixChunks.length; i++) {
+        const sumLevel = suffix === 'auto' ? undefined : levelOf('low')
+        if (!rollingState || rollingState.maskedSize !== masked.size || rollingState.chunkCount !== prefixChunks.length) {
+          rollingState = { maskedSize: masked.size, chunkCount: prefixChunks.length, doneIdx: 0, summary: '' }
+        }
+        for (let i = rollingState.doneIdx; i < prefixChunks.length; i++) {
           const sumPrompt = i === 0
             ? `Summarize the following conversation excerpt concisely for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the summary.\n\n[Conversation excerpt 1/${prefixChunks.length}]\n${prefixChunks[i]}`
-            : `Update the running summary with the next conversation excerpt for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the updated summary.\n\n[Previous summary]\n${rollingSummary}\n\n[Conversation excerpt ${i + 1}/${prefixChunks.length}]\n${prefixChunks[i]}`
+            : `Update the running summary with the next conversation excerpt for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the updated summary.\n\n[Previous summary]\n${rollingState.summary}\n\n[Conversation excerpt ${i + 1}/${prefixChunks.length}]\n${prefixChunks[i]}`
           const sumTurn = await this.site.streamTurn(session, {
             inner: buildInner(sumPrompt, undefined, { mode, level: sumLevel, language }),
             mode,
@@ -2349,13 +2355,22 @@ export class GeminiWebAdapter {
               { retryable: false },
             )
           }
-          rollingSummary = truncateToLimits(summaryText, ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES)
+          const sumCanned = classifyCannedResponse(summaryText)
+          if (sumCanned !== undefined) {
+            throw new GeminiWebError(
+              `Rolling compaction summary (${i + 1}/${prefixChunks.length}) returned a canned ${sumCanned}`,
+              CODES.SERVER,
+              { retryable: true },
+            )
+          }
+          rollingState.summary = truncateToLimits(summaryText, ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES)
+          rollingState.doneIdx = i + 1
         }
         await uploadAll()
         turnSignal.throwIfAborted()
         const finalParts = []
         if (maskedHead !== '') finalParts.push(maskedHead)
-        if (rollingSummary !== '') finalParts.push(`[Earlier conversation summary]\n${rollingSummary}`)
+        if (rollingState.summary !== '') finalParts.push(`[Earlier conversation summary]\n${rollingState.summary}`)
         if (tail !== '') finalParts.push(`[Recent conversation]\n${tail}`)
         const finalPrompt = finalParts.join('\n\n')
         return this.site.streamTurn(session, {
@@ -2386,7 +2401,7 @@ export class GeminiWebAdapter {
     }
 
     /** Drop only this conversation's upstream thread and replay on the same car. */
-    const resetThread = async () => {
+    const resetThread = () => {
       this.threads.delete(key)
       thread = undefined
       threaded = false
@@ -2433,6 +2448,7 @@ export class GeminiWebAdapter {
      * the turn used to surface "模型服务暂不可用" to the user instead of healing.
      */
     const switchCar = async (reason, ttlMs = 0) => {
+      const prevSession = session
       if (session?.carId !== undefined) avoidCarIds.add(session.carId)
       const dropped = this.options.sessions.invalidate(reason, session)
       if (dropped !== false && ttlMs > 0) this.options.sessions.discardCar?.(session.carId, ttlMs)
@@ -2440,10 +2456,26 @@ export class GeminiWebAdapter {
       threaded = false
       pendingThreadedPrompt = undefined
       uploadedFor = undefined
-      session = dropped === false
-        ? await this.options.sessions.ensure(turnSignal)
-        : await this.options.sessions.rebuild({ signal: turnSignal, avoidCarIds })
-      if (!attachmentsFullReplay) images = undefined
+      try {
+        session = dropped === false
+          ? await this.options.sessions.ensure(turnSignal)
+          : await this.options.sessions.rebuild({ signal: turnSignal, avoidCarIds })
+        if (!attachmentsFullReplay) images = undefined
+        return true
+      } catch (error) {
+        if (turnSignal.aborted) throw error
+        // When no alternative car is available, restore a healthy session (ttlMs === 0)
+        // and let the caller surface the original error / fail-fast classification instead
+        // of masking it with a retryable CODES.SERVER.
+        if (error?.message === 'every usable car was refused') {
+          if (ttlMs === 0 && dropped !== false) {
+            this.options.sessions.restoreSession?.(prevSession)
+          }
+          session = prevSession
+          return false
+        }
+        throw error
+      }
     }
 
     /**
@@ -2493,7 +2525,7 @@ export class GeminiWebAdapter {
           // (stale conv/resp, not context overflow) -> reset only this thread.
           if (threaded && !threadReset && (error?.upstreamCode === CODE_THREAD_DEAD || error?.upstreamCode === CODE_BAD_REQUEST)) {
             threadReset = true
-            await resetThread()
+            resetThread()
             continue
           }
           // 3. Fast transport blip: brief jittered pause then retry once on the same healthy car/thread.
@@ -2511,7 +2543,7 @@ export class GeminiWebAdapter {
             session = dropped === false
               ? await this.options.sessions.ensure(turnSignal)
               : await this.options.sessions.rebuild({ signal: turnSignal })
-            await resetThread()
+            resetThread()
             continue
           }
           // 5. Car-scoped vs platform-level switching.
@@ -2521,26 +2553,26 @@ export class GeminiWebAdapter {
           if (isCarLevelError(error)) {
             if (fastSwitch && fastCarSwitches < MAX_FAST_CAR_SWITCHES) {
               fastCarSwitches++
-              await switchCar(error?.message ?? 'car unavailable', QUOTA_CAR_TTL_MS)
-              continue
+              if (await switchCar(error?.message ?? 'car unavailable', QUOTA_CAR_TTL_MS)) continue
+              throw error
             }
             if (error?.code === CODES.RATE_LIMIT && carSwitches < MAX_CAR_SWITCHES) {
               carSwitches++
-              await switchCar(error?.message ?? 'car unavailable', TRANSIENT_CAR_TTL_MS)
-              continue
+              if (await switchCar(error?.message ?? 'car unavailable', TRANSIENT_CAR_TTL_MS)) continue
+              throw error
             }
             const isPlatformError = !fastSwitch && (error?.code === CODES.TIMEOUT || (error?.code === CODES.SERVER && error?.retryable !== false))
             if (isPlatformError && platformCarSwitches < 1) {
               platformCarSwitches++
-              await switchCar(error?.message ?? 'car unavailable', 0)
-              continue
+              if (await switchCar(error?.message ?? 'car unavailable', 0)) continue
+              throw error
             }
           }
           // 6. Unclassified upstream code: probe one other car without cooling down the pool.
           if (error?.code === CODES.UNKNOWN && error?.upstreamCode !== undefined && !unknownSwitched) {
             unknownSwitched = true
-            await switchCar(error?.message ?? 'unknown upstream error', 0)
-            continue
+            if (await switchCar(error?.message ?? 'unknown upstream error', 0)) continue
+            throw error
           }
           throw error
         }
@@ -2549,13 +2581,12 @@ export class GeminiWebAdapter {
         if (isEmpty) {
           if (threaded && !threadReset) {
             threadReset = true
-            await resetThread()
+            resetThread()
             continue
           }
           if (carSwitches < MAX_CAR_SWITCHES) {
             carSwitches++
-            await switchCar('the car returned no content', 0)
-            continue
+            if (await switchCar('the car returned no content', 0)) continue
           }
           throw new GeminiWebError('Gemini-Web returned no content', CODES.EMPTY, { retryable: true })
         }
@@ -2575,31 +2606,34 @@ export class GeminiWebAdapter {
           if (threaded && !threadReset) {
             threadReset = true
             apologies++
-            await resetThread()
+            resetThread()
             continue
           }
           // Once the one car switch has been spent, fail fast (non-retryable)
           // without poisoning the second healthy car.
-          if (apologySwitched) {
+          const cannedFailFast = () => {
             if (largeReplay) {
-              throw new GeminiWebError(
+              return new GeminiWebError(
                 `every car returned a canned ${cannedKind} on large replay (${lastPromptBytes} bytes)`,
                 CODES.CONTEXT_WINDOW_EXCEEDED,
                 { retryable: false },
               )
             }
             if (cannedKind === 'refusal') {
-              throw new GeminiWebError('every car returned a canned refusal', CODES.CONTENT_REFUSED, { retryable: false })
+              return new GeminiWebError('every car returned a canned refusal', CODES.CONTENT_REFUSED, { retryable: false })
             }
             // Use CODES.UNKNOWN (not in providerRetryPolicy.retryableCodes) so
             // DSH's outer retry loop fails fast instead of repeating 10x.
-            throw new GeminiWebError(`every car returned an upstream fallback error: ${preview}`, CODES.UNKNOWN, { retryable: false })
+            return new GeminiWebError(`every car returned an upstream fallback error: ${preview}`, CODES.UNKNOWN, { retryable: false })
           }
+          if (apologySwitched) throw cannedFailFast()
           apologies++
           const retriesForApology = largeReplay ? 0 : APOLOGY_RETRIES
           if (apologies > retriesForApology) {
             apologySwitched = true
-            await switchCar(`the car returned a canned ${cannedKind}`, 0)
+            if (!(await switchCar(`the car returned a canned ${cannedKind}`, 0))) {
+              throw cannedFailFast()
+            }
           }
           continue
         }
@@ -2658,9 +2692,15 @@ export class GeminiWebAdapter {
           continueThreaded(turn, missingArgsRetryPrompt(missingArgsSummary))
           continue
         }
-        if (internalTools.length === 0 || turnCalls === undefined) return turn
+        if (internalTools.length === 0 || turnCalls === undefined) {
+          finalParsedCalls = turnCalls
+          return turn
+        }
         const internalCalls = turnCalls.filter((call) => internalToolNames.has(call.name))
-        if (internalCalls.length === 0) return turn
+        if (internalCalls.length === 0) {
+          finalParsedCalls = turnCalls
+          return turn
+        }
         const externalCalls = turnCalls.filter((call) => !internalToolNames.has(call.name))
         if (internalRounds >= MAX_INTERNAL_TOOL_ROUNDS) {
           if (externalCalls.length > 0) {
@@ -2742,17 +2782,25 @@ export class GeminiWebAdapter {
             if (requestedCarId !== undefined && typeof this.options.sessions.selectCar === 'function') {
               try {
                 session = await this.options.sessions.selectCar(requestedCarId, turnSignal)
-                switched = true
-                thread = undefined
-                threaded = false
-                pendingThreadedPrompt = undefined
-                uploadedFor = undefined
-                if (!attachmentsFullReplay) images = undefined
-                roundExchanges.push({
-                  call,
-                  isError: false,
-                  resultText: `Switched from car "${prevCarId ?? 'unknown'}" to car "${session.carId ?? requestedCarId}" (reason: ${reason}). You are now in a fresh session on the new car—retry the user's request now.`,
-                })
+                if (session.carId !== undefined && session.carId === prevCarId) {
+                  roundExchanges.push({
+                    call,
+                    isError: false,
+                    resultText: `Already on car "${session.carId}"; no car switch was needed. Specify a different car_id or omit car_id to pick another car.`,
+                  })
+                } else {
+                  switched = true
+                  thread = undefined
+                  threaded = false
+                  pendingThreadedPrompt = undefined
+                  uploadedFor = undefined
+                  if (!attachmentsFullReplay) images = undefined
+                  roundExchanges.push({
+                    call,
+                    isError: false,
+                    resultText: `Switched from car "${prevCarId ?? 'unknown'}" to car "${session.carId ?? requestedCarId}" (reason: ${reason}). You are now in a fresh session on the new car—retry the user's request now.`,
+                  })
+                }
               } catch (error) {
                 if (turnSignal.aborted) throw error
                 roundExchanges.push({
@@ -2764,15 +2812,16 @@ export class GeminiWebAdapter {
             } else {
               try {
                 // Avoid the current car for this request only without polluting global cooldown.
-                await switchCar(`model requested car switch: ${reason}`, 0)
-                switched = true
-                if (session.carId !== undefined && session.carId === prevCarId) {
+                const didSwitch = await switchCar(`model requested car switch: ${reason}`, 0)
+                if (!didSwitch || (session.carId !== undefined && session.carId === prevCarId)) {
+                  if (!didSwitch) switchFailed = true
                   roundExchanges.push({
                     call,
                     isError: false,
-                    resultText: `Attempted to switch cars (reason: ${reason}), but no other car was available; still on car "${session.carId}". Inform the user if the restriction persists.`,
+                    resultText: `Attempted to switch cars (reason: ${reason}), but no other car was available; still on car "${session.carId ?? prevCarId ?? 'unknown'}". Inform the user if the restriction persists.`,
                   })
                 } else {
+                  switched = true
                   roundExchanges.push({
                     call,
                     isError: false,
@@ -2893,7 +2942,7 @@ export class GeminiWebAdapter {
     // A tool envelope is not prose, so it must be recognized before the held-back
     // tail is emitted — emitting first would stream the JSON as the answer.
     const finalLinkOpts = linkOptsFor()
-    const calls = mixedExternalCalls ?? toolCallsOf(result.text, callerTools, { allowTail: roundStreamedText.length === 0 || roundStreamedText.length <= 200, linkOpts: finalLinkOpts })
+    const calls = mixedExternalCalls ?? (finalParsedCalls !== null ? finalParsedCalls : toolCallsOf(result.text, callerTools, { allowTail: roundStreamedText.length === 0 || roundStreamedText.length <= 200, linkOpts: finalLinkOpts }))
     const hasMedia = Array.isArray(result.media) && result.media.length > 0
     if (calls === undefined && roundStreamedText.length === 0 && !hasMedia && hasTools && looksLikeBrokenEnvelope(result.text)) {
       const raw = result.text.trim()

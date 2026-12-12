@@ -595,7 +595,7 @@ func MissingRequiredArgsPrompt(calls []ParsedToolCall, tools []ToolDef) string {
 		}
 		var missing []string
 		for _, k := range req {
-			if v, ok := c.Arguments[k]; !ok || v == nil {
+			if _, ok := c.Arguments[k]; !ok {
 				missing = append(missing, k)
 			}
 		}

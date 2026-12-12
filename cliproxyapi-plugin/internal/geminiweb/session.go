@@ -74,6 +74,7 @@ type SessionSnapshot struct {
 	Cookies     []string   `json:"cookies"`
 	Tokens      PageTokens `json:"tokens"`
 	CreatedAtMs int64      `json:"at"`
+	SessionEpoch uint64    `json:"-"`
 }
 
 // SessionManager owns login cookies, car selection, cooldowns, and single-flight builds.
@@ -88,6 +89,7 @@ type SessionManager struct {
 	authAt        time.Time
 	cooldowns     map[string]time.Time
 	generation    uint64
+	epoch         uint64
 	hasEntered    bool
 	inFlight      *inFlightBuild
 	OnRebuild     func()
@@ -123,28 +125,71 @@ func (m *SessionManager) Get(ctx context.Context) (*SessionSnapshot, error) {
 
 // GetAvoiding returns a valid SessionSnapshot whose CarID is not in avoid, building or refreshing if needed.
 func (m *SessionManager) GetAvoiding(ctx context.Context, avoid map[string]struct{}) (*SessionSnapshot, error) {
-	m.mu.Lock()
-	if m.session != nil && time.Since(time.UnixMilli(m.session.CreatedAtMs)) < SessionTTL {
-		if _, skip := avoid[m.session.CarID]; !skip {
-			sess := cloneSnapshot(m.session)
+	for {
+		m.mu.Lock()
+		if m.session != nil && time.Since(time.UnixMilli(m.session.CreatedAtMs)) < SessionTTL {
+			if _, skip := avoid[m.session.CarID]; !skip {
+				sess := cloneSnapshot(m.session)
+				m.mu.Unlock()
+				return sess, nil
+			}
+		}
+		if m.inFlight != nil && m.inFlight.gen == m.generation {
+			flight := m.inFlight
 			m.mu.Unlock()
-			return sess, nil
+			select {
+			case <-flight.done:
+				if flight.err != nil {
+					return nil, flight.err
+				}
+				if flight.sess != nil {
+					if _, skip := avoid[flight.sess.CarID]; !skip {
+						return cloneSnapshot(flight.sess), nil
+					}
+					continue
+				}
+				return nil, &Error{Code: CodeServer, Message: "session build returned empty snapshot", Retryable: true}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
-	}
-	if len(avoid) > 0 {
 		gen := m.generation
-		m.mu.Unlock()
-		buildCtx, buildCancel := context.WithTimeout(ctx, 90*time.Second)
-		defer buildCancel()
-		sess, err := m.buildSession(buildCtx, gen, avoid)
-		if err != nil {
-			return nil, err
+		flight := &inFlightBuild{gen: gen, done: make(chan struct{})}
+		m.inFlight = flight
+		var avoidCopy map[string]struct{}
+		if len(avoid) > 0 {
+			avoidCopy = make(map[string]struct{}, len(avoid))
+			for k := range avoid {
+				avoidCopy[k] = struct{}{}
+			}
 		}
-		return cloneSnapshot(sess), nil
-	}
-	if m.inFlight != nil && m.inFlight.gen == m.generation {
-		flight := m.inFlight
 		m.mu.Unlock()
+
+		// Detach shared build from the first caller's cancel so one client abort
+		// never aborts concurrent waiters joining the same single-flight build,
+		// while bounding total build duration to avoid leaked goroutines.
+		go func() {
+			var sess *SessionSnapshot
+			var err error
+			defer func() {
+				if rec := recover(); rec != nil {
+					sess = nil
+					err = &Error{Code: CodeServer, Message: fmt.Sprintf("session build panic: %v", rec)}
+				}
+				m.mu.Lock()
+				flight.sess = sess
+				flight.err = err
+				close(flight.done)
+				if m.inFlight == flight {
+					m.inFlight = nil
+				}
+				m.mu.Unlock()
+			}()
+			buildCtx, buildCancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+			defer buildCancel()
+			sess, err = m.buildSession(buildCtx, gen, avoidCopy)
+		}()
+
 		select {
 		case <-flight.done:
 			if flight.err != nil {
@@ -154,45 +199,6 @@ func (m *SessionManager) GetAvoiding(ctx context.Context, avoid map[string]struc
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-	}
-	gen := m.generation
-	flight := &inFlightBuild{gen: gen, done: make(chan struct{})}
-	m.inFlight = flight
-	m.mu.Unlock()
-
-	// Detach shared build from the first caller's cancel so one client abort
-	// never aborts concurrent waiters joining the same single-flight build,
-	// while bounding total build duration to avoid leaked goroutines.
-	go func() {
-		var sess *SessionSnapshot
-		var err error
-		defer func() {
-			if rec := recover(); rec != nil {
-				sess = nil
-				err = &Error{Code: CodeServer, Message: fmt.Sprintf("session build panic: %v", rec)}
-			}
-			m.mu.Lock()
-			flight.sess = sess
-			flight.err = err
-			close(flight.done)
-			if m.inFlight == flight {
-				m.inFlight = nil
-			}
-			m.mu.Unlock()
-		}()
-		buildCtx, buildCancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
-		defer buildCancel()
-		sess, err = m.buildSession(buildCtx, gen, nil)
-	}()
-
-	select {
-	case <-flight.done:
-		if flight.err != nil {
-			return nil, flight.err
-		}
-		return cloneSnapshot(flight.sess), nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
 }
 
@@ -280,8 +286,12 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 	authCookies := append([]string(nil), m.authCookies...)
 	authFresh := len(authCookies) > 0 && time.Since(m.authAt) < SessionTTL
 	rememberedCar := ""
+	rememberedCooled := false
 	if m.session != nil {
 		rememberedCar = m.session.CarID
+		if until, ok := m.cooldowns[rememberedCar]; ok && until.After(time.Now()) {
+			rememberedCooled = true
+		}
 	}
 	m.mu.Unlock()
 
@@ -289,39 +299,21 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 		return nil, &Error{Code: CodeAuth, Message: "gemini-web account not configured (base_url, user_token, password required)"}
 	}
 
+	freshLogin := false
 	if !authFresh {
 		cookies, err := m.client.Login(ctx, cfg.Base, cfg.UserToken, cfg.Password)
 		if err != nil {
 			return nil, err
 		}
 		authCookies = cookies
+		freshLogin = true
 		m.mu.Lock()
 		m.authCookies = append([]string(nil), cookies...)
 		m.authAt = time.Now()
 		m.mu.Unlock()
 	}
 
-	candidates, err := m.pickCandidates(ctx, cfg.Base, authCookies, rememberedCar, avoid)
-	if err != nil {
-		if gwErr, ok := AsError(err); ok && gwErr.Code == CodeAuth && authFresh {
-			// Re-login once if cached auth cookies expired server-side.
-			cookies, lerr := m.client.Login(ctx, cfg.Base, cfg.UserToken, cfg.Password)
-			if lerr != nil {
-				return nil, lerr
-			}
-			authCookies = cookies
-			m.mu.Lock()
-			m.authCookies = append([]string(nil), cookies...)
-			m.authAt = time.Now()
-			m.mu.Unlock()
-			candidates, err = m.pickCandidates(ctx, cfg.Base, authCookies, "", avoid)
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	tryEnter := func(cands []string, cookies []string) (*SessionSnapshot, error, bool) {
+	tryEnter := func(cands []string, cookies []string, isFreshLogin bool) (*SessionSnapshot, error, bool, bool) {
 		// Returns (stop, authFailed): site/platform errors, auth, and context
 		// cancellation stop immediately without cooling healthy cars.
 		classifyEnterErr := func(carID string, err error) (bool, bool) {
@@ -330,7 +322,7 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 			}
 			gwErr, ok := AsError(err)
 			if !ok {
-				return false, false
+				return true, false
 			}
 			if gwErr.Code == CodeAuth {
 				return true, true
@@ -357,15 +349,22 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 			if err != nil {
 				lastErr = err
 				if stop, authFailed := classifyEnterErr(carID, err); stop {
-					return nil, err, authFailed
+					return nil, err, true, authFailed
 				}
 				continue
 			}
 			tokens, fullCookies, err := m.client.ScrapeTokens(ctx, cfg.Base, carCookies)
 			if err != nil {
+				// After a fresh login + successful EnterCar, a Google-session auth error
+				// belongs to this car rather than the user's site login; cool and skip it.
+				if isFreshLogin {
+					if gwErr, ok := AsError(err); ok && gwErr.Code == CodeAuth {
+						err = &Error{Code: CodeServer, HTTPStatus: gwErr.HTTPStatus, Message: gwErr.Message, Retryable: true, CarScoped: true}
+					}
+				}
 				lastErr = err
 				if stop, authFailed := classifyEnterErr(carID, err); stop {
-					return nil, err, authFailed
+					return nil, err, true, authFailed
 				}
 				continue
 			}
@@ -375,36 +374,94 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 			if createdAt.IsZero() {
 				createdAt = time.Now()
 			}
+			m.epoch++
 			sess := &SessionSnapshot{
-				Base:        cfg.Base,
-				UserToken:   cfg.UserToken,
-				CarType:     cfg.CarType,
-				CredHash:    CredHash(cfg.Password),
-				CarID:       carID,
-				Cookies:     fullCookies,
-				Tokens:      tokens,
-				CreatedAtMs: createdAt.UnixMilli(),
+				Base:         cfg.Base,
+				UserToken:    cfg.UserToken,
+				CarType:      cfg.CarType,
+				CredHash:     CredHash(cfg.Password),
+				CarID:        carID,
+				Cookies:      fullCookies,
+				Tokens:       tokens,
+				CreatedAtMs:  createdAt.UnixMilli(),
+				SessionEpoch: m.epoch,
 			}
 			var onRebuild func()
+			var snapToSave *SessionSnapshot
 			if m.generation == gen {
 				wasEntered := m.hasEntered
 				m.session = sess
 				m.hasEntered = true
-				m.saveSnapshotLocked()
+				snapToSave = cloneSnapshot(sess)
 				if wasEntered {
 					onRebuild = m.OnRebuild
 				}
 			}
 			m.mu.Unlock()
+			if snapToSave != nil {
+				m.saveSnapshot(snapToSave)
+			}
 			if onRebuild != nil {
 				onRebuild()
 			}
-			return sess, nil, false
+			return sess, nil, false, false
 		}
-		return nil, lastErr, false
+		return nil, lastErr, false, false
 	}
 
-	sess, lastErr, authFailed := tryEnter(candidates, authCookies)
+	// Try the remembered car directly before calling ListCars (saves 1 RTT).
+	var triedRemembered string
+	if rememberedCar != "" && !rememberedCooled {
+		if _, skip := avoid[rememberedCar]; !skip {
+			sess, rerr, stopped, authFailed := tryEnter([]string{rememberedCar}, authCookies, freshLogin)
+			if sess != nil {
+				return sess, nil
+			}
+			if stopped {
+				if !authFailed {
+					return nil, rerr
+				}
+				if !authFresh {
+					m.Invalidate(true)
+					return nil, rerr
+				}
+			} else {
+				triedRemembered = rememberedCar
+			}
+		}
+	}
+
+	listAvoid := avoid
+	if triedRemembered != "" {
+		listAvoid = make(map[string]struct{}, len(avoid)+1)
+		for k := range avoid {
+			listAvoid[k] = struct{}{}
+		}
+		listAvoid[triedRemembered] = struct{}{}
+	}
+	candidates, err := m.pickCandidates(ctx, cfg.Base, authCookies, rememberedCar, listAvoid)
+	if err != nil {
+		if gwErr, ok := AsError(err); ok && gwErr.Code == CodeAuth && authFresh {
+			// Re-login once if cached auth cookies expired server-side.
+			cookies, lerr := m.client.Login(ctx, cfg.Base, cfg.UserToken, cfg.Password)
+			if lerr != nil {
+				return nil, lerr
+			}
+			authCookies = cookies
+			freshLogin = true
+			authFresh = false
+			m.mu.Lock()
+			m.authCookies = append([]string(nil), cookies...)
+			m.authAt = time.Now()
+			m.mu.Unlock()
+			candidates, err = m.pickCandidates(ctx, cfg.Base, authCookies, "", avoid)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sess, lastErr, _, authFailed := tryEnter(candidates, authCookies, freshLogin)
 	if sess != nil {
 		return sess, nil
 	}
@@ -416,6 +473,7 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 			return nil, lerr
 		}
 		authCookies = cookies
+		freshLogin = true
 		m.mu.Lock()
 		m.authCookies = append([]string(nil), cookies...)
 		m.authAt = time.Now()
@@ -425,7 +483,7 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 		if perr != nil {
 			return nil, perr
 		}
-		sess, lastErr, authFailed = tryEnter(candidates, authCookies)
+		sess, lastErr, _, authFailed = tryEnter(candidates, authCookies, freshLogin)
 		if sess != nil {
 			return sess, nil
 		}
@@ -532,17 +590,12 @@ func (m *SessionManager) loadSnapshotLocked() {
 	if time.Since(time.UnixMilli(snap.CreatedAtMs)) >= SessionTTL {
 		return
 	}
+	m.epoch++
+	snap.SessionEpoch = m.epoch
 	m.session = &snap
 	m.hasEntered = true
 	m.authCookies = append([]string(nil), snap.Cookies...)
 	m.authAt = time.UnixMilli(snap.CreatedAtMs)
-}
-
-func (m *SessionManager) saveSnapshotLocked() {
-	if m.session == nil {
-		return
-	}
-	m.saveSnapshot(cloneSnapshot(m.session))
 }
 
 func (m *SessionManager) saveSnapshot(snap *SessionSnapshot) {

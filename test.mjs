@@ -5505,6 +5505,117 @@ await check('strict cooldown allowlist: carCooldownFor, enterWithFallback platfo
   assert.deepEqual(probed, ['c2', 'c3'], 'probes at most 2 earliest-expiring non-avoided cars')
 })
 
+await check('single-car canned refusal fails fast without retryable SERVER storm', async () => {
+  let streamCalls = 0
+  const mgr = new SessionManager({
+    site: {
+      login: async () => ['sid=1'],
+      listCars: async () => [{ carID: 'only-car', status: 1, clears_in_usage: 0, isUltra: false }],
+      enterCar: async () => ['car=only-car'],
+      pageTokens: async () => ({ tokens: { at: 'a', fsid: 'f', bl: 'b' }, cookies: ['car=only-car'] }),
+    },
+    readAccount: async () => ({ base: BASE, userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+  })
+  const adapter = new GeminiWebAdapter({
+    site: {
+      uploadImage: async () => { throw new Error('unused') },
+      streamTurn: async () => {
+        streamCalls++
+        return { text: 'I seem to be encountering an error. Can I try something else for you?', steps: [], conv: 'c-1', resp: 'r-1', media: [] }
+      },
+    },
+    sessions: mgr,
+    readAccount: async () => ({ base: BASE, userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    readImage: async () => undefined,
+  })
+  await assert.rejects(async () => {
+    for await (const _ of adapter.generate({
+      model: 'gemini-neon',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })) {}
+  }, (err) => err.code === CODES.CONTENT_REFUSED && err.retryable === false)
+  assert.equal(streamCalls, 2, 'retries once on same car then fails fast with CONTENT_REFUSED when no other car exists')
+})
+
+await check('fresh-login pageTokens AUTH cools dead car and falls back to next healthy car', async () => {
+  const entered = []
+  const mgr = new SessionManager({
+    site: {
+      login: async () => ['sid=fresh'],
+      listCars: async () => [
+        { carID: 'car-dead', status: 1, clears_in_usage: 0, isUltra: false },
+        { carID: 'car-ok', status: 1, clears_in_usage: 0, isUltra: false },
+      ],
+      enterCar: async (_b, _c, carId) => { entered.push(carId); return [`car=${carId}`] },
+      pageTokens: async (_b, cookies) => {
+        if (cookies.includes('car=car-dead')) {
+          throw new GeminiWebError('google session dead', CODES.AUTH)
+        }
+        return { tokens: { at: 'a', fsid: 'f', bl: 'b' }, cookies }
+      },
+    },
+    readAccount: async () => ({ base: BASE, userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+  })
+  const snap = await mgr.rebuild()
+  assert.equal(snap.carId, 'car-ok')
+  assert.deepEqual(entered, ['car-dead', 'car-ok'])
+  assert.equal(mgr.rejectedCars.has('car-dead'), true, 'dead-Google-session car is cooled')
+})
+
+await check('rolling compaction resumes completed chunks after transient failure and rejects canned summary', async () => {
+  const bigPart = `${'chunk-a '.repeat(85_000)}\n\n${'chunk-b '.repeat(85_000)}\n\nrecent-tail`
+  const prompts = []
+  let sumCall = 0
+  const adapter = new GeminiWebAdapter({
+    site: {
+      uploadImage: async () => { throw new Error('unused') },
+      streamTurn: async (_session, payload) => {
+        const prompt = payload.inner[0][0]
+        prompts.push(prompt)
+        if (prompt.includes('[Conversation excerpt')) {
+          sumCall++
+          if (sumCall === 1) return { text: 'Summary of chunk 1.', steps: [], conv: 'c', resp: 'r1', media: [] }
+          if (sumCall === 2) return { text: 'I seem to be encountering an error. Can I try something else for you?', steps: [], conv: 'c', resp: 'r2', media: [] }
+          return { text: 'Updated summary with chunk 2.', steps: [], conv: 'c', resp: 'r3', media: [] }
+        }
+        return { text: 'Compacted final answer ready for user.', steps: [], conv: 'c', resp: 'rf', media: [] }
+      },
+    },
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => ({ base: BASE, carId: 'car-2', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {}, invalidate() {}, discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  let out = ''
+  for await (const ev of adapter.generate({
+    model: 'gemini-neon',
+    purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'text', text: bigPart }] }],
+  })) {
+    if (ev.type === 'text-delta') out += ev.text
+  }
+  assert.equal(out, 'Compacted final answer ready for user.')
+  const chunk1Calls = prompts.filter((p) => p.includes('[Conversation excerpt 1/'))
+  assert.equal(chunk1Calls.length, 1, 'chunk 1 is not re-summarized on retry after chunk 2 canned error')
+})
+
+await check('clearThreads preserves pendingAttachments', async () => {
+  const adapter = new GeminiWebAdapter({
+    site: { uploadImage: async () => ({}), streamTurn: async () => ({ text: 'ok', steps: [], conv: 'c', resp: 'r', media: [] }) },
+    sessions: { ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }), warm() {}, invalidate() {}, discardCar() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  adapter.pendingAttachments.set('k', [{ path: 'a.pdf', mediaType: 'application/pdf', bytes: Buffer.from('x'), name: 'a.pdf' }])
+  adapter.clearThreads()
+  assert.equal(adapter.pendingAttachments.size, 1, 'clearThreads does not drop local pendingAttachments')
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

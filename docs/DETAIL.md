@@ -87,15 +87,19 @@ The record is read and written only through the credentials seam
 | op | method | effect |
 |---|---|---|
 | `read` | GET/POST | Current account state and session status |
+| `plan` | GET/POST | Fetch cached or live Gemini subscription plan summary |
+| `listCars` | GET/POST | List usable cars with quota and local cooldown status |
 | `save` | POST | Validate, store, then log in to prove it |
+| `saveLimits` | POST | Validate and store custom contextWindow / maxTokens limits |
 | `test` | POST | Rebuild the session with the stored account |
+| `selectCar` | POST | Manually switch the active session to a specific car |
 | `forget` | POST | Clear the user name and password |
 
 Guards: registered with `auth: 'required'` on `webServer` and gated on an
 admitted `owner` Peer (`peer?.principal?.kind === 'owner'`); 16 KB body cap; a 10 s body
 read deadline; a JSON content type required on POST (a cross-origin form post cannot
-set one without a preflight, so this closes the CSRF gap on a composition that mounts
-no `connection` fence); JSON only; unknown operations refused; and a **GET may never
+set one without a preflight, adding CSRF defense-in-depth alongside `auth: 'required'`
+and the `owner` Peer gate); JSON only; unknown operations refused; and a **GET may never
 run a mutating op**, so an `<img>` tag cannot rewrite a secret. A response is only
 written when the client is still connected: a `save` can outlive the page that asked
 for it.
@@ -156,14 +160,15 @@ The site's account pool offers many "cars". Three rules matter:
 - **The chosen car is sticky.** A working car is remembered and reused; ranking
   the pool costs a round trip and only happens when no remembered car is left.
 - **Typed car cooldowns and cookie reuse.** A car that fails a turn is put into
-  cooldown via `carCooldownFor(code, upstreamCode)` without re-logging in
-  (`authCookies` are reused unless `AUTH` fails): `QUOTA` (`1003`/`1173`) and
-  account-unavailable `1061` cool for **60 min** (`QUOTA_CAR_TTL_MS`),
-  `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / `EMPTY` and
-  canned-response switches cool for **2 min** (`TRANSIENT_CAR_TTL_MS`), and
-  other `SERVER` or entry failures cool for **10 min** (`DEAD_CAR_TTL_MS`). A
-  cooldown only orders the pool, it never vetoes it: when every usable car is
-  cooled, the earliest-expiring ones are retried and the site's own answer
+  cooldown via a strict allowlist `carCooldownFor(code, upstreamCode, { carScoped })`
+  without re-logging in (`authCookies` are reused unless `AUTH` fails): `QUOTA`
+  (`1003`/`1173`) and account-unavailable `1061` cool for **60 min** (`QUOTA_CAR_TTL_MS`),
+  `RATE_LIMIT` cools for **2 min** (`TRANSIENT_CAR_TTL_MS`), and `carScoped` entry
+  failures cool for **10 min** (`DEAD_CAR_TTL_MS`). Platform/transient errors
+  (`TIMEOUT`, `TRANSPORT`, non-`carScoped` `SERVER`, `EMPTY`, canned responses) return
+  `0` and only use request-scoped `avoidCarIds` so they never poison healthy cars.
+  A cooldown only orders the pool, it never vetoes it: when every usable car is
+  cooled, up to 2 earliest-expiring ones are probed and the site's own answer
   decides. Only the site reporting zero usable cars fails with non-retryable
   `QUOTA`.
 
@@ -297,11 +302,11 @@ Before surfacing a failure to the harness, `run()` walks a 6-tier recovery ladde
    retry policy without poisoning healthy cars. `TIMEOUT` skips same-car retry
    and switches cars immediately to avoid a second 45–120 s wait.
 4. **Session/auth**: `AUTH` invalidates auth once, re-logs in, and replays.
-5. **Car failover**: `RATE_LIMIT` / `TIMEOUT` / retryable `SERVER` / `EMPTY`
-   switch cars up to `MAX_CAR_SWITCHES = 3`, while fast-failing `QUOTA` and
-   account-unavailable `1061` get a separate `MAX_FAST_CAR_SWITCHES = 12`
-   switches per turn with typed TTLs (fenced by `invalidate() !== false` so
-   stale sessions never poison a new car).
+5. **Car failover**: `RATE_LIMIT` and `EMPTY` switch cars up to `MAX_CAR_SWITCHES = 3`,
+   platform-level `TIMEOUT` / retryable `SERVER` switch at most once (`platformCarSwitches < 1`,
+   `ttl = 0`) before outer backoff, while fast-failing `QUOTA` and account-unavailable
+   `1061` get a separate `MAX_FAST_CAR_SWITCHES = 12` switches per turn with 60-min TTL
+   (fenced by `invalidate() !== false` so stale sessions never poison a new car).
 6. **Canned fallback/refusal**: at most 1 car switch, then fail fast
    (`retryable: false`).
 
@@ -432,11 +437,10 @@ DSH's global tool registry, two Gemini-Web-only virtual tools are injected into
 - **`switch_car`**: lets the model switch to another account instance (car) when
   image, video, or music generation hits a quota or account/feature restriction (or
   when the user asks to switch). Omitting `car_id` discards the current car for the
-  default `DEAD_CAR_TTL_MS` (10 min) and rebuilds on the best other car — a model
-  request is unproven, so only a site-reported `1003`/`1173`/`1061` earns the
-  60-minute tier; passing `car_id` routes through `sessions.selectCar()`. Both replay
-  the turn in a fresh session on the new car, bounded by `MAX_INTERNAL_CAR_SWITCHES`
-  per turn.
+  current request only (`avoidCarIds`, `ttl = 0`) without writing global cooldown,
+  and rebuilds on the best other car; passing `car_id` routes through
+  `sessions.selectCar()`. Both replay the turn in a fresh session on the new car,
+  bounded by `MAX_INTERNAL_CAR_SWITCHES` per turn.
 
 ## Known limits
 
