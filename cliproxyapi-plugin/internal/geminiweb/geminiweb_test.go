@@ -1569,6 +1569,11 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 
 		// 3. Single-car canned refusal preserves non-retryable CodeContentRefused.
+		writeFrame := func(w http.ResponseWriter, conv, resp, text string) {
+			inner, _ := json.Marshal([]any{nil, []any{conv, resp}, nil, nil, []any{[]any{"rc_1", []any{text}}}})
+			wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(inner)}})
+			_, _ = fmt.Fprintf(w, ")]}'\n100\n%s\n", string(wrapper))
+		}
 		var refusalMode atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
@@ -1583,11 +1588,11 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 				_, _ = w.Write([]byte(`"SNlM0e":"at1","FdrFJe":"fs1","cfb2h":"bl1"`))
 			case strings.Contains(r.URL.Path, "StreamGenerate"):
 				if refusalMode.Load() == 0 {
-					writeStreamFrame(w, "c1", "r1", "抱歉，我无法提供这方面的帮助。", "")
+					writeFrame(w, "c1", "r1", "抱歉，我无法提供这方面的帮助。")
 					return
 				}
 				if refusalMode.Add(1) == 2 {
-					writeStreamFrame(w, "c2", "r2", `{"tool_calls":[{"name":"read","arguments":{"path":"[invalid URL]"}}]}`, "")
+					writeFrame(w, "c2", "r2", `{"tool_calls":[{"name":"read","arguments":{"path":"[invalid URL]"}}]}`)
 					return
 				}
 				w.WriteHeader(http.StatusInternalServerError)
@@ -1611,7 +1616,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		_, err = adapter.Complete(context.Background(), ChatRequest{
 			Model:    "gemini-auto",
 			Messages: []ChatMessage{{Role: "user", Content: "read notes.md"}},
-			Tools: []ToolDef{{Type: "function", Function: ToolFunction{
+			Tools: []OpenAITool{{Type: "function", Function: &OpenAIFuncSpec{
 				Name: "read", Parameters: map[string]any{"type": "object", "required": []any{"path"}},
 			}}},
 		}, StreamCallbacks{})
