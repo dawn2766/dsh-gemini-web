@@ -90,6 +90,12 @@ export const REPLAY_CHUNK_ESCAPED_BYTES = 640 * 1024
 export const ROLLING_SUMMARY_MAX_BYTES = 32 * 1024
 export const ROLLING_SUMMARY_MAX_ESCAPED_BYTES = 40 * 1024
 
+/** Rolling-summary + verbatim-tail cap for non-auxiliary unthreaded replays (~2.2 MiB, covering 400K window). */
+export const MAX_REPLAY_CHUNKS = 4
+
+/** How many prior direct user turns unthreaded replay scans backward for recent attachments when the current turn has none. */
+export const MAX_REPLAY_IMAGE_LOOKBACK_TURNS = 3
+
 /** Higher seeding cap for auxiliary calls such as compaction (~7.0 MiB raw). */
 export const MAX_AUX_REPLAY_CHUNKS = 12
 
@@ -685,7 +691,7 @@ function historyDigest(messages) {
         if (block?.type === 'tool-call') {
           hash.update(`tc:${block.name ?? ''}:${String(block.arguments ?? '')}\u0000`)
         } else if (block?.type === 'image') {
-          hash.update(`img:${block.attachment?.attachmentId ?? ''}:${block.offloaded === true ? '1' : '0'}\u0000`)
+          hash.update(`img:${block.attachment?.attachmentId ?? ''}\u0000`)
         } else if (block?.type === 'file') {
           hash.update(`file:${block.attachment?.attachmentId ?? ''}\u0000`)
         }
@@ -810,7 +816,12 @@ function promptOf(messages, head, threaded, hasTools = false) {
   const results = fresh.filter((message) => message.role === 'tool')
   // Every new user line of this step, not only the last one: a step can carry a
   // reminder and a real question, and dropping the earlier one lost the question.
-  const current = rest.map(textOf).filter((text) => text !== '').join('\n\n')
+  const current = rest.map((message) => {
+    const text = textOf(message)
+    if (text !== '') return text
+    const images = imageCountOf(message)
+    return images > 0 ? `[${images} image${images === 1 ? '' : 's'}]` : ''
+  }).filter((text) => text !== '').join('\n\n')
   const toolBlocks = freshToolBlocks(results, lastToolNamesOf(messages))
   if (threaded) {
     const parts = [...toolBlocks, ...current === '' ? [] : [current]]
@@ -1684,18 +1695,33 @@ async function attachmentsOf(messages, threaded, { readImage, readFile, readLoca
     const lastUserIdx = messages.findLastIndex(isDirectUserMessage)
     const selectedHistory = []
     if (lastUserIdx >= 0) {
-      const currentTurnHasAttachments = messages.slice(lastUserIdx).some(
-        (m) => m?.role === 'user' && messageHasAttachments(m, { readFile, cwd }),
+      const currentTurnHasAttachments = messages.slice(lastUserIdx).some((m) =>
+        (m?.role === 'user' || freshSet.has(m)) && messageHasAttachments(m, { readFile, cwd }),
       )
       if (!currentTurnHasAttachments) {
+        // Walk back up to MAX_REPLAY_IMAGE_LOOKBACK_TURNS direct user turns
+        // (regardless of intervening tool calls) so switching models after
+        // sending an image preserves that image without re-uploading ancient ones.
         let prevUserIdx = -1
-        for (let i = lastUserIdx - 1; i >= 0; i--) {
-          if (isDirectUserMessage(messages[i])) { prevUserIdx = i; break }
+        let scanned = 0
+        let foundPrior = false
+        for (let i = lastUserIdx - 1; i >= 0 && scanned < MAX_REPLAY_IMAGE_LOOKBACK_TURNS; i--) {
+          if (!isDirectUserMessage(messages[i])) continue
+          if (prevUserIdx < 0) prevUserIdx = i
+          scanned++
+          if (messageHasAttachments(messages[i], { readFile, cwd }) && !freshSet.has(messages[i])) {
+            selectedHistory.push(messages[i])
+            foundPrior = true
+            break
+          }
         }
-        if (prevUserIdx >= 0) {
-          const hasToolBetween = messages.slice(prevUserIdx + 1, lastUserIdx).some((m) => m?.role === 'tool')
-          if (!hasToolBetween && !freshSet.has(messages[prevUserIdx])) {
-            selectedHistory.push(messages[prevUserIdx])
+        // Fallback: if no recent user image, keep the latest tool image from the immediately preceding turn.
+        if (!foundPrior) {
+          for (let i = lastUserIdx - 1; i > prevUserIdx; i--) {
+            if (messages[i]?.role === 'tool' && !freshSet.has(messages[i]) && messageHasAttachments(messages[i], { readFile, cwd })) {
+              selectedHistory.push(messages[i])
+              break
+            }
           }
         }
       }
@@ -2294,20 +2320,22 @@ export class GeminiWebAdapter {
       const fitsSingleTurn = (text) => Buffer.byteLength(text, 'utf8') <= MAX_REPLAY_PROMPT_BYTES
         && doubleEscapedBytes(text) <= MAX_REPLAY_ESCAPED_BYTES
       if (!fitsSingleTurn(prompt)) {
-        // Non-auxiliary turns never chunk-seed: Gemini Web truncates oversized
-        // historical seed turns to ~5 KB on the next turn, silently dropping
-        // earlier history and tool/system preambles. Fail fast so DSH compacts.
-        if (threaded || !isAuxiliary) {
+        // A single threaded incremental turn cannot exceed the cliff; fail fast.
+        if (threaded) {
           throw new GeminiWebError(
             `Prompt size (${lastPromptBytes} bytes) exceeds Gemini Web's safe single-turn limit (${MAX_REPLAY_PROMPT_BYTES} bytes / ${MAX_REPLAY_ESCAPED_BYTES} escaped bytes); ${retryHint}`,
             CODES.CONTEXT_WINDOW_EXCEEDED,
             { retryable: false },
           )
         }
-        if (lastPromptBytes > MAX_AUX_REPLAY_CHUNKS * MAX_REPLAY_PROMPT_BYTES) {
+        // Unthreaded replays above the single-turn cliff use stateless rolling
+        // summary + right-aligned verbatim tail (bounded by maxChunks) so model
+        // switches in long chats succeed and preserve recent attachments.
+        const maxChunks = isAuxiliary ? MAX_AUX_REPLAY_CHUNKS : MAX_REPLAY_CHUNKS
+        if (lastPromptBytes > maxChunks * MAX_REPLAY_PROMPT_BYTES) {
           const estChunks = Math.ceil(lastPromptBytes / REPLAY_CHUNK_BYTES)
           throw new GeminiWebError(
-            `Prompt size (${lastPromptBytes} bytes, ~${estChunks} chunks) exceeds Gemini Web's replay ceiling (${MAX_AUX_REPLAY_CHUNKS} chunks); ${retryHint}`,
+            `Prompt size (${lastPromptBytes} bytes, ~${estChunks} chunks) exceeds Gemini Web's replay ceiling (${maxChunks} chunks); ${retryHint}`,
             CODES.CONTEXT_WINDOW_EXCEEDED,
             { retryable: false },
           )
@@ -2325,9 +2353,9 @@ export class GeminiWebAdapter {
         }
         const { prefix, tail } = splitReplayTail(maskedBody, tailMaxBytes, tailMaxEscaped)
         const prefixChunks = prefix === '' ? [] : splitReplayChunks(prefix, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES)
-        if (prefixChunks.length + 1 > MAX_AUX_REPLAY_CHUNKS) {
+        if (prefixChunks.length + 1 > maxChunks) {
           throw new GeminiWebError(
-            `Prompt size (${lastPromptBytes} bytes, ${prefixChunks.length + 1} chunks) exceeds Gemini Web's replay ceiling (${MAX_AUX_REPLAY_CHUNKS} chunks); ${retryHint}`,
+            `Prompt size (${lastPromptBytes} bytes, ${prefixChunks.length + 1} chunks) exceeds Gemini Web's replay ceiling (${maxChunks} chunks); ${retryHint}`,
             CODES.CONTEXT_WINDOW_EXCEEDED,
             { retryable: false },
           )

@@ -655,7 +655,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("non-auxiliary prompt exceeding MaxReplayPromptBytes fails fast with CONTEXT_WINDOW_EXCEEDED before network calls", func(t *testing.T) {
+	t.Run("non-auxiliary prompt exceeding MaxReplayPromptBytes rolls summary up to MaxReplayChunks and fails fast past cap", func(t *testing.T) {
 		var calls atomic.Int32
 		srv := makeServer("ok", &calls)
 		defer srv.Close()
@@ -664,8 +664,21 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
 		adapter := NewAdapter(client, sessions, "zh-CN")
 
-		overCap := strings.Repeat("x", MaxReplayPromptBytes+4096)
-		_, err := adapter.Complete(context.Background(), ChatRequest{
+		withinCap := strings.Repeat("x", MaxReplayPromptBytes+4096)
+		res, err := adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-neon",
+			Messages: []ChatMessage{{Role: "user", Content: withinCap}},
+		}, StreamCallbacks{})
+		if err != nil || res == nil || res.Content != "ok" {
+			t.Fatalf("expected rolling replay within MaxReplayChunks to succeed, got res=%+v err=%v", res, err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 StreamGenerate calls (1 summary + 1 final), got %d", calls.Load())
+		}
+
+		calls.Store(0)
+		overCap := strings.Repeat("x", MaxReplayChunks*MaxReplayPromptBytes+4096)
+		_, err = adapter.Complete(context.Background(), ChatRequest{
 			Model:    "gemini-neon",
 			Messages: []ChatMessage{{Role: "user", Content: overCap}},
 		}, StreamCallbacks{})
@@ -865,7 +878,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("pure-chat follow-up attachments = %q, want PREV", got)
 		}
 
-		// 3. Text follow-up after a tool turn: does NOT re-upload prevUser image.
+		// 3. Text follow-up after a tool turn: retains recent prevUser image across tool calls.
 		msgsAfterTool := []ChatMessage{
 			imgMsg("user", "UFJFVg==", "prev image"), // PREV
 			{Role: "assistant", Content: "calling tool"},
@@ -874,8 +887,36 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "user", Content: "next unrelated question"},
 		}
 		_, atts3 := formatFullReplay("", msgsAfterTool)
-		if len(atts3) != 0 {
-			t.Fatalf("follow-up after tool turn should drop prev image, got %v", gotData(atts3))
+		if got := strings.Join(gotData(atts3), ","); got != "PREV" {
+			t.Fatalf("follow-up after tool turn attachments = %q, want PREV", got)
+		}
+
+		// 4. Tool image fallback when no recent user image; ancient image > lookback dropped.
+		msgsToolFallback := []ChatMessage{
+			imgMsg("user", "QU5DSUVOVA==", "ancient"), // ANCIENT (> 3 turns ago)
+			{Role: "assistant", Content: "r1"},
+			{Role: "user", Content: "turn 2"},
+			{Role: "assistant", Content: "r2"},
+			{Role: "user", Content: "turn 3"},
+			{Role: "assistant", Content: "r3"},
+			{Role: "user", Content: "turn 4"},
+			{Role: "assistant", Content: "calling read_image"},
+			imgMsg("tool", "VE9PTF9JTUc=", "tool img"), // TOOL_IMG
+			{Role: "assistant", Content: "saw tool img"},
+			{Role: "user", Content: "follow-up on tool image"},
+		}
+		_, atts4 := formatFullReplay("", msgsToolFallback)
+		if got := strings.Join(gotData(atts4), ","); got != "TOOL_IMG" {
+			t.Fatalf("tool-image fallback attachments = %q, want TOOL_IMG", got)
+		}
+
+		imgOnly := ChatMessage{Role: "user", Content: []any{map[string]any{"type": "input_image", "url": "data:image/png;base64,UFJF\nVg=="}}}
+		line, imgOnlyAtts := formatMessageLine(imgOnly)
+		if line != "User: [1 image(s)]" || len(imgOnlyAtts) != 1 {
+			t.Fatalf("image-only formatMessageLine = (%q, %d), want (User: [1 image(s)], 1)", line, len(imgOnlyAtts))
+		}
+		if !isDirectUserMessage(ChatMessage{Role: "user", Content: []any{map[string]any{"type": "text", "text": "<system-reminder>meta</system-reminder>"}, map[string]any{"type": "image_url", "image_url": "data:image/png;base64,UFJFVg=="}}}) {
+			t.Fatal("expected user message with attachment and system-reminder text to count as direct user message")
 		}
 	})
 

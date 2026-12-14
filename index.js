@@ -17,7 +17,7 @@
  */
 
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, GeminiWebAdapter } from './src/adapter.mjs'
-import { MAX_UPLOAD_FILE_BYTES, mediaTypeForFilename, readLocalMediaFile } from './src/media.mjs'
+import { isAttachableMediaType, MAX_UPLOAD_FILE_BYTES, mediaTypeForFilename, readLocalMediaFile } from './src/media.mjs'
 import { credHash, SessionManager } from './src/session.mjs'
 import { defaultSiteClient } from './src/site.mjs'
 
@@ -454,7 +454,8 @@ export function apply(ctx, config) {
   const readFile = async (ref, signal) => {
     const attachments = ctx.get('attachments')
     if (attachments === undefined) return undefined
-    const mediaType = mediaTypeForFilename(ref?.name)
+    const refType = typeof ref?.mediaType === 'string' ? ref.mediaType : undefined
+    const mediaType = mediaTypeForFilename(ref?.name) ?? (isAttachableMediaType(refType) || refType?.startsWith('image/') ? refType : undefined)
     if (mediaType === undefined) return undefined
     try {
       const hostPath = typeof attachments.fileHostPath === 'function' ? attachments.fileHostPath(ref) : undefined

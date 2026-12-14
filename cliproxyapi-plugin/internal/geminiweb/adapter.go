@@ -45,6 +45,12 @@ const (
 
 	// MaxAuxReplayChunks caps rolling-summary + tail turns for auxiliary calls such as compaction.
 	MaxAuxReplayChunks = 12
+
+	// MaxReplayChunks caps stateless rolling-summary + tail turns for non-auxiliary unthreaded replays.
+	MaxReplayChunks = 4
+
+	// MaxReplayImageLookbackTurns bounds how many prior direct user turns unthreaded replay scans for images.
+	MaxReplayImageLookbackTurns = 3
 )
 
 // ChatMessage is an OpenAI-compatible chat message.
@@ -186,7 +192,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 	tools, allowedTools := normalizeTools(req.Tools)
 	sysPrompt, nonSys := splitSystemAndMessages(req.Messages)
 	head := buildHead(tools, sysPrompt, isAuxiliary)
-	headHash := hashString(head)
+	headHash := hashString(model + "\x00" + head)
 	threadKey := computeThreadKey(req.User, nonSys)
 
 	var (
@@ -291,21 +297,22 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		var prefixChunks []string
 		var tail string
 		if !fitsSingleTurn(promptText) {
-			// Non-auxiliary turns never chunk-seed: Gemini Web truncates oversized
-			// historical seed turns to ~5 KB on the next turn, silently dropping
-			// earlier history and tool/system preambles. Fail fast so callers compact.
-			if activeThread != nil || !isAuxiliary {
+			if activeThread != nil {
 				return nil, &Error{
 					Code:      CodeContextWindowExceeded,
 					Message:   fmt.Sprintf("prompt size (%d bytes, %d escaped bytes) exceeds Gemini Web's safe single-turn limit (%d / %d bytes); %s", origPromptBytes, doubleEscapedBytes(promptText), MaxReplayPromptBytes, MaxReplayEscapedBytes, retryHint),
 					Retryable: false,
 				}
 			}
-			if origPromptBytes > MaxAuxReplayChunks*MaxReplayPromptBytes {
+			maxChunks := MaxReplayChunks
+			if isAuxiliary {
+				maxChunks = MaxAuxReplayChunks
+			}
+			if origPromptBytes > maxChunks*MaxReplayPromptBytes {
 				estChunks := (origPromptBytes + MaxReplayPromptBytes - 1) / MaxReplayPromptBytes
 				return nil, &Error{
 					Code:      CodeContextWindowExceeded,
-					Message:   fmt.Sprintf("prompt size (%d bytes, ~%d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, estChunks, MaxAuxReplayChunks, retryHint),
+					Message:   fmt.Sprintf("prompt size (%d bytes, ~%d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, estChunks, maxChunks, retryHint),
 					Retryable: false,
 				}
 			}
@@ -323,10 +330,10 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			if prefix != "" {
 				prefixChunks = splitReplayChunks(prefix, ReplayChunkBytes, ReplayChunkEscapedBytes)
 			}
-			if len(prefixChunks)+1 > MaxAuxReplayChunks {
+			if len(prefixChunks)+1 > maxChunks {
 				return nil, &Error{
 					Code:      CodeContextWindowExceeded,
-					Message:   fmt.Sprintf("prompt size (%d bytes, %d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, len(prefixChunks)+1, MaxAuxReplayChunks, retryHint),
+					Message:   fmt.Sprintf("prompt size (%d bytes, %d chunks) exceeds Gemini Web's chunked replay limit (%d chunks); %s", origPromptBytes, len(prefixChunks)+1, maxChunks, retryHint),
 					Retryable: false,
 				}
 			}
@@ -958,9 +965,12 @@ func isDirectUserMessage(m ChatMessage) bool {
 		return false
 	}
 	text, attCount := extractTextAndAttachmentCount(m.Content)
+	if attCount > 0 {
+		return true
+	}
 	trimmed := strings.TrimLeft(text, " \t\r\n")
 	if trimmed == "" {
-		return attCount > 0
+		return false
 	}
 	if strings.HasPrefix(trimmed, "<system-reminder>") {
 		return false
@@ -1049,6 +1059,9 @@ func extractMessageContent(content any) (string, []RawAttachment) {
 				case map[string]any:
 					rawURL, _ = iu["url"].(string)
 				}
+				if rawURL == "" {
+					rawURL, _ = m["url"].(string)
+				}
 				if att, ok := decodeDataURL(rawURL, idx); ok {
 					atts = append(atts, att)
 				}
@@ -1078,7 +1091,8 @@ func decodeDataURL(raw string, idx int) (RawAttachment, bool) {
 	if mediaType == "" {
 		mediaType = "image/png"
 	}
-	data, err := base64.StdEncoding.DecodeString(payload)
+	cleanPayload := strings.NewReplacer("\r", "", "\n", "", " ", "", "\t", "").Replace(payload)
+	data, err := base64.StdEncoding.DecodeString(cleanPayload)
 	if err != nil || len(data) == 0 {
 		return RawAttachment{}, false
 	}
@@ -1119,6 +1133,9 @@ func formatMessageLine(m ChatMessage) (string, []RawAttachment) {
 		}
 		return label + ":\n" + text, atts
 	default:
+		if strings.TrimSpace(text) == "" && len(atts) > 0 {
+			return fmt.Sprintf("User: [%d image(s)]", len(atts)), atts
+		}
 		return "User: " + text, atts
 	}
 }
@@ -1292,12 +1309,8 @@ func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment)
 		lastUserIdx, prevUserIdx := -1, -1
 		for i := len(msgs) - 1; i >= 0; i-- {
 			if isDirectUserMessage(msgs[i]) {
-				if lastUserIdx < 0 {
-					lastUserIdx = i
-				} else {
-					prevUserIdx = i
-					break
-				}
+				lastUserIdx = i
+				break
 			}
 		}
 		lines := make([]string, 0, len(msgs))
@@ -1324,29 +1337,43 @@ func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment)
 				}
 			}
 		}
-		keepPrevUser := false
-		if !hasAttFromLastUser && prevUserIdx >= 0 && lastUserIdx > prevUserIdx {
-			hasToolBetween := false
-			for i := prevUserIdx + 1; i < lastUserIdx; i++ {
-				if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "tool" {
-					hasToolBetween = true
+		priorAttIdx := -1
+		if !hasAttFromLastUser && lastUserIdx >= 0 {
+			scanned := 0
+			for i := lastUserIdx - 1; i >= 0 && scanned < MaxReplayImageLookbackTurns; i-- {
+				if !isDirectUserMessage(msgs[i]) {
+					continue
+				}
+				if prevUserIdx < 0 {
+					prevUserIdx = i
+				}
+				scanned++
+				if i < freshStart && len(msgAtts[i]) > 0 {
+					priorAttIdx = i
 					break
 				}
 			}
-			keepPrevUser = !hasToolBetween
+			if priorAttIdx < 0 {
+				for i := lastUserIdx - 1; i > prevUserIdx; i-- {
+					if i < freshStart && strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "tool" && len(msgAtts[i]) > 0 {
+						priorAttIdx = i
+						break
+					}
+				}
+			}
 		}
 		for i, a := range msgAtts {
 			if len(a) == 0 {
 				continue
 			}
-			if i >= freshStart {
+			if i >= freshStart || i == priorAttIdx {
 				atts = append(atts, a...)
 				continue
 			}
 			if strings.ToLower(strings.TrimSpace(msgs[i].Role)) != "user" {
 				continue
 			}
-			if (lastUserIdx >= 0 && i >= lastUserIdx) || (keepPrevUser && i == prevUserIdx) {
+			if lastUserIdx >= 0 && i >= lastUserIdx {
 				atts = append(atts, a...)
 			}
 		}

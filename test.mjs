@@ -9,7 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks, splitReplayTail, truncateToLimits } from './src/adapter.mjs'
+import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks, splitReplayTail, truncateToLimits } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -1050,7 +1050,7 @@ await check('a replayed history applies smart attachment filtering (current user
   })
   assert.deepEqual(readIds2, ['sha256:prev-user'], 'pure chat follow-up retains previous user image only')
 
-  // 3. Tool call between prevUser and lastUser blocks carrying over prevUser image.
+  // 3. Tool call between prevUser and lastUser still carries over prevUser image (model switch after tool-using turn).
   const readIds3 = []
   const msgs3 = [
     { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:prev-with-tool', mediaType: 'image/png', bytes: 1, name: 'p.png' } }, { type: 'text', text: 'old task with tool' }] },
@@ -1066,7 +1066,70 @@ await check('a replayed history applies smart attachment filtering (current user
     },
     messages: msgs3,
   })
-  assert.deepEqual(readIds3, [], 'does not carry over prevUser image across a tool-using turn')
+  assert.deepEqual(readIds3, ['sha256:prev-with-tool'], 'carries over prevUser image across an intervening tool-using turn')
+
+  // 4. Multi-turn lookback keeps an image within MAX_REPLAY_IMAGE_LOOKBACK_TURNS (3) and drops older ones.
+  const readIds4 = []
+  const msgs4 = [
+    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:turn-0', mediaType: 'image/png', bytes: 1, name: 't0.png' } }, { type: 'text', text: 'turn 0' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'r0' }] },
+    { role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'r1' }] },
+    { role: 'user', content: [{ type: 'text', text: 'turn 2' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'r2' }] },
+    { role: 'user', content: [{ type: 'text', text: 'turn 3' }] },
+  ]
+  await sentBodies({
+    readImage: async (ref) => {
+      readIds4.push(ref.attachmentId)
+      return { data: new Uint8Array([1]), mediaType: 'image/png' }
+    },
+    messages: msgs4,
+  })
+  assert.deepEqual(readIds4, ['sha256:turn-0'], 'retains user image 3 turns back')
+
+  const readIds4b = []
+  await sentBodies({
+    readImage: async (ref) => {
+      readIds4b.push(ref.attachmentId)
+      return { data: new Uint8Array([1]), mediaType: 'image/png' }
+    },
+    messages: [
+      ...msgs4,
+      { role: 'assistant', content: [{ type: 'text', text: 'r3' }] },
+      { role: 'user', content: [{ type: 'text', text: 'turn 4' }] },
+    ],
+  })
+  assert.deepEqual(readIds4b, [], 'drops user image beyond lookback window')
+
+  // 5. Previous turn read_image tool attachment survives when no recent user message has images.
+  const readIds5 = []
+  const msgs5 = [
+    { role: 'user', content: [{ type: 'text', text: 'open screenshot.png' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read_image', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'image', attachment: { attachmentId: 'sha256:prev-tool-img', mediaType: 'image/png', bytes: 1, name: 's.png' } }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'I see a button' }] },
+    { role: 'user', content: [{ type: 'text', text: 'what color is it?' }] },
+  ]
+  await sentBodies({
+    readImage: async (ref) => {
+      readIds5.push(ref.attachmentId)
+      return { data: new Uint8Array([1]), mediaType: 'image/png' }
+    },
+    messages: msgs5,
+  })
+  assert.deepEqual(readIds5, ['sha256:prev-tool-img'], 'falls back to previous-turn tool image when no recent user image exists')
+
+  // 6. Pure-image user turn emits a [1 image] text anchor in the prompt.
+  const sent6 = await sentBodies({
+    readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+    messages: [
+      { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:only-img', mediaType: 'image/png', bytes: 1, name: 'only.png' } }] },
+    ],
+  })
+  const gen6 = sent6.find((entry) => entry.url.includes('StreamGenerate'))
+  const decoded6 = decodeURIComponent(gen6.body.replace(/\+/g, ' '))
+  assert.ok(decoded6.includes('[1 image]'), 'pure-image user turn includes [1 image] anchor')
 })
 
 await check('every parallel tool result reaches the prompt', async () => {
@@ -2826,7 +2889,70 @@ await check('a history past the prompt ceiling still reaches the site, so compac
   assert.ok(bodies.length > 0, 'a multi-megabyte summary reached the site')
 })
 
-await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with CONTEXT_WINDOW_EXCEEDED before upload', async () => {
+await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES rolls summary up to MAX_REPLAY_CHUNKS with image intact and fails fast past cap', async () => {
+  // 1. Within MAX_REPLAY_CHUNKS (~1.1 MiB), non-auxiliary unthreaded replay rolls summary + verbatim tail,
+  // uploads the user image on the final turn, and caches the resulting thread.
+  const rollCalls = []
+  let rollImageReads = 0
+  const rollSite = {
+    streamTurn: async (_session, payload, onGrow) => {
+      rollCalls.push({ payload, hasOnGrow: typeof onGrow === 'function' })
+      if (rollCalls.length === 1) {
+        return { text: 'ROLLING_PREFIX_SUMMARY', steps: [], conv: 'c-roll-1', resp: 'r-roll-1', media: [] }
+      }
+      onGrow?.({ steps: [], text: 'I can see the screenshot clearly.', media: [] })
+      return { text: 'I can see the screenshot clearly.', steps: [], conv: 'c-roll-final', resp: 'r-roll-final', media: [] }
+    },
+    uploadImage: async () => ({ token: 'tok-roll-img', filename: 'shot.png' }),
+  }
+  const rollAdapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-roll', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => ({ base: 'https://x', carId: 'car-roll', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => {
+      rollImageReads++
+      return { data: new Uint8Array([1, 2, 3]), mediaType: 'image/png' }
+    },
+    site: rollSite,
+  })
+  const oldHistory = 'historical context line. '.repeat(35_000)
+  const rollMsgs = [
+    { role: 'user', content: [{ type: 'text', text: oldHistory }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'understood earlier work' }] },
+    {
+      role: 'user',
+      content: [
+        { type: 'image', attachment: { attachmentId: 'sha256:recent-shot', mediaType: 'image/png', bytes: 3, name: 'shot.png' } },
+        { type: 'text', text: 'Look at this screenshot after switching models.' },
+      ],
+    },
+  ]
+  let finalText = ''
+  for await (const ev of rollAdapter.generate({ model: 'gemini-neon', messages: rollMsgs })) {
+    if (ev.type === 'text-delta') finalText += ev.text
+  }
+  assert.equal(finalText, 'I can see the screenshot clearly.')
+  assert.equal(rollCalls.length, 2, 'runs 1 stateless summary turn + 1 final answer turn')
+  assert.equal(rollCalls[0].payload.inner[2], null, 'summary turn is stateless')
+  assert.equal(rollCalls[0].payload.inner[0][3], null, 'summary turn does not upload images')
+  assert.equal(rollCalls[1].payload.inner[2], null, 'final turn is stateless')
+  assert.equal(rollCalls[1].payload.inner[0][3]?.length, 1, 'final turn uploads the recent user image')
+  assert.equal(rollImageReads, 1, 'image is read once for the final turn')
+  assert.ok(rollCalls[1].payload.inner[0][0].includes('ROLLING_PREFIX_SUMMARY'), 'final turn carries rolling summary')
+  assert.ok(rollCalls[1].payload.inner[0][0].includes('Look at this screenshot after switching models.'), 'final turn preserves verbatim tail')
+  // Follow-up turn hits the cached thread even if an earlier image block is marked offloaded.
+  rollMsgs[2].content[0].offloaded = true
+  rollMsgs.push({ role: 'assistant', content: [{ type: 'text', text: 'I can see the screenshot clearly.' }] })
+  rollMsgs.push({ role: 'user', content: [{ type: 'text', text: 'great, next step?' }] })
+  for await (const _ of rollAdapter.generate({ model: 'gemini-neon', messages: rollMsgs })) {}
+  assert.equal(rollCalls.length, 3, 'follow-up turn reuses cached thread in a single call')
+  assert.equal(rollCalls[2].payload.inner[2]?.[0], 'c-roll-final', 'follow-up continues the cached thread')
+
+  // 2. Past MAX_REPLAY_CHUNKS, non-auxiliary prompt fails fast with CONTEXT_WINDOW_EXCEEDED before network/upload.
   const bodies = []
   let imageReads = 0
   globalThis.fetch = async (url, init) => {
@@ -2846,7 +2972,7 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with
       return { data: new Uint8Array([1]), mediaType: 'image/png' }
     },
   })
-  const overSingle = 'x'.repeat(MAX_REPLAY_PROMPT_BYTES + 4096)
+  const overCap = 'x'.repeat(MAX_REPLAY_CHUNKS * MAX_REPLAY_PROMPT_BYTES + 4096)
   let caught
   try {
     for await (const _ of adapter.generate({
@@ -2855,7 +2981,7 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with
         role: 'user',
         content: [
           { type: 'image', attachment: { attachmentId: 'sha256:img', mediaType: 'image/png', bytes: 1, name: 'a.png' } },
-          { type: 'text', text: overSingle },
+          { type: 'text', text: overCap },
         ],
       }],
     })) {}
@@ -2865,17 +2991,17 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES fails fast with
   assert.equal(caught?.code, CODES.CONTEXT_WINDOW_EXCEEDED, 'oversized non-auxiliary prompt reports CONTEXT_WINDOW_EXCEEDED')
   assert.equal(caught?.retryable, false, 'error is non-retryable so DSH compacts immediately')
   assert.equal(bodies.length, 0, 'fails fast before hitting the network')
-  assert.equal(imageReads, 0, 'skips attachment upload when prompt exceeds MAX_REPLAY_PROMPT_BYTES')
+  assert.equal(imageReads, 0, 'skips attachment upload when prompt exceeds MAX_REPLAY_CHUNKS')
 
-  // Auxiliary compaction call of the same size chunk-seeds under MAX_AUX_REPLAY_CHUNKS.
+  // Auxiliary compaction call of the same size still rolls under MAX_AUX_REPLAY_CHUNKS.
   try {
     for await (const _ of adapter.generate({
       model: 'gemini-neon',
       purpose: 'compaction',
-      messages: [{ role: 'user', content: [{ type: 'text', text: overSingle }] }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: overCap }] }],
     })) {}
   } catch {}
-  assert.ok(bodies.length > 0, 'auxiliary compaction chunk-seeds past single-turn limit')
+  assert.ok(bodies.length > 0, 'auxiliary compaction rolls past non-auxiliary MAX_REPLAY_CHUNKS cap')
 })
 
 await check('auxiliary compaction uses stateless rolling summary + right-aligned tail up to MAX_AUX_REPLAY_CHUNKS', async () => {
