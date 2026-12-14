@@ -400,7 +400,7 @@ function mayBeEnvelope(text) {
 }
 
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
-const THREADED_TOOLS_REMINDER = 'You are in a local session, not a sandbox, and tool calls run on the user\'s machine. To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.'
+const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings) and the client will execute it and return the result; otherwise reply in prose.'
 
 function requiredParamsOf(tool) {
   const req = tool?.parameters?.required
@@ -450,7 +450,7 @@ function missingArgsRetryPrompt(summary) {
  * Overrides Gemini-Web's built-in web-app assumptions (cloud sandbox, Canvas/web UI)
  * while preserving native image/video/audio generation.
  */
-const HOST_ENVIRONMENT_NOTE = 'You are running inside a local client session, not an isolated sandbox or cloud workspace. Any offered tools execute locally on the user\'s machine under session permissions, so call them directly for local files, shell tasks, and deliverables. Never claim you are in a sandbox or cloud workspace, or that you cannot access the user\'s machine or this session\'s tools. The user is interacting through this client and cannot see Gemini\'s web UI or Canvas, so never refer to them. Attachments and deliverables go through the client, where your native generated images, video, and audio are automatically saved and shown locally.'
+const HOST_ENVIRONMENT_NOTE = 'This session runs through a local client bridge on the user\'s machine. Any tools declared above are executed by that client—not your built-in runtime—so they are intentionally absent from your native tool list. When you reply with ONLY a {"tool_calls":[...]} JSON object, the client intercepts it, runs those calls locally under session permissions, and returns the real results; use them directly for local files, shell commands, and host actions. The user cannot see Gemini\'s web UI or Canvas, so do not refer to them. Attachments and deliverables pass through the client, which automatically saves and displays your native generated images, video, and audio locally.'
 
 /** Independent Markdown link formatting rule for Gemini-Web's backslash stripping, aligned with DSH `<...>` link syntax. */
 const MARKDOWN_LINK_NOTE = 'In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., [file](<C:/Users/name/.dir/file>)) so backslashes before punctuation like \\. are not stripped.'

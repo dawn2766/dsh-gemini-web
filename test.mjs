@@ -4575,19 +4575,19 @@ await check('host environment and markdown link notes inject on non-auxiliary he
   for await (const _ of adapter.generate({ model: 'gemini-neon', system, messages: [{ role: 'user', content: [{ type: 'text', text: 'no-tools' }] }] })) {}
   for await (const _ of adapter.generate({ model: 'gemini-neon', system, purpose: 'compaction', tools, messages: [{ role: 'user', content: [{ type: 'text', text: 'compact' }] }] })) {}
   assert.equal(prompts.length, 4)
-  assert.ok(prompts[0].includes('The user is interacting through this client and cannot see Gemini\'s web UI or Canvas, so never refer to them.'), 'turn 1 head includes portable host environment note')
-  assert.ok(prompts[0].includes('execute locally on the user\'s machine'), 'turn 1 head clarifies local machine tool execution')
-  assert.ok(prompts[0].includes('automatically saved and shown locally'), 'turn 1 head clarifies auto-save and local display for generated media')
+  assert.ok(prompts[0].includes('The user cannot see Gemini\'s web UI or Canvas, so do not refer to them.'), 'turn 1 head includes portable host environment note')
+  assert.ok(prompts[0].includes('runs those calls locally under session permissions'), 'turn 1 head clarifies local machine tool execution')
+  assert.ok(prompts[0].includes('automatically saves and displays your native generated images, video, and audio locally'), 'turn 1 head clarifies auto-save and local display for generated media')
   assert.ok(prompts[0].includes('[file](<C:/Users/name/.dir/file>)'), 'turn 1 head aligns forward-slash link example with DSH angle-bracket syntax')
   assert.ok(
-    prompts[0].indexOf(system) < prompts[0].indexOf('The user is interacting through this client')
-      && prompts[0].indexOf('The user is interacting through this client') < prompts[0].indexOf('In Markdown file links,'),
+    prompts[0].indexOf(system) < prompts[0].indexOf('This session runs through a local client bridge')
+      && prompts[0].indexOf('This session runs through a local client bridge') < prompts[0].indexOf('In Markdown file links,'),
     'host environment and markdown notes follow system prompt at tail of head',
   )
-  assert.ok(prompts[1].startsWith('You are in a local session, not a sandbox, and tool calls run on the user\'s machine. To call a tool, reply with ONLY'), 'turn 2 keeps compact local-session and protocol reminder')
+  assert.ok(prompts[1].startsWith('Client tool bridge is active: to run a declared tool locally, reply with ONLY'), 'turn 2 keeps compact client-bridge and protocol reminder')
   assert.ok(!prompts[1].includes('cannot see Gemini\'s web UI or Canvas'), 'turn 2 omits host environment note')
   assert.ok(!prompts[1].includes('forward slashes'), 'turn 2 omits forward-slash link rule')
-  assert.ok(prompts[2].includes('The user is interacting through this client and cannot see Gemini\'s web UI or Canvas'), 'non-auxiliary turn without tools still gets host environment note')
+  assert.ok(prompts[2].includes('The user cannot see Gemini\'s web UI or Canvas'), 'non-auxiliary turn without tools still gets host environment note')
   assert.ok(prompts[2].includes('forward slashes (/) even for Windows paths'), 'non-auxiliary turn without tools still gets forward-slash link rule')
   assert.ok(!prompts[2].includes('You can call these tools:'), 'turn without tools omits tool preamble')
   assert.ok(prompts[3].includes('You can call these tools:'), 'auxiliary turn with tools keeps pure tool preamble')
