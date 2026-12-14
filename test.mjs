@@ -812,6 +812,7 @@ const sentBodies = async (options) => {
     sessions: { ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }), warm() {}, invalidate() {} },
     readAccount: async () => ({}),
     readImage: options.readImage,
+    imageHostPath: options.imageHostPath,
   })
   globalThis.fetch = async (url, init) => {
     sent.push({ url: String(url), body: init?.body, headers: init?.headers })
@@ -1130,6 +1131,26 @@ await check('a replayed history applies smart attachment filtering (current user
   const gen6 = sent6.find((entry) => entry.url.includes('StreamGenerate'))
   const decoded6 = decodeURIComponent(gen6.body.replace(/\+/g, ' '))
   assert.ok(decoded6.includes('[1 image]'), 'pure-image user turn includes [1 image] anchor')
+
+  // 7. Dropped user images in unthreaded replay retain their host file path while uploaded images do not.
+  const readIds7 = []
+  const sent7 = await sentBodies({
+    readImage: async (ref) => {
+      readIds7.push(ref.attachmentId)
+      return { data: new Uint8Array([1]), mediaType: 'image/png' }
+    },
+    imageHostPath: (ref) => `C:/dsh/cache/${ref.name}`,
+    messages: [
+      { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:dropped-a', mediaType: 'image/png', bytes: 1, name: 'a.png' } }, { type: 'text', text: 'first shot' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'saw first' }] },
+      { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:kept-b', mediaType: 'image/png', bytes: 1, name: 'b.png' } }, { type: 'text', text: 'compare with second' }] },
+    ],
+  })
+  assert.deepEqual(readIds7, ['sha256:kept-b'], 'only current turn image is uploaded')
+  const gen7 = sent7.find((entry) => entry.url.includes('StreamGenerate'))
+  const prompt7 = JSON.parse(JSON.parse(new URLSearchParams(gen7.body).get('f.req'))[1])[0][0]
+  assert.ok(prompt7.includes('User: first shot [1 image omitted: C:/dsh/cache/a.png]'), 'dropped user image preserves host path')
+  assert.ok(!prompt7.includes('b.png'), 'uploaded current image is not marked omitted')
 })
 
 await check('every parallel tool result reaches the prompt', async () => {

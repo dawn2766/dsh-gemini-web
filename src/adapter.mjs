@@ -624,7 +624,7 @@ function isDeveloperMessage(message) {
 }
 
 /** Render one message into its replayed transcript lines without silent truncation. */
-function messageReplayLines(message) {
+function messageReplayLines(message, uploadedMessages, imageHostPath) {
   if (message.role === 'tool') {
     const text = textOf(message)
     const images = imageCountOf(message)
@@ -635,7 +635,7 @@ function messageReplayLines(message) {
   }
   const lines = []
   if (textOf(message) !== '' || imageCountOf(message) > 0) {
-    lines.push(transcriptLine(message))
+    lines.push(transcriptLine(message, uploadedMessages, imageHostPath))
   }
   for (const block of Array.isArray(message.content) ? message.content : []) {
     if (block?.type !== 'tool-call') continue
@@ -751,18 +751,31 @@ function estimateContextTokens(head, messages) {
 }
 
 /** One replayed message as one line of transcript. */
-function transcriptLine(message) {
+function transcriptLine(message, uploadedMessages, imageHostPath) {
   const text = textOf(message)
   const images = imageCountOf(message)
-  const picture = images === 0 ? '' : ` [${images} image${images === 1 ? '' : 's'}]`
-  return `${message.role === 'assistant' ? 'Assistant' : 'User'}: ${text}${picture}`
+  const omitted = []
+  if (images > 0 && message.role === 'user' && uploadedMessages !== undefined && !uploadedMessages.has(message) && Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (block?.type !== 'image' || block.offloaded === true) continue
+      const hostPath = imageHostPath(block.attachment)
+      if (typeof hostPath === 'string' && hostPath.length > 0) omitted.push(hostPath)
+    }
+  }
+  const picture = images === 0
+    ? ''
+    : (omitted.length > 0
+      ? `[${images} image${images === 1 ? '' : 's'} omitted: ${omitted.join(', ')}]`
+      : `[${images} image${images === 1 ? '' : 's'}]`)
+  const body = picture === '' ? text : (text === '' ? picture : `${text} ${picture}`)
+  return `${message.role === 'assistant' ? 'Assistant' : 'User'}: ${body}`
 }
 
 /** Replay earlier messages in exact chronological order. */
-function replayLines(messages) {
+function replayLines(messages, uploadedMessages, imageHostPath) {
   const lines = []
   for (const message of replayWindow(messages)) {
-    lines.push(...messageReplayLines(message))
+    lines.push(...messageReplayLines(message, uploadedMessages, imageHostPath))
   }
   return lines
 }
@@ -810,7 +823,7 @@ function freshToolBlocks(results, toolNames = new Map()) {
  * @param {boolean} [hasTools] - whether tools are offered on this turn.
  * @returns {string} the prompt body.
  */
-function promptOf(messages, head, threaded, hasTools = false) {
+function promptOf(messages, head, threaded, hasTools = false, replayOpts = undefined) {
   const fresh = freshOf(messages)
   const rest = fresh.filter((message) => message.role !== 'system' && message.role !== 'tool' && !isDeveloperMessage(message))
   const results = fresh.filter((message) => message.role === 'tool')
@@ -828,7 +841,11 @@ function promptOf(messages, head, threaded, hasTools = false) {
     const body = parts.join('\n\n')
     return hasTools ? `${THREADED_TOOLS_REMINDER}\n\n${body}` : body
   }
-  const lines = replayLines(messages)
+  const imageHostPath = typeof replayOpts?.imageHostPath === 'function' ? replayOpts.imageHostPath : undefined
+  const uploadedMessages = imageHostPath === undefined
+    ? undefined
+    : new Set(selectAttachmentMessages(messages, false, replayOpts))
+  const lines = replayLines(messages, uploadedMessages, imageHostPath)
   const sections = []
   if (lines.length > 0) {
     sections.push(`以下是此前的对话，请据此继续：\n\n${lines.join('\n\n')}`)
@@ -1685,51 +1702,52 @@ function messageHasAttachments(message, { readFile, cwd }) {
   return false
 }
 
-async function attachmentsOf(messages, threaded, { readImage, readFile, readLocalFile = readLocalMediaFile, cwd, log }, signal) {
-  let considered
-  if (threaded) {
-    considered = freshOf(messages)
-  } else {
-    const fresh = freshOf(messages)
-    const freshSet = new Set(fresh)
-    const lastUserIdx = messages.findLastIndex(isDirectUserMessage)
-    const selectedHistory = []
-    if (lastUserIdx >= 0) {
-      const currentTurnHasAttachments = messages.slice(lastUserIdx).some((m) =>
-        (m?.role === 'user' || freshSet.has(m)) && messageHasAttachments(m, { readFile, cwd }),
-      )
-      if (!currentTurnHasAttachments) {
-        // Walk back up to MAX_REPLAY_IMAGE_LOOKBACK_TURNS direct user turns
-        // (regardless of intervening tool calls) so switching models after
-        // sending an image preserves that image without re-uploading ancient ones.
-        let prevUserIdx = -1
-        let scanned = 0
-        for (let i = lastUserIdx - 1; i >= 0 && scanned < MAX_REPLAY_IMAGE_LOOKBACK_TURNS; i--) {
-          if (!isDirectUserMessage(messages[i])) continue
-          if (prevUserIdx < 0) prevUserIdx = i
-          scanned++
-          if (messageHasAttachments(messages[i], { readFile, cwd }) && !freshSet.has(messages[i])) {
+/** Messages whose binary attachments will be uploaded for this turn. */
+function selectAttachmentMessages(messages, threaded, { readFile, cwd } = {}) {
+  const fresh = freshOf(messages)
+  if (threaded) return fresh
+  const freshSet = new Set(fresh)
+  const lastUserIdx = messages.findLastIndex(isDirectUserMessage)
+  const selectedHistory = []
+  if (lastUserIdx >= 0) {
+    const currentTurnHasAttachments = messages.slice(lastUserIdx).some((m) =>
+      (m?.role === 'user' || freshSet.has(m)) && messageHasAttachments(m, { readFile, cwd }),
+    )
+    if (!currentTurnHasAttachments) {
+      // Walk back up to MAX_REPLAY_IMAGE_LOOKBACK_TURNS direct user turns
+      // (regardless of intervening tool calls) so switching models after
+      // sending an image preserves that image without re-uploading ancient ones.
+      let prevUserIdx = -1
+      let scanned = 0
+      for (let i = lastUserIdx - 1; i >= 0 && scanned < MAX_REPLAY_IMAGE_LOOKBACK_TURNS; i--) {
+        if (!isDirectUserMessage(messages[i])) continue
+        if (prevUserIdx < 0) prevUserIdx = i
+        scanned++
+        if (messageHasAttachments(messages[i], { readFile, cwd }) && !freshSet.has(messages[i])) {
+          selectedHistory.push(messages[i])
+          break
+        }
+      }
+      // Fallback: if no recent user image, keep the latest tool image from the immediately preceding turn.
+      if (selectedHistory.length === 0) {
+        for (let i = lastUserIdx - 1; i > prevUserIdx; i--) {
+          if (messages[i]?.role === 'tool' && !freshSet.has(messages[i]) && messageHasAttachments(messages[i], { readFile, cwd })) {
             selectedHistory.push(messages[i])
             break
           }
         }
-        // Fallback: if no recent user image, keep the latest tool image from the immediately preceding turn.
-        if (selectedHistory.length === 0) {
-          for (let i = lastUserIdx - 1; i > prevUserIdx; i--) {
-            if (messages[i]?.role === 'tool' && !freshSet.has(messages[i]) && messageHasAttachments(messages[i], { readFile, cwd })) {
-              selectedHistory.push(messages[i])
-              break
-            }
-          }
-        }
-      }
-      for (let i = lastUserIdx; i < messages.length; i++) {
-        const m = messages[i]
-        if (m?.role === 'user' && !freshSet.has(m)) selectedHistory.push(m)
       }
     }
-    considered = [...selectedHistory, ...fresh]
+    for (let i = lastUserIdx; i < messages.length; i++) {
+      const m = messages[i]
+      if (m?.role === 'user' && !freshSet.has(m)) selectedHistory.push(m)
+    }
   }
+  return [...selectedHistory, ...fresh]
+}
+
+async function attachmentsOf(messages, threaded, { readImage, readFile, readLocalFile = readLocalMediaFile, cwd, log }, signal) {
+  const considered = selectAttachmentMessages(messages, threaded, { readFile, cwd })
   const items = []
   const seenIds = new Set()
   const seenPaths = new Set()
@@ -2304,7 +2322,11 @@ export class GeminiWebAdapter {
       } else if (threaded) {
         raw = promptOf(options.messages, head, true, hasTools)
       } else {
-        rawBody = promptOf(options.messages, '', false, hasTools)
+        rawBody = promptOf(options.messages, '', false, hasTools, {
+          readFile: this.options.readFile,
+          cwd: resolvedCwd.isWorkspace ? resolvedCwd.cwd : undefined,
+          imageHostPath: this.options.imageHostPath,
+        })
         if (internalExchanges.length > 0) {
           rawBody = `${rawBody}\n\n${formatInternalExchanges(internalExchanges, false)}`
         }

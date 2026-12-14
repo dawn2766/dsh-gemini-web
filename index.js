@@ -440,6 +440,18 @@ export function apply(ctx, config) {
     }
   }
 
+  /** Resolve a stored image reference to its local host path for omitted-replay hints. */
+  const imageHostPath = (ref) => {
+    const attachments = ctx.get('attachments')
+    if (typeof attachments?.imageHostPath !== 'function') return undefined
+    try {
+      const hostPath = attachments.imageHostPath(ref)
+      return typeof hostPath === 'string' && hostPath.length > 0 ? hostPath : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   // The LLM route: one registration, disposed with this plugin's fibre.
   //
   // Deliberately *not* paired with `registerConfigurableProviders`. That directory
@@ -495,6 +507,7 @@ export function apply(ctx, config) {
     readAccount,
     readImage,
     readFile,
+    imageHostPath,
     log,
   })
   ctx.effect(
