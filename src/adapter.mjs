@@ -1704,19 +1704,17 @@ async function attachmentsOf(messages, threaded, { readImage, readFile, readLoca
         // sending an image preserves that image without re-uploading ancient ones.
         let prevUserIdx = -1
         let scanned = 0
-        let foundPrior = false
         for (let i = lastUserIdx - 1; i >= 0 && scanned < MAX_REPLAY_IMAGE_LOOKBACK_TURNS; i--) {
           if (!isDirectUserMessage(messages[i])) continue
           if (prevUserIdx < 0) prevUserIdx = i
           scanned++
           if (messageHasAttachments(messages[i], { readFile, cwd }) && !freshSet.has(messages[i])) {
             selectedHistory.push(messages[i])
-            foundPrior = true
             break
           }
         }
         // Fallback: if no recent user image, keep the latest tool image from the immediately preceding turn.
-        if (!foundPrior) {
+        if (selectedHistory.length === 0) {
           for (let i = lastUserIdx - 1; i > prevUserIdx; i--) {
             if (messages[i]?.role === 'tool' && !freshSet.has(messages[i]) && messageHasAttachments(messages[i], { readFile, cwd })) {
               selectedHistory.push(messages[i])
@@ -2319,6 +2317,7 @@ export class GeminiWebAdapter {
         : 'compact the conversation and retry.'
       const fitsSingleTurn = (text) => Buffer.byteLength(text, 'utf8') <= MAX_REPLAY_PROMPT_BYTES
         && doubleEscapedBytes(text) <= MAX_REPLAY_ESCAPED_BYTES
+      let finalPrompt = prompt
       if (!fitsSingleTurn(prompt)) {
         // A single threaded incremental turn cannot exceed the cliff; fail fast.
         if (threaded) {
@@ -2394,29 +2393,16 @@ export class GeminiWebAdapter {
           rollingState.summary = truncateToLimits(summaryText, ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES)
           rollingState.doneIdx = i + 1
         }
-        await uploadAll()
-        turnSignal.throwIfAborted()
         const finalParts = []
         if (maskedHead !== '') finalParts.push(maskedHead)
         if (rollingState.summary !== '') finalParts.push(`[Earlier conversation summary]\n${rollingState.summary}`)
         if (tail !== '') finalParts.push(`[Recent conversation]\n${tail}`)
-        const finalPrompt = finalParts.join('\n\n')
-        return this.site.streamTurn(session, {
-          inner: buildInner(finalPrompt, undefined, {
-            mode,
-            level,
-            language,
-            images: uploaded.length === 0 ? undefined : uploaded,
-          }),
-          mode,
-          level,
-          language,
-        }, onGrow, turnSignal)
+        finalPrompt = finalParts.join('\n\n')
       }
       await uploadAll()
       turnSignal.throwIfAborted()
       return this.site.streamTurn(session, {
-        inner: buildInner(prompt, thread, {
+        inner: buildInner(finalPrompt, threaded ? thread : undefined, {
           mode,
           level,
           language,

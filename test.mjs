@@ -2896,7 +2896,7 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES rolls summary u
   let rollImageReads = 0
   const rollSite = {
     streamTurn: async (_session, payload, onGrow) => {
-      rollCalls.push({ payload, hasOnGrow: typeof onGrow === 'function' })
+      rollCalls.push(payload)
       if (rollCalls.length === 1) {
         return { text: 'ROLLING_PREFIX_SUMMARY', steps: [], conv: 'c-roll-1', resp: 'r-roll-1', media: [] }
       }
@@ -2937,20 +2937,20 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES rolls summary u
   }
   assert.equal(finalText, 'I can see the screenshot clearly.')
   assert.equal(rollCalls.length, 2, 'runs 1 stateless summary turn + 1 final answer turn')
-  assert.equal(rollCalls[0].payload.inner[2], null, 'summary turn is stateless')
-  assert.equal(rollCalls[0].payload.inner[0][3], null, 'summary turn does not upload images')
-  assert.equal(rollCalls[1].payload.inner[2], null, 'final turn is stateless')
-  assert.equal(rollCalls[1].payload.inner[0][3]?.length, 1, 'final turn uploads the recent user image')
+  assert.equal(rollCalls[0].inner[2], null, 'summary turn is stateless')
+  assert.equal(rollCalls[0].inner[0][3], null, 'summary turn does not upload images')
+  assert.equal(rollCalls[1].inner[2], null, 'final turn is stateless')
+  assert.equal(rollCalls[1].inner[0][3]?.length, 1, 'final turn uploads the recent user image')
   assert.equal(rollImageReads, 1, 'image is read once for the final turn')
-  assert.ok(rollCalls[1].payload.inner[0][0].includes('ROLLING_PREFIX_SUMMARY'), 'final turn carries rolling summary')
-  assert.ok(rollCalls[1].payload.inner[0][0].includes('Look at this screenshot after switching models.'), 'final turn preserves verbatim tail')
+  assert.ok(rollCalls[1].inner[0][0].includes('ROLLING_PREFIX_SUMMARY'), 'final turn carries rolling summary')
+  assert.ok(rollCalls[1].inner[0][0].includes('Look at this screenshot after switching models.'), 'final turn preserves verbatim tail')
   // Follow-up turn hits the cached thread even if an earlier image block is marked offloaded.
   rollMsgs[2].content[0].offloaded = true
   rollMsgs.push({ role: 'assistant', content: [{ type: 'text', text: 'I can see the screenshot clearly.' }] })
   rollMsgs.push({ role: 'user', content: [{ type: 'text', text: 'great, next step?' }] })
   for await (const _ of rollAdapter.generate({ model: 'gemini-neon', messages: rollMsgs })) {}
   assert.equal(rollCalls.length, 3, 'follow-up turn reuses cached thread in a single call')
-  assert.equal(rollCalls[2].payload.inner[2]?.[0], 'c-roll-final', 'follow-up continues the cached thread')
+  assert.equal(rollCalls[2].inner[2]?.[0], 'c-roll-final', 'follow-up continues the cached thread')
 
   // 2. Past MAX_REPLAY_CHUNKS, non-auxiliary prompt fails fast with CONTEXT_WINDOW_EXCEEDED before network/upload.
   const bodies = []

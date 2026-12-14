@@ -408,8 +408,6 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					finalParts = append(finalParts, "[Recent conversation]\n"+tail)
 				}
 				promptText = strings.Join(finalParts, "\n\n")
-				conv = ""
-				respID = ""
 			}
 		}
 
@@ -1297,7 +1295,11 @@ func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment)
 	if len(msgs) == 1 && strings.ToLower(strings.TrimSpace(msgs[0].Role)) == "user" {
 		text, a := extractMessageContent(msgs[0].Content)
 		atts = append(atts, a...)
-		sections = append(sections, text)
+		if strings.TrimSpace(text) == "" && len(a) > 0 {
+			sections = append(sections, fmt.Sprintf("[%d image(s)]", len(a)))
+		} else {
+			sections = append(sections, text)
+		}
 	} else {
 		freshStart := 0
 		for i := len(msgs) - 1; i >= 0; i-- {
@@ -1306,7 +1308,7 @@ func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment)
 				break
 			}
 		}
-		lastUserIdx, prevUserIdx := -1, -1
+		lastUserIdx := -1
 		for i := len(msgs) - 1; i >= 0; i-- {
 			if isDirectUserMessage(msgs[i]) {
 				lastUserIdx = i
@@ -1339,6 +1341,7 @@ func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment)
 		}
 		priorAttIdx := -1
 		if !hasAttFromLastUser && lastUserIdx >= 0 {
+			prevUserIdx := -1
 			scanned := 0
 			for i := lastUserIdx - 1; i >= 0 && scanned < MaxReplayImageLookbackTurns; i-- {
 				if !isDirectUserMessage(msgs[i]) {
