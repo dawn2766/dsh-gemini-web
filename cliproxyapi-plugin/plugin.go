@@ -500,7 +500,10 @@ func (r *Runtime) handleExecuteStream(request []byte) []byte {
 	defer cancel()
 	var chunks []pluginapi.ExecutorStreamChunk
 	streamID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
-	streamModel := strings.ToLower(strings.TrimSpace(chatReq.Model))
+	streamModel := strings.TrimSpace(chatReq.Model)
+	if streamModel == "" {
+		streamModel = "gemini-auto"
+	}
 	created := time.Now().Unix()
 	roleSent := false
 
@@ -537,7 +540,10 @@ func (r *Runtime) runAsyncStream(baseCtx context.Context, streamID string, adapt
 	defer cancel()
 
 	completionID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
-	streamModel := strings.ToLower(strings.TrimSpace(chatReq.Model))
+	streamModel := strings.TrimSpace(chatReq.Model)
+	if streamModel == "" {
+		streamModel = "gemini-auto"
+	}
 	created := time.Now().Unix()
 	roleSent := false
 	emitFailed := false

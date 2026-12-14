@@ -1544,4 +1544,79 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("expected rememberedCar to skip second ListCars, got %d calls", listCalls.Load())
 		}
 	})
+
+	t.Run("context orchestration hardening: threadKey, http image count, single-car refusal, corrective retry error", func(t *testing.T) {
+		// 1. computeThreadKey skips leading <system-reminder> messages.
+		k1 := computeThreadKey("", []ChatMessage{
+			{Role: "user", Content: "<system-reminder>shared boilerplate</system-reminder>"},
+			{Role: "user", Content: "first task"},
+		})
+		k2 := computeThreadKey("", []ChatMessage{
+			{Role: "user", Content: "<system-reminder>shared boilerplate</system-reminder>"},
+			{Role: "user", Content: "second task"},
+		})
+		if k1 == k2 || k1 == "" || k2 == "" {
+			t.Fatalf("expected distinct thread keys past system-reminder, got %q vs %q", k1, k2)
+		}
+
+		// 2. extractTextAndAttachmentCount ignores non-data http(s) image URLs.
+		_, httpAtts := extractTextAndAttachmentCount([]any{
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,UFJFVg=="}},
+		})
+		if httpAtts != 1 {
+			t.Fatalf("expected only data URL to be counted, got %d", httpAtts)
+		}
+
+		// 3. Single-car canned refusal preserves non-retryable CodeContentRefused.
+		var refusalMode atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "share-session=ok; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case r.URL.Path == "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"only-car","status":1,"clears_in_usage":0}]}}`))
+			case r.URL.Path == "/auth/loginSession":
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case r.URL.Path == "/app/":
+				_, _ = w.Write([]byte(`"SNlM0e":"at1","FdrFJe":"fs1","cfb2h":"bl1"`))
+			case strings.Contains(r.URL.Path, "StreamGenerate"):
+				if refusalMode.Load() == 0 {
+					writeStreamFrame(w, "c1", "r1", "抱歉，我无法提供这方面的帮助。", "")
+					return
+				}
+				if refusalMode.Add(1) == 2 {
+					writeStreamFrame(w, "c2", "r2", `{"tool_calls":[{"name":"read","arguments":{"path":"[invalid URL]"}}]}`, "")
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+		client, _ := NewSiteClient("")
+		sm := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p", CarType: "gemini"}, "")
+		adapter := NewAdapter(client, sm, "zh-CN")
+		_, err := adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-auto",
+			Messages: []ChatMessage{{Role: "user", Content: "hello"}},
+		}, StreamCallbacks{})
+		if gwErr, ok := AsError(err); !ok || gwErr.Code != CodeContentRefused || gwErr.Retryable {
+			t.Fatalf("expected non-retryable CodeContentRefused on single-car refusal, got %v", err)
+		}
+
+		// 4. Corrective retry error on corrupted tool args returns error instead of corrupted tool call.
+		refusalMode.Store(1)
+		sm.Invalidate(false)
+		_, err = adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-auto",
+			Messages: []ChatMessage{{Role: "user", Content: "read notes.md"}},
+			Tools: []ToolDef{{Type: "function", Function: ToolFunction{
+				Name: "read", Parameters: map[string]any{"type": "object", "required": []any{"path"}},
+			}}},
+		}, StreamCallbacks{})
+		if err == nil {
+			t.Fatalf("expected error when corrective retry fails on corrupted tool args")
+		}
+	})
 }

@@ -5886,6 +5886,128 @@ await check('protocol & session hardening: streamTurn options, BardErrorInfo bou
   assert.deepEqual(persisted?.cookies, ['SID=refreshed'])
 })
 
+await check('context orchestration hardening: chunk minEnd, file lookback, present head guard, pendingAttachments restore, rolling cookies & largeReplay', async () => {
+  // 1. splitReplayChunks does not snap back to an early newline before half-chunk.
+  const earlyNl = 'x\n' + 'a'.repeat(120)
+  const chunks = splitReplayChunks(earlyNl, 60, 120)
+  assert.equal(chunks.length, 3, 'avoids degenerate 2-byte first chunk')
+  assert.equal(chunks[0].length, 60)
+
+  // 2. Non-media file block (.txt) does not suppress 3-turn image lookback.
+  const readIds = []
+  await sentBodies({
+    readImage: async (ref) => {
+      readIds.push(ref.attachmentId)
+      return { data: new Uint8Array([1]), mediaType: 'image/png' }
+    },
+    readFile: async () => undefined,
+    messages: [
+      { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:prev-img', mediaType: 'image/png', bytes: 1, name: 'prev.png' } }, { type: 'text', text: 'check this' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'looks good' }] },
+      { role: 'user', content: [{ type: 'file', attachment: { attachmentId: 'sha256:txt-file', mediaType: 'text/plain', bytes: 10, name: 'notes.txt' } }, { type: 'text', text: 'compare with notes' }] },
+    ],
+  })
+  assert.deepEqual(readIds, ['sha256:prev-img'], 'non-media .txt file block does not suppress prior image lookback')
+
+  const makeSessions = (extra = {}) => ({
+    ensure: async () => ({ base: BASE, carId: 'car-1', epoch: 1, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    rebuild: async () => ({ base: BASE, carId: 'car-2', epoch: 2, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    warm() {},
+    invalidate() {},
+    discardCar() {},
+    ...extra,
+  })
+
+  // 3. Synthetic present fast-path drops stale thread when headDigest (model) changed.
+  const adapterPresent = new GeminiWebAdapter({
+    sessions: makeSessions(),
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: { uploadImage: async () => ({}), streamTurn: async () => ({ text: 'ok', steps: [], conv: 'c', resp: 'r', media: [] }) },
+  })
+  const baseMsgs = [
+    { role: 'user', content: [{ type: 'text', text: 'draw a cat' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call_gemini_media_1', name: 'present', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'call_gemini_media_1', content: [{ type: 'text', text: 'presented' }] },
+  ]
+  const firstKey = adapterPresent.threadKey(baseMsgs, 's-present')
+  adapterPresent.threads.set(firstKey, {
+    conv: 'c-old', resp: 'r-old', carId: 'car-1', sessionEpoch: 1,
+    headDigest: 'stale-head', inputDigest: 'x', assistantDigest: 'y', turns: 1, at: Date.now(),
+  })
+  const presentChunks = []
+  for await (const c of adapterPresent.generate({
+    provider: 'gemini-web', model: 'gemini-neon', sessionId: 's-present', messages: baseMsgs,
+  })) presentChunks.push(c)
+  assert.equal(adapterPresent.threads.has(firstKey), false, 'stale headDigest thread is dropped instead of re-anchored')
+
+  // 4. pendingAttachments are restored when a turn fails transiently.
+  let failOnce = true
+  let uploadedCount = 0
+  const adapterRetry = new GeminiWebAdapter({
+    sessions: makeSessions(),
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      uploadImage: async () => { uploadedCount++; return '/contrib/u1' },
+      streamTurn: async () => {
+        if (failOnce) {
+          failOnce = false
+          throw new GeminiWebError('transient fail', CODES.SERVER, { retryable: false })
+        }
+        return { text: 'done', steps: [], conv: 'c', resp: 'r', media: [] }
+      },
+    },
+  })
+  const retryMsgs = [{ role: 'user', content: [{ type: 'text', text: 'read it' }] }]
+  const retryKey = adapterRetry.threadKey(retryMsgs, 's-retry')
+  adapterRetry.pendingAttachments.set(retryKey, [{ path: 'clip.pdf', mediaType: 'application/pdf', bytes: Buffer.from('%PDF-1.4'), name: 'clip.pdf' }])
+  await assert.rejects(async () => {
+    for await (const _ of adapterRetry.generate({ provider: 'gemini-web', model: 'gemini-auto', sessionId: 's-retry', messages: retryMsgs })) {}
+  })
+  assert.equal(adapterRetry.pendingAttachments.get(retryKey)?.length, 1, 'queued attachment restored after failed turn')
+  for await (const _ of adapterRetry.generate({ provider: 'gemini-web', model: 'gemini-auto', sessionId: 's-retry', messages: retryMsgs })) {}
+  assert.equal(uploadedCount, 2, 'retry uploads restored queued attachment')
+  assert.equal(adapterRetry.pendingAttachments.has(retryKey), false, 'queued attachment consumed after success')
+
+  // 5. Rolling compaction updates cookies and treats high-escape compacted replay refusal as CONTEXT_WINDOW_EXCEEDED.
+  let cookieUpdated = null
+  let callIdx = 0
+  const adapterComp = new GeminiWebAdapter({
+    sessions: makeSessions({ updateCookies: (carId, cookies) => { cookieUpdated = { carId, cookies } } }),
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      uploadImage: async () => ({}),
+      streamTurn: async (_session, payload) => {
+        callIdx++
+        if (payload.inner[0][0].includes('<conversation_excerpt')) {
+          return { text: 'compact summary', steps: [], cookies: ['SID=from-sum'], media: [] }
+        }
+        return { text: '抱歉，我无法提供这方面的帮助。', steps: [], conv: 'c', resp: 'r', media: [] }
+      },
+    },
+  })
+  // High-escape quotes: ~220 KiB raw (<300 KiB LARGE_REPLAY_APOLOGY_BYTES) but >750 KiB double-escaped.
+  const highEscape = '"'.repeat(220 * 1024)
+  await assert.rejects(
+    async () => {
+      for await (const _ of adapterComp.generate({
+        provider: 'gemini-web',
+        model: 'gemini-auto',
+        sessionId: 's-comp',
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: highEscape }] },
+          { role: 'assistant', content: [{ type: 'text', text: 'ack' }] },
+          { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+        ],
+      })) {}
+    },
+    (err) => err.code === CODES.CONTEXT_WINDOW_EXCEEDED && err.retryable === false,
+  )
+  assert.deepEqual(cookieUpdated, { carId: 'car-1', cookies: ['SID=from-sum'] }, 'rolling compaction persists refreshed cookies')
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

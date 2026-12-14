@@ -214,9 +214,11 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		uploadedCount    int
 		avoidCarIDs      = make(map[string]struct{})
 		rollingMaskedLen int
+		rollingFlagged   int
 		rollingChunks    int
 		rollingDoneIdx   int
 		rollingSummary   string
+		lastCannedErr    error
 	)
 
 	switchCar := func(carID string, ttl time.Duration) {
@@ -239,8 +241,12 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 	for {
 		sess, err := a.Sessions.GetAvoiding(ctx, avoidCarIDs)
 		if err != nil {
+			if lastCannedErr != nil && ctx.Err() == nil {
+				return nil, lastCannedErr
+			}
 			return nil, err
 		}
+		lastCannedErr = nil
 
 		var activeThread *threadEntry
 		if !forceReplay && !isAuxiliary && threadKey != "" {
@@ -329,8 +335,9 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		sessCookies := sess.Cookies
 		var seedErr error
 		if len(prefixChunks) > 0 {
-			if rollingMaskedLen != origPromptBytes || rollingChunks != len(prefixChunks) {
+			if rollingMaskedLen != origPromptBytes || rollingFlagged != len(flaggedWords) || rollingChunks != len(prefixChunks) {
 				rollingMaskedLen = origPromptBytes
+				rollingFlagged = len(flaggedWords)
 				rollingChunks = len(prefixChunks)
 				rollingDoneIdx = 0
 				rollingSummary = ""
@@ -389,7 +396,11 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					finalParts = append(finalParts, maskedHead)
 				}
 				if rollingSummary != "" {
-					finalParts = append(finalParts, wrapTag("earlier_conversation_summary", rollingSummary))
+					summaryBody := rollingSummary
+					if len(flaggedWords) > 0 {
+						summaryBody = MaskWords(summaryBody, flaggedWords)
+					}
+					finalParts = append(finalParts, wrapTag("earlier_conversation_summary", summaryBody))
 				}
 				if tail != "" {
 					finalParts = append(finalParts, wrapTag("recent_conversation", tail))
@@ -431,14 +442,12 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					if ok && gwErr.Code == CodeRateLimit && carSwitches < MaxCarSwitches {
 						carSwitches++
 						switchCar(sess.CarID, CarCooldownForErr(gwErr))
-						uploadedCarID = ""
 						forceReplay = true
 						continue
 					}
 					if ok && (gwErr.Code == CodeQuota || gwErr.UpstreamCode == UpstreamCodeAccountUnavailable) && fastCarSwitches < MaxFastCarSwitches {
 						fastCarSwitches++
 						switchCar(sess.CarID, CarCooldownForErr(gwErr))
-						uploadedCarID = ""
 						forceReplay = true
 						continue
 					}
@@ -446,7 +455,6 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 						platformSwitches++
 						carSwitches++
 						switchCar(sess.CarID, CarCooldownForErr(gwErr))
-						uploadedCarID = ""
 						forceReplay = true
 						continue
 					}
@@ -722,10 +730,11 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				break
+				cleanupBadCar(sess.CarID, rerr)
+				return nil, rerr
 			}
 			if retryRes == nil {
-				break
+				return nil, &Error{Code: CodeEmpty, Message: "corrective retry returned empty response", Retryable: true}
 			}
 			streamRes = retryRes
 			a.Sessions.UpdateCookies(sess.CarID, streamRes.Cookies)
@@ -800,6 +809,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				apologyCount = 0
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
+					lastCannedErr = cannedErr()
 					switchCar(sess.CarID, 0)
 					forceReplay = true
 					continue
@@ -973,7 +983,9 @@ func extractTextAndAttachmentCount(content any) (string, int) {
 					texts = append(texts, s)
 				}
 			case "image_url", "input_image":
-				attCount++
+				if isBase64DataURL(extractImageURL(m)) {
+					attCount++
+				}
 			}
 		}
 		return strings.Join(texts, "\n"), attCount
@@ -1122,17 +1134,7 @@ func extractMessageContent(content any) (string, []RawAttachment) {
 					texts = append(texts, s)
 				}
 			case "image_url", "input_image":
-				var rawURL string
-				switch iu := m["image_url"].(type) {
-				case string:
-					rawURL = iu
-				case map[string]any:
-					rawURL, _ = iu["url"].(string)
-				}
-				if rawURL == "" {
-					rawURL, _ = m["url"].(string)
-				}
-				if att, ok := decodeDataURL(rawURL, idx); ok {
+				if att, ok := decodeDataURL(extractImageURL(m), idx); ok {
 					atts = append(atts, att)
 				}
 			}
@@ -1142,6 +1144,31 @@ func extractMessageContent(content any) (string, []RawAttachment) {
 		raw, _ := json.Marshal(v)
 		return string(raw), nil
 	}
+}
+
+func extractImageURL(m map[string]any) string {
+	var rawURL string
+	switch iu := m["image_url"].(type) {
+	case string:
+		rawURL = iu
+	case map[string]any:
+		rawURL, _ = iu["url"].(string)
+	}
+	if rawURL == "" {
+		rawURL, _ = m["url"].(string)
+	}
+	return rawURL
+}
+
+func isBase64DataURL(raw string) bool {
+	if !strings.HasPrefix(raw, "data:") {
+		return false
+	}
+	comma := strings.IndexByte(raw, ',')
+	if comma < 0 {
+		return false
+	}
+	return strings.Contains(raw[5:comma], ";base64") && len(strings.TrimSpace(raw[comma+1:])) > 0
 }
 
 func decodeDataURL(raw string, idx int) (RawAttachment, bool) {
@@ -1606,15 +1633,23 @@ func hashString(s string) string {
 
 func computeThreadKey(user string, msgs []ChatMessage) string {
 	firstHash := ""
+	fallbackHash := ""
 	for _, m := range msgs {
 		if isIgnoredHistoryMessage(m) {
 			continue
 		}
-		if strings.ToLower(strings.TrimSpace(m.Role)) == "user" {
+		if isDirectUserMessage(m) {
 			text, attCount := extractTextAndAttachmentCount(m.Content)
 			firstHash = hashString(fmt.Sprintf("%s\x00%d", text, attCount))
 			break
 		}
+		if fallbackHash == "" && strings.ToLower(strings.TrimSpace(m.Role)) == "user" {
+			text, attCount := extractTextAndAttachmentCount(m.Content)
+			fallbackHash = hashString(fmt.Sprintf("%s\x00%d", text, attCount))
+		}
+	}
+	if firstHash == "" {
+		firstHash = fallbackHash
 	}
 	u := strings.TrimSpace(user)
 	if u != "" {

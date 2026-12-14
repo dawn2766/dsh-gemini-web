@@ -257,12 +257,13 @@ export function splitReplayChunks(prompt, maxBytes = REPLAY_CHUNK_BYTES, maxEsca
       const code = prompt.charCodeAt(offset)
       end = offset + (code >= 0xd800 && code <= 0xdbff && offset + 1 < prompt.length ? 2 : 1)
     } else {
+      const minEnd = offset + ((end - offset) >> 1)
       const para = end - offset >= 2 ? prompt.lastIndexOf('\n\n', end - 2) : -1
-      if (para > offset) {
+      if (para >= minEnd) {
         end = para + 2
       } else {
         const nl = prompt.lastIndexOf('\n', end - 1)
-        if (nl > offset) end = nl + 1
+        if (nl >= minEnd) end = nl + 1
       }
     }
     chunks.push(prompt.slice(offset, end))
@@ -1756,7 +1757,12 @@ function messageHasAttachments(message, { readFile, cwd }) {
   if (!Array.isArray(message?.content)) return false
   for (const block of message.content) {
     if (block?.type === 'image' && block.offloaded !== true) return true
-    if (block?.type === 'file' && typeof readFile === 'function') return true
+    if (block?.type === 'file' && typeof readFile === 'function') {
+      const refType = typeof block.attachment?.mediaType === 'string' ? block.attachment.mediaType : undefined
+      if (mediaTypeForFilename(block.attachment?.name) !== undefined || isAttachableMediaType(refType) || refType?.startsWith('image/')) {
+        return true
+      }
+    }
     if (isUserDialogue && block?.type === 'text' && typeof block.text === 'string' && extractReferencedFiles(block.text, cwd).length > 0) return true
   }
   return false
@@ -1820,7 +1826,7 @@ async function attachmentsOf(messages, threaded, { readImage, readFile, readLoca
     }
   }
   for (const message of considered) {
-    const isUserDialogue = message?.role === 'user' && !isSystemReminder(message) && !isEphemeralTimestamp(message)
+    const isUserDialogue = isDirectUserMessage(message)
     if (typeof message?.content === 'string') {
       if (isUserDialogue) pushReferencedText(message.content)
       continue
@@ -2156,13 +2162,14 @@ export class GeminiWebAdapter {
       if (!isAuxiliary && this.threads.has(key)) {
         const prev = this.threads.get(key)
         this.threads.delete(key)
-        this.threads.set(key, {
-          ...prev,
-          headDigest: headHash,
-          inputDigest: historyDigest(options.messages),
-          assistantDigest: assistantDigestOf(summary),
-          at: Date.now(),
-        })
+        if (prev.headDigest === headHash) {
+          this.threads.set(key, {
+            ...prev,
+            inputDigest: historyDigest(options.messages),
+            assistantDigest: assistantDigestOf(summary),
+            at: Date.now(),
+          })
+        }
       }
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: summary }
@@ -2217,6 +2224,7 @@ export class GeminiWebAdapter {
     let uploaded = []
     let uploadedFor
     let lastPromptBytes = 0
+    let lastCompacted = false
     /** History of adapter-internal virtual tool exchanges during this `generate()` call. */
     const internalExchanges = []
     /** Threaded follow-up prompt produced by the immediately preceding internal tool round. */
@@ -2387,6 +2395,7 @@ export class GeminiWebAdapter {
       }
       const prompt = masked.size === 0 ? raw : maskWords(raw, masked)
       lastPromptBytes = Buffer.byteLength(prompt, 'utf8')
+      lastCompacted = false
       const retryHint = isAuxiliary
         ? 'trim or split the compaction input and retry.'
         : 'compact the conversation and retry.'
@@ -2449,6 +2458,10 @@ export class GeminiWebAdapter {
             language,
           }, undefined, turnSignal)
           turnSignal.throwIfAborted()
+          if (Array.isArray(sumTurn.cookies) && sumTurn.cookies.length > 0) {
+            session = { ...session, cookies: sumTurn.cookies }
+            this.options.sessions.updateCookies?.(session.carId, sumTurn.cookies)
+          }
           const summaryText = (sumTurn.text ?? '').trim()
           if (summaryText === '') {
             throw new GeminiWebError(
@@ -2470,9 +2483,13 @@ export class GeminiWebAdapter {
         }
         const finalParts = []
         if (maskedHead !== '') finalParts.push(maskedHead)
-        if (rollingState.summary !== '') finalParts.push(wrapTag('earlier_conversation_summary', rollingState.summary))
+        if (rollingState.summary !== '') {
+          const summaryBody = masked.size === 0 ? rollingState.summary : maskWords(rollingState.summary, masked)
+          finalParts.push(wrapTag('earlier_conversation_summary', summaryBody))
+        }
         if (tail !== '') finalParts.push(wrapTag('recent_conversation', tail))
         finalPrompt = finalParts.join('\n\n')
+        lastCompacted = prefixChunks.length > 0
       }
       await uploadAll()
       turnSignal.throwIfAborted()
@@ -2684,13 +2701,13 @@ export class GeminiWebAdapter {
           throw new GeminiWebError('Gemini-Web returned no content', CODES.EMPTY, { retryable: true })
         }
         const turnCalls = hasTools && !hasMedia
-          ? toolCallsOf(turn.text, offeredTools, { allowTail: roundStreamedText.length === 0 || roundStreamedText.length <= 200, linkOpts: linkOptsFor() })
+          ? toolCallsOf(turn.text, offeredTools, { allowTail: roundStreamedText.length <= 200, linkOpts: linkOptsFor() })
           : undefined
         const cannedKind = roundStreamedText.length === 0 && !hasMedia && turnCalls === undefined
           ? classifyCannedResponse(turn.text)
           : undefined
         if (cannedKind !== undefined) {
-          const largeReplay = !threaded && lastPromptBytes >= LARGE_REPLAY_APOLOGY_BYTES
+          const largeReplay = !threaded && (lastCompacted || lastPromptBytes >= LARGE_REPLAY_APOLOGY_BYTES)
           const preview = turn.text.trim().slice(0, 80).replace(/\s+/g, ' ')
           this.options.log?.(`canned ${cannedKind} on car ${session.carId ?? 'unknown'} (threaded=${threaded}, bytes=${lastPromptBytes}): ${preview}`)
           // A threaded canned response may be a stale thread; drop only this
@@ -3014,6 +3031,10 @@ export class GeminiWebAdapter {
       await new Promise((resolve) => { notify = resolve })
     }
     if (failure !== undefined) {
+      if (!isAuxiliary && queuedAttachments.length > 0 && !signal?.aborted) {
+        const existing = this.pendingAttachments.get(key) ?? []
+        this.pendingAttachments.set(key, mergeAttachments(queuedAttachments, existing))
+      }
       if (signal?.aborted) {
         throw new GeminiWebError(failure?.message ?? 'The operation was aborted.', CODES.ABORTED, { cause: failure })
       }
@@ -3036,7 +3057,7 @@ export class GeminiWebAdapter {
     // A tool envelope is not prose, so it must be recognized before the held-back
     // tail is emitted — emitting first would stream the JSON as the answer.
     const finalLinkOpts = linkOptsFor()
-    const calls = mixedExternalCalls ?? (finalParsedCalls !== null ? finalParsedCalls : toolCallsOf(result.text, callerTools, { allowTail: roundStreamedText.length === 0 || roundStreamedText.length <= 200, linkOpts: finalLinkOpts }))
+    const calls = mixedExternalCalls ?? (finalParsedCalls !== null ? finalParsedCalls : toolCallsOf(result.text, callerTools, { allowTail: roundStreamedText.length <= 200, linkOpts: finalLinkOpts }))
     const hasMedia = Array.isArray(result.media) && result.media.length > 0
     if (calls === undefined && roundStreamedText.length === 0 && !hasMedia && hasTools && looksLikeBrokenEnvelope(result.text)) {
       const raw = result.text.trim()
