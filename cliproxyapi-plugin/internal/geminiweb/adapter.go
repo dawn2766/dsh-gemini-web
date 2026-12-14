@@ -262,17 +262,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			promptText = formatThreadedPrompt(freshText, len(tools) > 0)
 			rawAtts = atts
 		} else {
-			bodyText, entries, atts := formatFullReplayEntries(nonSys)
-			replayEntries = entries
-			switch {
-			case head == "":
-				promptText = bodyText
-			case bodyText == "":
-				promptText = head
-			default:
-				promptText = head + "\n\n" + bodyText
-			}
-			rawAtts = atts
+			promptText, replayEntries, rawAtts = formatFullReplayEntries(head, nonSys)
 		}
 
 		maskedHead := head
@@ -1170,11 +1160,7 @@ func decodeDataURL(raw string, idx int) (RawAttachment, bool) {
 	}, true
 }
 
-func formatMessageLine(m ChatMessage) (string, []RawAttachment) {
-	return formatMessageLineWithTools(m, nil)
-}
-
-func formatMessageLineWithTools(m ChatMessage, toolNames map[string]string) (string, []RawAttachment) {
+func formatMessageLine(m ChatMessage, toolNames map[string]string) (string, []RawAttachment) {
 	text, atts := extractMessageContent(m.Content)
 	role := strings.ToLower(strings.TrimSpace(m.Role))
 	switch role {
@@ -1421,57 +1407,26 @@ func splitReplayChunks(prompt string, maxBytes, maxEscaped int) []string {
 	return chunks
 }
 
-func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment) {
-	body, _, atts := formatFullReplayEntries(msgs)
-	switch {
-	case head == "":
-		return body, atts
-	case body == "":
-		return head, atts
-	default:
-		return head + "\n\n" + body, atts
-	}
-}
-
-func formatFullReplayEntries(msgs []ChatMessage) (string, []string, []RawAttachment) {
-	var atts []RawAttachment
-	if len(msgs) == 0 {
-		return "", nil, nil
-	}
-	toolNames := toolNamesOf(msgs)
-	freshStart := 0
+func freshStartIndex(msgs []ChatMessage) int {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "assistant" {
-			freshStart = i + 1
-			break
+			return i + 1
 		}
 	}
-	lastUserIdx := -1
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if isDirectUserMessage(msgs[i]) {
-			lastUserIdx = i
-			break
-		}
-	}
-	historyEntries := make([]string, 0, freshStart)
+	return 0
+}
+
+func extractFreshEntries(fresh []ChatMessage, toolNames map[string]string, hasHistory bool) ([]string, [][]RawAttachment) {
 	toolEntries := make([]string, 0)
-	freshUserTexts := make([]string, 0)
-	msgAtts := make([][]RawAttachment, len(msgs))
-	for i, m := range msgs {
-		if i < freshStart {
-			if isIgnoredHistoryMessage(m) {
-				continue
-			}
-			line, a := formatMessageLineWithTools(m, toolNames)
-			msgAtts[i] = a
-			if line != "" {
-				historyEntries = append(historyEntries, line)
-			}
+	userTexts := make([]string, 0)
+	msgAtts := make([][]RawAttachment, len(fresh))
+	for i, m := range fresh {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "system" || role == "developer" {
 			continue
 		}
-		role := strings.ToLower(strings.TrimSpace(m.Role))
 		if role == "tool" {
-			line, a := formatMessageLineWithTools(m, toolNames)
+			line, a := formatMessageLine(m, toolNames)
 			msgAtts[i] = a
 			if line != "" {
 				toolEntries = append(toolEntries, line)
@@ -1481,11 +1436,50 @@ func formatFullReplayEntries(msgs []ChatMessage) (string, []string, []RawAttachm
 		text, a := extractMessageContent(m.Content)
 		msgAtts[i] = a
 		if strings.TrimSpace(text) != "" {
-			freshUserTexts = append(freshUserTexts, text)
+			userTexts = append(userTexts, text)
 		} else if pic := imageCountTag(len(a)); pic != "" {
-			freshUserTexts = append(freshUserTexts, pic)
+			userTexts = append(userTexts, pic)
 		}
 	}
+	entries := append([]string(nil), toolEntries...)
+	if len(userTexts) > 0 {
+		joinedUser := strings.Join(userTexts, "\n\n")
+		if hasHistory || len(toolEntries) > 0 {
+			entries = append(entries, "User: "+joinedUser)
+		} else {
+			entries = append(entries, joinedUser)
+		}
+	}
+	return entries, msgAtts
+}
+
+func formatFullReplayEntries(head string, msgs []ChatMessage) (string, []string, []RawAttachment) {
+	if len(msgs) == 0 {
+		return head, nil, nil
+	}
+	toolNames := toolNamesOf(msgs)
+	freshStart := freshStartIndex(msgs)
+	lastUserIdx := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if isDirectUserMessage(msgs[i]) {
+			lastUserIdx = i
+			break
+		}
+	}
+	historyEntries := make([]string, 0, freshStart)
+	msgAtts := make([][]RawAttachment, len(msgs))
+	for i := 0; i < freshStart; i++ {
+		if isIgnoredHistoryMessage(msgs[i]) {
+			continue
+		}
+		line, a := formatMessageLine(msgs[i], toolNames)
+		msgAtts[i] = a
+		if line != "" {
+			historyEntries = append(historyEntries, line)
+		}
+	}
+	currentEntries, freshAtts := extractFreshEntries(msgs[freshStart:], toolNames, len(historyEntries) > 0)
+	copy(msgAtts[freshStart:], freshAtts)
 	hasAttFromLastUser := false
 	if lastUserIdx >= 0 {
 		for i := lastUserIdx; i < len(msgs); i++ {
@@ -1524,6 +1518,7 @@ func formatFullReplayEntries(msgs []ChatMessage) (string, []string, []RawAttachm
 			}
 		}
 	}
+	var atts []RawAttachment
 	for i, a := range msgAtts {
 		if len(a) == 0 {
 			continue
@@ -1539,15 +1534,6 @@ func formatFullReplayEntries(msgs []ChatMessage) (string, []string, []RawAttachm
 			atts = append(atts, a...)
 		}
 	}
-	currentEntries := append([]string(nil), toolEntries...)
-	if len(freshUserTexts) > 0 {
-		joinedUser := strings.Join(freshUserTexts, "\n\n")
-		if len(historyEntries) > 0 || len(toolEntries) > 0 {
-			currentEntries = append(currentEntries, "User: "+joinedUser)
-		} else {
-			currentEntries = append(currentEntries, joinedUser)
-		}
-	}
 	var sections []string
 	if len(historyEntries) > 0 {
 		sections = append(sections, wrapTag("conversation_history", strings.Join(historyEntries, "\n\n")))
@@ -1558,50 +1544,25 @@ func formatFullReplayEntries(msgs []ChatMessage) (string, []string, []RawAttachm
 	allEntries := make([]string, 0, len(historyEntries)+len(currentEntries))
 	allEntries = append(allEntries, historyEntries...)
 	allEntries = append(allEntries, currentEntries...)
-	return strings.Join(sections, "\n\n"), allEntries, atts
+	body := strings.Join(sections, "\n\n")
+	switch {
+	case head == "":
+		return body, allEntries, atts
+	case body == "":
+		return head, allEntries, atts
+	default:
+		return head + "\n\n" + body, allEntries, atts
+	}
 }
 
 func formatFreshMessages(msgs []ChatMessage) (string, []RawAttachment) {
-	toolNames := toolNamesOf(msgs)
-	lastAssist := -1
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "assistant" {
-			lastAssist = i
-			break
-		}
-	}
-	fresh := msgs[lastAssist+1:]
-	var toolBlocks []string
-	var userTexts []string
+	freshStart := freshStartIndex(msgs)
+	entries, freshAtts := extractFreshEntries(msgs[freshStart:], toolNamesOf(msgs), false)
 	var atts []RawAttachment
-	for _, m := range fresh {
-		role := strings.ToLower(strings.TrimSpace(m.Role))
-		if role == "tool" {
-			line, a := formatMessageLineWithTools(m, toolNames)
-			atts = append(atts, a...)
-			if line != "" {
-				toolBlocks = append(toolBlocks, line)
-			}
-			continue
-		}
-		text, a := extractMessageContent(m.Content)
+	for _, a := range freshAtts {
 		atts = append(atts, a...)
-		if strings.TrimSpace(text) != "" {
-			userTexts = append(userTexts, text)
-		} else if pic := imageCountTag(len(a)); pic != "" {
-			userTexts = append(userTexts, pic)
-		}
 	}
-	parts := append([]string(nil), toolBlocks...)
-	if len(userTexts) > 0 {
-		joinedUser := strings.Join(userTexts, "\n\n")
-		if len(toolBlocks) > 0 {
-			parts = append(parts, "User: "+joinedUser)
-		} else {
-			parts = append(parts, joinedUser)
-		}
-	}
-	return strings.Join(parts, "\n\n"), atts
+	return strings.Join(entries, "\n\n"), atts
 }
 
 func hashString(s string) string {

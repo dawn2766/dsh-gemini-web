@@ -682,10 +682,7 @@ function formatToolResultBlock(result, toolNames = new Map()) {
   const label = result.isError === true ? 'Tool error' : 'Tool result'
   const callId = typeof result.toolCallId === 'string' && result.toolCallId.length > 0 ? result.toolCallId : ''
   const callName = callId !== '' ? toolNames.get(callId) : undefined
-  let target = ''
-  if (callName !== undefined && callId !== '') target = ' from ' + callName + ' (' + callId + ')'
-  else if (callName !== undefined) target = ' from ' + callName
-  else if (callId !== '') target = ' from ' + callId
+  const target = callId === '' ? '' : (callName !== undefined ? ' from ' + callName + ' (' + callId + ')' : ' from ' + callId)
   return label + target + ':\n' + body
 }
 
@@ -863,15 +860,6 @@ function transcriptLine(message, uploadedMessages, imageHostPath) {
   return (message.role === 'assistant' ? 'Assistant' : 'User') + ': ' + body
 }
 
-/** Replay earlier messages in exact chronological order. */
-function replayLines(messages, uploadedMessages, imageHostPath, toolNames = new Map()) {
-  const lines = []
-  for (const message of replayWindow(messages)) {
-    lines.push(...messageReplayLines(message, uploadedMessages, imageHostPath, toolNames))
-  }
-  return lines
-}
-
 /** Extract the current step's formatted tool results and joined direct user text. */
 function extractFreshParts(messages, toolNames) {
   const fresh = freshOf(messages)
@@ -893,7 +881,8 @@ function buildReplayParts(messages, replayOpts = undefined, internalExchanges = 
   const uploadedMessages = imageHostPath === undefined
     ? undefined
     : new Set(selectAttachmentMessages(messages, false, replayOpts))
-  const historyEntries = replayLines(messages, uploadedMessages, imageHostPath, toolNames)
+  const historyEntries = replayWindow(messages).flatMap((message) =>
+    messageReplayLines(message, uploadedMessages, imageHostPath, toolNames))
   const currentEntries = [...toolBlocks]
   if (current !== '') {
     currentEntries.push(historyEntries.length > 0 || toolBlocks.length > 0 ? 'User: ' + current : current)
@@ -910,16 +899,12 @@ function buildReplayParts(messages, replayOpts = undefined, internalExchanges = 
   }
 }
 
-/** The prompt for one turn. */
-function promptOf(messages, head, threaded, hasTools = false, replayOpts = undefined) {
-  if (threaded) {
-    const { toolBlocks, current } = extractFreshParts(messages, toolNamesOf(messages))
-    const parts = [...toolBlocks]
-    if (current !== '') parts.push(toolBlocks.length > 0 ? 'User: ' + current : current)
-    return formatThreadedPrompt(parts.join('\n\n'), hasTools)
-  }
-  const { body } = buildReplayParts(messages, replayOpts)
-  return head === '' ? body : (body === '' ? head : head + '\n\n' + body)
+/** Build the incremental prompt for a threaded turn. */
+function threadedPromptOf(messages, hasTools = false) {
+  const { toolBlocks, current } = extractFreshParts(messages, toolNamesOf(messages))
+  const parts = [...toolBlocks]
+  if (current !== '') parts.push(toolBlocks.length > 0 ? 'User: ' + current : current)
+  return formatThreadedPrompt(parts.join('\n\n'), hasTools)
 }
 
 /**
@@ -2377,7 +2362,7 @@ export class GeminiWebAdapter {
       if (threaded && pendingThreadedPrompt !== undefined) {
         raw = pendingThreadedPrompt
       } else if (threaded) {
-        raw = promptOf(options.messages, head, true, hasTools)
+        raw = threadedPromptOf(options.messages, hasTools)
       } else {
         const replay = buildReplayParts(options.messages, {
           readFile: this.options.readFile,

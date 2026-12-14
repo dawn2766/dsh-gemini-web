@@ -864,7 +864,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "assistant", Content: "calling tool 2"},
 			imgMsg("tool", "RlJFU0hfVE9PTA==", "fresh tool img"), // FRESH_TOOL
 		}
-		_, atts1 := formatFullReplay("", msgsTool)
+		_, _, atts1 := formatFullReplayEntries("", msgsTool)
 		if got := strings.Join(gotData(atts1), ","); got != "CURR,FRESH_TOOL" {
 			t.Fatalf("multi-tool replay attachments = %q, want CURR,FRESH_TOOL", got)
 		}
@@ -878,7 +878,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "user", Content: "<system-reminder>ignore me</system-reminder>"},
 			{Role: "user", Content: "what color is the shirt?"},
 		}
-		_, atts2 := formatFullReplay("", msgsChat)
+		_, _, atts2 := formatFullReplayEntries("", msgsChat)
 		if got := strings.Join(gotData(atts2), ","); got != "PREV" {
 			t.Fatalf("pure-chat follow-up attachments = %q, want PREV", got)
 		}
@@ -891,7 +891,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "assistant", Content: "done"},
 			{Role: "user", Content: "next unrelated question"},
 		}
-		_, atts3 := formatFullReplay("", msgsAfterTool)
+		_, _, atts3 := formatFullReplayEntries("", msgsAfterTool)
 		if got := strings.Join(gotData(atts3), ","); got != "PREV" {
 			t.Fatalf("follow-up after tool turn attachments = %q, want PREV", got)
 		}
@@ -910,13 +910,13 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "assistant", Content: "saw tool img"},
 			{Role: "user", Content: "follow-up on tool image"},
 		}
-		_, atts4 := formatFullReplay("", msgsToolFallback)
+		_, _, atts4 := formatFullReplayEntries("", msgsToolFallback)
 		if got := strings.Join(gotData(atts4), ","); got != "TOOL_IMG" {
 			t.Fatalf("tool-image fallback attachments = %q, want TOOL_IMG", got)
 		}
 
 		imgOnly := ChatMessage{Role: "user", Content: []any{map[string]any{"type": "input_image", "url": "data:image/png;base64,UFJF\nVg=="}}}
-		line, imgOnlyAtts := formatMessageLine(imgOnly)
+		line, imgOnlyAtts := formatMessageLine(imgOnly, nil)
 		if line != "User: [1 image]" || len(imgOnlyAtts) != 1 {
 			t.Fatalf("image-only formatMessageLine = (%q, %d), want (User: [1 image], 1)", line, len(imgOnlyAtts))
 		}
@@ -1131,7 +1131,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "assistant", Content: "reply 1"},
 			{Role: "user", Content: "second"},
 		}
-		replayText, _ := formatFullReplay("", replayMsgs)
+		replayText, _, _ := formatFullReplayEntries("", replayMsgs)
 		if strings.Contains(replayText, "time sampled") || strings.Contains(replayText, "dev-hidden") {
 			t.Fatalf("formatFullReplay leaked ignored history message: %q", replayText)
 		}
@@ -1439,7 +1439,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "assistant", Content: "read it"},
 			{Role: "user", Content: "now summarize"},
 		}
-		replay, _ := formatFullReplay("", msgs)
+		replay, _, _ := formatFullReplayEntries("", msgs)
 		for _, want := range []string{
 			"<conversation_history>\n",
 			"Assistant called read [c1](",
@@ -1450,13 +1450,24 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 				t.Fatalf("formatFullReplay missing %q in %q", want, replay)
 			}
 		}
-		emptyReplay, _ := formatFullReplay("", []ChatMessage{
+		emptyReplay, _, _ := formatFullReplayEntries("", []ChatMessage{
 			msgs[0],
 			msgs[1],
 			{Role: "tool", ToolCallID: "c1", Content: ""},
 		})
 		if !strings.Contains(emptyReplay, "Tool result from read (c1):\n(empty)") {
 			t.Fatalf("expected (empty) tool result body, got %q", emptyReplay)
+		}
+		devMsgs := []ChatMessage{
+			{Role: "assistant", Content: "earlier"},
+			{Role: "developer", Content: "dev-fresh-hidden"},
+			{Role: "user", Content: "visible"},
+		}
+		if fresh, _ := formatFreshMessages(devMsgs); strings.Contains(fresh, "dev-fresh-hidden") || fresh != "visible" {
+			t.Fatalf("formatFreshMessages should skip developer role, got %q", fresh)
+		}
+		if devReplay, _, _ := formatFullReplayEntries("HEAD", devMsgs); strings.Contains(devReplay, "dev-fresh-hidden") || !strings.HasPrefix(devReplay, "HEAD\n\n") {
+			t.Fatalf("formatFullReplayEntries unexpected output: %q", devReplay)
 		}
 		if got := formatThreadedPrompt("hello", false); got != "<current_turn>\nhello\n</current_turn>" {
 			t.Fatalf("formatThreadedPrompt without tools = %q", got)
