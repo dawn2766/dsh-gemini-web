@@ -318,11 +318,16 @@ func TestBuildHeadAppendsEnvironmentAndMarkdownNotes(t *testing.T) {
 	sysIdx := strings.Index(head, "CALLER-SYSTEM")
 	envIdx := strings.Index(head, HostEnvironmentNote)
 	mdIdx := strings.Index(head, MarkdownLinkNote)
-	if sysIdx < 0 || envIdx < 0 || mdIdx < 0 {
+	closeSysIdx := strings.Index(head, "</system_instructions>")
+	toolsIdx := strings.Index(head, "<available_tools>\n")
+	if sysIdx < 0 || envIdx < 0 || mdIdx < 0 || closeSysIdx < 0 || toolsIdx < 0 {
 		t.Fatalf("buildHead missing expected sections: %q", head)
 	}
-	if !(sysIdx < envIdx && envIdx < mdIdx) {
-		t.Fatalf("unexpected section order: sys=%d env=%d md=%d", sysIdx, envIdx, mdIdx)
+	if !(sysIdx < envIdx && envIdx < mdIdx && mdIdx < closeSysIdx && closeSysIdx < toolsIdx) {
+		t.Fatalf("unexpected section order: sys=%d env=%d md=%d closeSys=%d tools=%d", sysIdx, envIdx, mdIdx, closeSysIdx, toolsIdx)
+	}
+	if !strings.Contains(head, "Any tools declared in <available_tools>") {
+		t.Fatalf("HostEnvironmentNote missing available_tools reference: %q", head)
 	}
 	noTools := buildHead(nil, "", false)
 	if !strings.Contains(noTools, HostEnvironmentNote) || !strings.Contains(noTools, MarkdownLinkNote) {
@@ -644,12 +649,12 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		if reqHasImg[0] || !reqHasImg[1] {
 			t.Fatalf("unexpected attachment placement: seed=%v final=%v, want false/true", reqHasImg[0], reqHasImg[1])
 		}
-		if !strings.Contains(reqPrompts[0], "[Conversation excerpt 1/1]") || strings.Contains(reqPrompts[0], "SYSTEM_SEED_HEAD") {
+		if !strings.Contains(reqPrompts[0], `<conversation_excerpt index="1" total="1">`) || strings.Contains(reqPrompts[0], "SYSTEM_SEED_HEAD") {
 			t.Fatalf("unexpected rolling summary prompt or head leaked into summary turn")
 		}
 		if !strings.Contains(reqPrompts[1], "SYSTEM_SEED_HEAD") ||
-			!strings.Contains(reqPrompts[1], "[Earlier conversation summary]\nROLLING_SUMMARY_1") ||
-			!strings.Contains(reqPrompts[1], "[Recent conversation]\n") ||
+			!strings.Contains(reqPrompts[1], "<earlier_conversation_summary>\nROLLING_SUMMARY_1") ||
+			!strings.Contains(reqPrompts[1], "<recent_conversation>\n") ||
 			!strings.Contains(reqPrompts[1], tailSentinel) {
 			t.Fatalf("final prompt missing head, rolling summary, or verbatim tail")
 		}
@@ -793,18 +798,18 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			if reqConvs[i] != "" {
 				t.Fatalf("summary %d conv = %q, want empty (stateless)", i, reqConvs[i])
 			}
-			if !strings.Contains(reqPrompts[i], fmt.Sprintf("[Conversation excerpt %d/4]", i+1)) {
+			if !strings.Contains(reqPrompts[i], fmt.Sprintf(`<conversation_excerpt index="%d" total="4">`, i+1)) {
 				t.Fatalf("summary %d missing excerpt header", i)
 			}
-			if i > 0 && !strings.Contains(reqPrompts[i], fmt.Sprintf("[Previous summary]\nSUMMARY_%d", i)) {
+			if i > 0 && !strings.Contains(reqPrompts[i], fmt.Sprintf("<previous_summary>\nSUMMARY_%d", i)) {
 				t.Fatalf("summary %d missing previous rolling summary", i)
 			}
 		}
 		if reqLevels[4] != 2 || reqConvs[4] != "" {
 			t.Fatalf("final turn level=%d conv=%q, want 2/empty", reqLevels[4], reqConvs[4])
 		}
-		if !strings.Contains(reqPrompts[4], "[Earlier conversation summary]\nSUMMARY_4") ||
-			!strings.Contains(reqPrompts[4], "[Recent conversation]\n") ||
+		if !strings.Contains(reqPrompts[4], "<earlier_conversation_summary>\nSUMMARY_4") ||
+			!strings.Contains(reqPrompts[4], "<recent_conversation>\n") ||
 			!strings.Contains(reqPrompts[4], tailSentinel) {
 			t.Fatalf("final turn missing rolling summary or right-aligned tail")
 		}
@@ -912,8 +917,8 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 
 		imgOnly := ChatMessage{Role: "user", Content: []any{map[string]any{"type": "input_image", "url": "data:image/png;base64,UFJF\nVg=="}}}
 		line, imgOnlyAtts := formatMessageLine(imgOnly)
-		if line != "User: [1 image(s)]" || len(imgOnlyAtts) != 1 {
-			t.Fatalf("image-only formatMessageLine = (%q, %d), want (User: [1 image(s)], 1)", line, len(imgOnlyAtts))
+		if line != "User: [1 image]" || len(imgOnlyAtts) != 1 {
+			t.Fatalf("image-only formatMessageLine = (%q, %d), want (User: [1 image], 1)", line, len(imgOnlyAtts))
 		}
 		if !isDirectUserMessage(ChatMessage{Role: "user", Content: []any{map[string]any{"type": "text", "text": "<system-reminder>meta</system-reminder>"}, map[string]any{"type": "image_url", "image_url": "data:image/png;base64,UFJFVg=="}}}) {
 			t.Fatal("expected user message with attachment and system-reminder text to count as direct user message")
@@ -1423,6 +1428,49 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		defs := []ToolDef{{Name: "set", Parameters: map[string]any{"type": "object", "required": []any{"value"}}}}
 		if got := MissingRequiredArgsPrompt([]ParsedToolCall{{Name: "set", Arguments: map[string]any{"value": nil}}}, defs); got != "" {
 			t.Fatalf("expected explicit nil required arg to pass, got %q", got)
+		}
+	})
+
+	t.Run("prompt orchestration wraps XML tags resolves historical tool names and preserves entry boundaries", func(t *testing.T) {
+		msgs := []ChatMessage{
+			{Role: "user", Content: "open file"},
+			{Role: "assistant", ToolCalls: []ChatToolCall{{ID: "c1", Type: "function", Function: ChatToolFunction{Name: "read", Arguments: `{"file_path":"sample.txt"}`}}}},
+			{Role: "tool", ToolCallID: "c1", Content: "contents"},
+			{Role: "assistant", Content: "read it"},
+			{Role: "user", Content: "now summarize"},
+		}
+		replay, _ := formatFullReplay("", msgs)
+		for _, want := range []string{
+			"<conversation_history>\n",
+			"Assistant called read [c1](",
+			"Tool result from read (c1):\ncontents",
+			"<current_turn>\nUser: now summarize\n</current_turn>",
+		} {
+			if !strings.Contains(replay, want) {
+				t.Fatalf("formatFullReplay missing %q in %q", want, replay)
+			}
+		}
+		emptyReplay, _ := formatFullReplay("", []ChatMessage{
+			msgs[0],
+			msgs[1],
+			{Role: "tool", ToolCallID: "c1", Content: ""},
+		})
+		if !strings.Contains(emptyReplay, "Tool result from read (c1):\n(empty)") {
+			t.Fatalf("expected (empty) tool result body, got %q", emptyReplay)
+		}
+		if got := formatThreadedPrompt("hello", false); got != "<current_turn>\nhello\n</current_turn>" {
+			t.Fatalf("formatThreadedPrompt without tools = %q", got)
+		}
+		if got := formatThreadedPrompt("hello", true); got != ThreadedToolsReminder+"\n\n<current_turn>\nhello\n</current_turn>" {
+			t.Fatalf("formatThreadedPrompt with tools = %q", got)
+		}
+		prefix, tail := splitReplayEntriesTail([]string{"User: oldest", "Assistant: middle", "User: latest"}, 35, 64)
+		if prefix != "User: oldest" || tail != "Assistant: middle\n\nUser: latest" {
+			t.Fatalf("splitReplayEntriesTail = (%q, %q)", prefix, tail)
+		}
+		fbPrefix, fbTail := splitReplayEntriesTail([]string{"User: old", "User: 0123456789abcdef"}, 12, 64)
+		if len(fbTail) > 12 || !strings.HasPrefix(fbPrefix, "User: old") {
+			t.Fatalf("splitReplayEntriesTail fallback = (%q, %q)", fbPrefix, fbTail)
 		}
 	})
 }

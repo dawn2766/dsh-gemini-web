@@ -252,22 +252,18 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 
 		var promptText string
-		var bodyText string
+		var replayEntries []string
 		var rawAtts []RawAttachment
 		conv, respID := "", ""
 		if activeThread != nil {
 			conv = activeThread.Conv
 			respID = activeThread.Resp
 			freshText, atts := formatFreshMessages(nonSys)
-			if len(tools) > 0 {
-				promptText = ThreadedToolsReminder + "\n\n" + freshText
-			} else {
-				promptText = freshText
-			}
+			promptText = formatThreadedPrompt(freshText, len(tools) > 0)
 			rawAtts = atts
 		} else {
-			body, atts := formatFullReplay("", nonSys)
-			bodyText = body
+			bodyText, entries, atts := formatFullReplayEntries(nonSys)
+			replayEntries = entries
 			switch {
 			case head == "":
 				promptText = bodyText
@@ -280,12 +276,17 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 
 		maskedHead := head
+		maskedEntries := replayEntries
 		if len(flaggedWords) > 0 {
 			promptText = MaskWords(promptText, flaggedWords)
 			maskedHead = MaskWords(maskedHead, flaggedWords)
-			bodyText = MaskWords(bodyText, flaggedWords)
+			if len(replayEntries) > 0 {
+				maskedEntries = make([]string, len(replayEntries))
+				for i, entry := range replayEntries {
+					maskedEntries[i] = MaskWords(entry, flaggedWords)
+				}
+			}
 		}
-
 		origPromptBytes := len(promptText)
 		retryHint := "compact the conversation and retry"
 		if isAuxiliary {
@@ -326,7 +327,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				}
 			}
 			var prefix string
-			prefix, tail = splitReplayTail(bodyText, tailMaxBytes, tailMaxEscaped)
+			prefix, tail = splitReplayEntriesTail(maskedEntries, tailMaxBytes, tailMaxEscaped)
 			if prefix != "" {
 				prefixChunks = splitReplayChunks(prefix, ReplayChunkBytes, ReplayChunkEscapedBytes)
 			}
@@ -352,9 +353,9 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				part := prefixChunks[i]
 				var sumPrompt string
 				if i == 0 {
-					sumPrompt = fmt.Sprintf("Summarize the following conversation excerpt concisely for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the summary.\n\n[Conversation excerpt 1/%d]\n%s", len(prefixChunks), part)
+					sumPrompt = fmt.Sprintf("Summarize the following conversation excerpt concisely for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the summary.\n\n<conversation_excerpt index=\"1\" total=\"%d\">\n%s\n</conversation_excerpt>", len(prefixChunks), part)
 				} else {
-					sumPrompt = fmt.Sprintf("Update the running summary with the next conversation excerpt for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the updated summary.\n\n[Previous summary]\n%s\n\n[Conversation excerpt %d/%d]\n%s", rollingSummary, i+1, len(prefixChunks), part)
+					sumPrompt = fmt.Sprintf("Update the running summary with the next conversation excerpt for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the updated summary.\n\n%s\n\n<conversation_excerpt index=\"%d\" total=\"%d\">\n%s\n</conversation_excerpt>", wrapTag("previous_summary", rollingSummary), i+1, len(prefixChunks), part)
 				}
 				sumRes, serr := a.Client.StreamGenerate(ctx, StreamGenerateRequest{
 					Base:        sess.Base,
@@ -402,10 +403,10 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					finalParts = append(finalParts, maskedHead)
 				}
 				if rollingSummary != "" {
-					finalParts = append(finalParts, "[Earlier conversation summary]\n"+rollingSummary)
+					finalParts = append(finalParts, wrapTag("earlier_conversation_summary", rollingSummary))
 				}
 				if tail != "" {
-					finalParts = append(finalParts, "[Recent conversation]\n"+tail)
+					finalParts = append(finalParts, wrapTag("recent_conversation", tail))
 				}
 				promptText = strings.Join(finalParts, "\n\n")
 			}
@@ -686,41 +687,55 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			parsedCalls, hasCalls = ParseToolCalls(streamRes.Text, allowedTools, 0)
 		}
 
-		// One-shot corrective retry on broken tool envelope or [invalid URL] redaction.
-		if hasTools && emittedText == "" && streamRes.Conv != "" && streamRes.Resp != "" {
+		// Chained corrective retries on broken tool envelope, [invalid URL] redaction, or missing required args.
+		malformedRetried := false
+		invalidURLRetried := false
+		missingArgsRetried := false
+		for hasTools && emittedText == "" && streamRes.Conv != "" && streamRes.Resp != "" {
 			var retryPrompt string
 			if !hasCalls && LooksLikeBrokenEnvelope(streamRes.Text) {
-				if strings.Contains(streamRes.Text, "[invalid URL]") || strings.Contains(streamRes.Text, "/search?q=") {
+				if (strings.Contains(streamRes.Text, "[invalid URL]") || strings.Contains(streamRes.Text, "/search?q=")) && !invalidURLRetried {
+					invalidURLRetried = true
 					retryPrompt = InvalidURLRetryPrompt
-				} else {
+				} else if !malformedRetried {
+					malformedRetried = true
 					retryPrompt = MalformedEnvelopeRetryPrompt
 				}
-			} else if hasCalls && HasCorruptedToolArgs(parsedCalls, latestDirectUserText(nonSys)) {
+			} else if hasCalls && !invalidURLRetried && HasCorruptedToolArgs(parsedCalls, latestDirectUserText(nonSys)) {
+				invalidURLRetried = true
 				retryPrompt = InvalidURLRetryPrompt
-			} else if hasCalls {
+			} else if hasCalls && !missingArgsRetried {
 				if p := MissingRequiredArgsPrompt(parsedCalls, tools); p != "" {
+					missingArgsRetried = true
 					retryPrompt = p
 				}
 			}
-			if retryPrompt != "" {
-				if retryRes, rerr := a.Client.StreamGenerate(ctx, StreamGenerateRequest{
-					Base:     sess.Base,
-					Cookies:  streamRes.Cookies,
-					Tokens:   sess.Tokens,
-					Prompt:   retryPrompt,
-					Model:    model,
-					Level:    req.ReasoningEffort,
-					Language: a.Language,
-					Conv:     streamRes.Conv,
-					Resp:     streamRes.Resp,
-				}); rerr == nil && retryRes != nil {
-					streamRes = retryRes
-					a.Sessions.UpdateCookies(sess.CarID, streamRes.Cookies)
-					parsedCalls, hasCalls = ParseToolCalls(streamRes.Text, allowedTools, 0)
-				} else if ctx.Err() != nil {
+			if retryPrompt == "" {
+				break
+			}
+			retryRes, rerr := a.Client.StreamGenerate(ctx, StreamGenerateRequest{
+				Base:     sess.Base,
+				Cookies:  streamRes.Cookies,
+				Tokens:   sess.Tokens,
+				Prompt:   retryPrompt,
+				Model:    model,
+				Level:    req.ReasoningEffort,
+				Language: a.Language,
+				Conv:     streamRes.Conv,
+				Resp:     streamRes.Resp,
+			})
+			if rerr != nil {
+				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
+				break
 			}
+			if retryRes == nil {
+				break
+			}
+			streamRes = retryRes
+			a.Sessions.UpdateCookies(sess.CarID, streamRes.Cookies)
+			parsedCalls, hasCalls = ParseToolCalls(streamRes.Text, allowedTools, 0)
 		}
 		if hasTools && emittedText == "" && !hasCalls && LooksLikeBrokenEnvelope(streamRes.Text) {
 			return nil, &Error{Code: CodeServer, Message: "malformed or truncated tool_calls envelope", Retryable: true}
@@ -1015,16 +1030,63 @@ func latestDirectUserText(msgs []ChatMessage) string {
 	return ""
 }
 
-func buildHead(tools []ToolDef, sysPrompt string, isAuxiliary bool) string {
-	var parts []string
-	if p := ToolsPreamble(tools); p != "" {
-		parts = append(parts, p)
+func wrapTag(tag, content string) string {
+	if content == "" {
+		return ""
 	}
-	if strings.TrimSpace(sysPrompt) != "" {
-		parts = append(parts, strings.TrimSpace(sysPrompt))
+	return "<" + tag + ">\n" + content + "\n</" + tag + ">"
+}
+
+func imageCountTag(count int) string {
+	if count <= 0 {
+		return ""
+	}
+	if count == 1 {
+		return "[1 image]"
+	}
+	return fmt.Sprintf("[%d images]", count)
+}
+
+func formatThreadedPrompt(body string, hasTools bool) string {
+	wrapped := wrapTag("current_turn", body)
+	if !hasTools {
+		return wrapped
+	}
+	if wrapped == "" {
+		return ThreadedToolsReminder
+	}
+	return ThreadedToolsReminder + "\n\n" + wrapped
+}
+
+func toolNamesOf(msgs []ChatMessage) map[string]string {
+	names := make(map[string]string)
+	for _, m := range msgs {
+		if strings.ToLower(strings.TrimSpace(m.Role)) != "assistant" {
+			continue
+		}
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" && tc.Function.Name != "" {
+				names[tc.ID] = tc.Function.Name
+			}
+		}
+	}
+	return names
+}
+
+func buildHead(tools []ToolDef, sysPrompt string, isAuxiliary bool) string {
+	var sysParts []string
+	if trimmed := strings.TrimSpace(sysPrompt); trimmed != "" {
+		sysParts = append(sysParts, trimmed)
 	}
 	if !isAuxiliary {
-		parts = append(parts, HostEnvironmentNote, MarkdownLinkNote)
+		sysParts = append(sysParts, HostEnvironmentNote, MarkdownLinkNote)
+	}
+	var parts []string
+	if len(sysParts) > 0 {
+		parts = append(parts, wrapTag("system_instructions", strings.Join(sysParts, "\n\n")))
+	}
+	if p := ToolsPreamble(tools); p != "" {
+		parts = append(parts, wrapTag("available_tools", p))
 	}
 	return strings.Join(parts, "\n\n")
 }
@@ -1109,6 +1171,10 @@ func decodeDataURL(raw string, idx int) (RawAttachment, bool) {
 }
 
 func formatMessageLine(m ChatMessage) (string, []RawAttachment) {
+	return formatMessageLineWithTools(m, nil)
+}
+
+func formatMessageLineWithTools(m ChatMessage, toolNames map[string]string) (string, []RawAttachment) {
 	text, atts := extractMessageContent(m.Content)
 	role := strings.ToLower(strings.TrimSpace(m.Role))
 	switch role {
@@ -1118,21 +1184,44 @@ func formatMessageLine(m ChatMessage) (string, []RawAttachment) {
 			parts = append(parts, "Assistant: "+text)
 		}
 		for _, tc := range m.ToolCalls {
-			parts = append(parts, fmt.Sprintf("Assistant called %s [%s] (%s)", tc.Function.Name, tc.ID, tc.Function.Arguments))
+			id := ""
+			if tc.ID != "" {
+				id = " [" + tc.ID + "]"
+			}
+			parts = append(parts, fmt.Sprintf("Assistant called %s%s(%s)", tc.Function.Name, id, tc.Function.Arguments))
 		}
 		return strings.Join(parts, "\n"), nil
 	case "tool":
+		callName := m.Name
+		if callName == "" && m.ToolCallID != "" && toolNames != nil {
+			callName = toolNames[m.ToolCallID]
+		}
 		label := "Tool result"
-		if m.Name != "" {
-			label += " from " + m.Name
+		if callName != "" && m.ToolCallID != "" {
+			label += " from " + callName + " (" + m.ToolCallID + ")"
+		} else if callName != "" {
+			label += " from " + callName
+		} else if m.ToolCallID != "" {
+			label += " from " + m.ToolCallID
 		}
-		if m.ToolCallID != "" {
-			label += " (" + m.ToolCallID + ")"
+		pic := imageCountTag(len(atts))
+		body := text
+		switch {
+		case body == "" && pic == "":
+			body = "(empty)"
+		case body == "":
+			body = pic
+		case pic != "":
+			body = body + "\n" + pic
 		}
-		return label + ":\n" + text, atts
+		return label + ":\n" + body, atts
 	default:
-		if strings.TrimSpace(text) == "" && len(atts) > 0 {
-			return fmt.Sprintf("User: [%d image(s)]", len(atts)), atts
+		pic := imageCountTag(len(atts))
+		if strings.TrimSpace(text) == "" && pic != "" {
+			return "User: " + pic, atts
+		}
+		if pic != "" {
+			return "User: " + text + " " + pic, atts
 		}
 		return "User: " + text, atts
 	}
@@ -1226,6 +1315,52 @@ func splitReplayTail(body string, maxBytes, maxEscaped int) (string, string) {
 	return body[:start], body[start:]
 }
 
+// splitReplayEntriesTail packs whole formatted message entries from the tail
+// before falling back to character-level splitReplayTail on an oversized last entry.
+func splitReplayEntriesTail(entries []string, maxBytes, maxEscaped int) (string, string) {
+	list := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e != "" {
+			list = append(list, e)
+		}
+	}
+	if len(list) == 0 {
+		return "", ""
+	}
+	fits := func(s string) bool {
+		return len(s) <= maxBytes && doubleEscapedBytes(s) <= maxEscaped
+	}
+	joined := strings.Join(list, "\n\n")
+	if fits(joined) {
+		return "", joined
+	}
+	if maxBytes <= 0 || maxEscaped <= 0 {
+		return joined, ""
+	}
+	tailStart := len(list)
+	cur := ""
+	for i := len(list) - 1; i >= 0; i-- {
+		candidate := list[i]
+		if cur != "" {
+			candidate = list[i] + "\n\n" + cur
+		}
+		if !fits(candidate) {
+			break
+		}
+		cur = candidate
+		tailStart = i
+	}
+	if tailStart < len(list) {
+		return strings.Join(list[:tailStart], "\n\n"), cur
+	}
+	lastPrefix, tail := splitReplayTail(list[len(list)-1], maxBytes, maxEscaped)
+	earlier := append([]string(nil), list[:len(list)-1]...)
+	if lastPrefix != "" {
+		earlier = append(earlier, lastPrefix)
+	}
+	return strings.Join(earlier, "\n\n"), tail
+}
+
 func splitReplayChunks(prompt string, maxBytes, maxEscaped int) []string {
 	if maxBytes <= 0 {
 		maxBytes = ReplayChunkBytes
@@ -1287,107 +1422,147 @@ func splitReplayChunks(prompt string, maxBytes, maxEscaped int) []string {
 }
 
 func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment) {
-	var sections []string
-	if head != "" {
-		sections = append(sections, head)
+	body, _, atts := formatFullReplayEntries(msgs)
+	switch {
+	case head == "":
+		return body, atts
+	case body == "":
+		return head, atts
+	default:
+		return head + "\n\n" + body, atts
 	}
+}
+
+func formatFullReplayEntries(msgs []ChatMessage) (string, []string, []RawAttachment) {
 	var atts []RawAttachment
-	if len(msgs) == 1 && strings.ToLower(strings.TrimSpace(msgs[0].Role)) == "user" {
-		text, a := extractMessageContent(msgs[0].Content)
-		atts = append(atts, a...)
-		if strings.TrimSpace(text) == "" && len(a) > 0 {
-			sections = append(sections, fmt.Sprintf("[%d image(s)]", len(a)))
-		} else {
-			sections = append(sections, text)
+	if len(msgs) == 0 {
+		return "", nil, nil
+	}
+	toolNames := toolNamesOf(msgs)
+	freshStart := 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "assistant" {
+			freshStart = i + 1
+			break
 		}
-	} else {
-		freshStart := 0
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "assistant" {
-				freshStart = i + 1
-				break
-			}
+	}
+	lastUserIdx := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if isDirectUserMessage(msgs[i]) {
+			lastUserIdx = i
+			break
 		}
-		lastUserIdx := -1
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if isDirectUserMessage(msgs[i]) {
-				lastUserIdx = i
-				break
-			}
-		}
-		lines := make([]string, 0, len(msgs))
-		msgAtts := make([][]RawAttachment, len(msgs))
-		for i, m := range msgs {
-			if i < freshStart && isIgnoredHistoryMessage(m) {
+	}
+	historyEntries := make([]string, 0, freshStart)
+	toolEntries := make([]string, 0)
+	freshUserTexts := make([]string, 0)
+	msgAtts := make([][]RawAttachment, len(msgs))
+	for i, m := range msgs {
+		if i < freshStart {
+			if isIgnoredHistoryMessage(m) {
 				continue
 			}
-			line, a := formatMessageLine(m)
+			line, a := formatMessageLineWithTools(m, toolNames)
 			msgAtts[i] = a
 			if line != "" {
-				lines = append(lines, line)
+				historyEntries = append(historyEntries, line)
+			}
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "tool" {
+			line, a := formatMessageLineWithTools(m, toolNames)
+			msgAtts[i] = a
+			if line != "" {
+				toolEntries = append(toolEntries, line)
+			}
+			continue
+		}
+		text, a := extractMessageContent(m.Content)
+		msgAtts[i] = a
+		if strings.TrimSpace(text) != "" {
+			freshUserTexts = append(freshUserTexts, text)
+		} else if pic := imageCountTag(len(a)); pic != "" {
+			freshUserTexts = append(freshUserTexts, pic)
+		}
+	}
+	hasAttFromLastUser := false
+	if lastUserIdx >= 0 {
+		for i := lastUserIdx; i < len(msgs); i++ {
+			if len(msgAtts[i]) == 0 {
+				continue
+			}
+			if i >= freshStart || strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "user" {
+				hasAttFromLastUser = true
+				break
 			}
 		}
-		hasAttFromLastUser := false
-		if lastUserIdx >= 0 {
-			for i := lastUserIdx; i < len(msgs); i++ {
-				if len(msgAtts[i]) == 0 {
-					continue
-				}
-				if i >= freshStart || strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "user" {
-					hasAttFromLastUser = true
-					break
-				}
+	}
+	priorAttIdx := -1
+	if !hasAttFromLastUser && lastUserIdx >= 0 {
+		prevUserIdx := -1
+		scanned := 0
+		for i := lastUserIdx - 1; i >= 0 && scanned < MaxReplayImageLookbackTurns; i-- {
+			if !isDirectUserMessage(msgs[i]) {
+				continue
+			}
+			if prevUserIdx < 0 {
+				prevUserIdx = i
+			}
+			scanned++
+			if i < freshStart && len(msgAtts[i]) > 0 {
+				priorAttIdx = i
+				break
 			}
 		}
-		priorAttIdx := -1
-		if !hasAttFromLastUser && lastUserIdx >= 0 {
-			prevUserIdx := -1
-			scanned := 0
-			for i := lastUserIdx - 1; i >= 0 && scanned < MaxReplayImageLookbackTurns; i-- {
-				if !isDirectUserMessage(msgs[i]) {
-					continue
-				}
-				if prevUserIdx < 0 {
-					prevUserIdx = i
-				}
-				scanned++
-				if i < freshStart && len(msgAtts[i]) > 0 {
+		if priorAttIdx < 0 {
+			for i := lastUserIdx - 1; i > prevUserIdx; i-- {
+				if i < freshStart && strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "tool" && len(msgAtts[i]) > 0 {
 					priorAttIdx = i
 					break
 				}
 			}
-			if priorAttIdx < 0 {
-				for i := lastUserIdx - 1; i > prevUserIdx; i-- {
-					if i < freshStart && strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "tool" && len(msgAtts[i]) > 0 {
-						priorAttIdx = i
-						break
-					}
-				}
-			}
-		}
-		for i, a := range msgAtts {
-			if len(a) == 0 {
-				continue
-			}
-			if i >= freshStart || i == priorAttIdx {
-				atts = append(atts, a...)
-				continue
-			}
-			if strings.ToLower(strings.TrimSpace(msgs[i].Role)) != "user" {
-				continue
-			}
-			if lastUserIdx >= 0 && i >= lastUserIdx {
-				atts = append(atts, a...)
-			}
-		}
-		if len(lines) > 0 {
-			sections = append(sections, strings.Join(lines, "\n\n"))
 		}
 	}
-	return strings.Join(sections, "\n\n"), atts
+	for i, a := range msgAtts {
+		if len(a) == 0 {
+			continue
+		}
+		if i >= freshStart || i == priorAttIdx {
+			atts = append(atts, a...)
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) != "user" {
+			continue
+		}
+		if lastUserIdx >= 0 && i >= lastUserIdx {
+			atts = append(atts, a...)
+		}
+	}
+	currentEntries := append([]string(nil), toolEntries...)
+	if len(freshUserTexts) > 0 {
+		joinedUser := strings.Join(freshUserTexts, "\n\n")
+		if len(historyEntries) > 0 || len(toolEntries) > 0 {
+			currentEntries = append(currentEntries, "User: "+joinedUser)
+		} else {
+			currentEntries = append(currentEntries, joinedUser)
+		}
+	}
+	var sections []string
+	if len(historyEntries) > 0 {
+		sections = append(sections, wrapTag("conversation_history", strings.Join(historyEntries, "\n\n")))
+	}
+	if len(currentEntries) > 0 {
+		sections = append(sections, wrapTag("current_turn", strings.Join(currentEntries, "\n\n")))
+	}
+	allEntries := make([]string, 0, len(historyEntries)+len(currentEntries))
+	allEntries = append(allEntries, historyEntries...)
+	allEntries = append(allEntries, currentEntries...)
+	return strings.Join(sections, "\n\n"), allEntries, atts
 }
 
 func formatFreshMessages(msgs []ChatMessage) (string, []RawAttachment) {
+	toolNames := toolNamesOf(msgs)
 	lastAssist := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "assistant" {
@@ -1396,21 +1571,37 @@ func formatFreshMessages(msgs []ChatMessage) (string, []RawAttachment) {
 		}
 	}
 	fresh := msgs[lastAssist+1:]
-	var lines []string
+	var toolBlocks []string
+	var userTexts []string
 	var atts []RawAttachment
 	for _, m := range fresh {
-		if len(fresh) == 1 && strings.ToLower(strings.TrimSpace(m.Role)) == "user" {
-			text, a := extractMessageContent(m.Content)
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "tool" {
+			line, a := formatMessageLineWithTools(m, toolNames)
 			atts = append(atts, a...)
-			return text, atts
+			if line != "" {
+				toolBlocks = append(toolBlocks, line)
+			}
+			continue
 		}
-		line, a := formatMessageLine(m)
+		text, a := extractMessageContent(m.Content)
 		atts = append(atts, a...)
-		if line != "" {
-			lines = append(lines, line)
+		if strings.TrimSpace(text) != "" {
+			userTexts = append(userTexts, text)
+		} else if pic := imageCountTag(len(a)); pic != "" {
+			userTexts = append(userTexts, pic)
 		}
 	}
-	return strings.Join(lines, "\n\n"), atts
+	parts := append([]string(nil), toolBlocks...)
+	if len(userTexts) > 0 {
+		joinedUser := strings.Join(userTexts, "\n\n")
+		if len(toolBlocks) > 0 {
+			parts = append(parts, "User: "+joinedUser)
+		} else {
+			parts = append(parts, joinedUser)
+		}
+	}
+	return strings.Join(parts, "\n\n"), atts
 }
 
 func hashString(s string) string {

@@ -9,7 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks, splitReplayTail, truncateToLimits } from './src/adapter.mjs'
+import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks, splitReplayEntriesTail, splitReplayTail, truncateToLimits } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -2918,8 +2918,8 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES rolls summary u
   const rollSite = {
     streamTurn: async (_session, payload, onGrow) => {
       rollCalls.push(payload)
-      if (rollCalls.length === 1) {
-        return { text: 'ROLLING_PREFIX_SUMMARY', steps: [], conv: 'c-roll-1', resp: 'r-roll-1', media: [] }
+      if (payload.inner[0][0].includes('<conversation_excerpt')) {
+        return { text: 'ROLLING_PREFIX_SUMMARY', steps: [], conv: `c-roll-${rollCalls.length}`, resp: `r-roll-${rollCalls.length}`, media: [] }
       }
       onGrow?.({ steps: [], text: 'I can see the screenshot clearly.', media: [] })
       return { text: 'I can see the screenshot clearly.', steps: [], conv: 'c-roll-final', resp: 'r-roll-final', media: [] }
@@ -2957,21 +2957,24 @@ await check('a non-auxiliary prompt past MAX_REPLAY_PROMPT_BYTES rolls summary u
     if (ev.type === 'text-delta') finalText += ev.text
   }
   assert.equal(finalText, 'I can see the screenshot clearly.')
-  assert.equal(rollCalls.length, 2, 'runs 1 stateless summary turn + 1 final answer turn')
-  assert.equal(rollCalls[0].inner[2], null, 'summary turn is stateless')
-  assert.equal(rollCalls[0].inner[0][3], null, 'summary turn does not upload images')
-  assert.equal(rollCalls[1].inner[2], null, 'final turn is stateless')
-  assert.equal(rollCalls[1].inner[0][3]?.length, 1, 'final turn uploads the recent user image')
+  assert.equal(rollCalls.length, 3, 'runs 2 stateless summary turns (without slicing oversized first entry) + 1 final answer turn')
+  assert.equal(rollCalls[0].inner[2], null, 'summary turn 1 is stateless')
+  assert.equal(rollCalls[0].inner[0][3], null, 'summary turn 1 does not upload images')
+  assert.equal(rollCalls[1].inner[2], null, 'summary turn 2 is stateless')
+  assert.equal(rollCalls[1].inner[0][3], null, 'summary turn 2 does not upload images')
+  assert.equal(rollCalls[2].inner[2], null, 'final turn is stateless')
+  assert.equal(rollCalls[2].inner[0][3]?.length, 1, 'final turn uploads the recent user image')
   assert.equal(rollImageReads, 1, 'image is read once for the final turn')
-  assert.ok(rollCalls[1].inner[0][0].includes('ROLLING_PREFIX_SUMMARY'), 'final turn carries rolling summary')
-  assert.ok(rollCalls[1].inner[0][0].includes('Look at this screenshot after switching models.'), 'final turn preserves verbatim tail')
+  assert.ok(rollCalls[2].inner[0][0].includes('<earlier_conversation_summary>\nROLLING_PREFIX_SUMMARY\n</earlier_conversation_summary>'), 'final turn carries rolling summary')
+  assert.ok(rollCalls[2].inner[0][0].includes('Look at this screenshot after switching models.'), 'final turn preserves verbatim tail')
+  assert.equal(rollCalls[2].inner[0][0].includes('historical context line.'), false, 'final turn does not slice oversized earlier message mid-entry')
   // Follow-up turn hits the cached thread even if an earlier image block is marked offloaded.
   rollMsgs[2].content[0].offloaded = true
   rollMsgs.push({ role: 'assistant', content: [{ type: 'text', text: 'I can see the screenshot clearly.' }] })
   rollMsgs.push({ role: 'user', content: [{ type: 'text', text: 'great, next step?' }] })
   for await (const _ of rollAdapter.generate({ model: 'gemini-neon', messages: rollMsgs })) {}
-  assert.equal(rollCalls.length, 3, 'follow-up turn reuses cached thread in a single call')
-  assert.equal(rollCalls[2].inner[2]?.[0], 'c-roll-final', 'follow-up continues the cached thread')
+  assert.equal(rollCalls.length, 4, 'follow-up turn reuses cached thread in a single call')
+  assert.equal(rollCalls[3].inner[2]?.[0], 'c-roll-final', 'follow-up continues the cached thread')
 
   // 2. Past MAX_REPLAY_CHUNKS, non-auxiliary prompt fails fast with CONTEXT_WINDOW_EXCEEDED before network/upload.
   const bodies = []
@@ -3071,12 +3074,12 @@ await check('auxiliary compaction uses stateless rolling summary + right-aligned
     assert.equal(calls[i].payload.inner[2], null, `summary turn ${i + 1} is stateless`)
     assert.ok(Buffer.byteLength(text, 'utf8') <= MAX_REPLAY_PROMPT_BYTES, `summary turn ${i + 1} stays under cliff`)
     assert.equal(text.includes('SYSTEM_COMPACT_HEAD_MARKER'), false, `summary turn ${i + 1} omits head`)
-    assert.ok(text.includes(`[Conversation excerpt ${i + 1}/4]`), `summary turn ${i + 1} labels excerpt`)
-    if (i > 0) assert.ok(text.includes('[Previous summary]'), `summary turn ${i + 1} includes rolling summary`)
+    assert.ok(text.includes(`<conversation_excerpt index="${i + 1}" total="4">`), `summary turn ${i + 1} labels excerpt`)
+    if (i > 0) assert.ok(text.includes('<previous_summary>'), `summary turn ${i + 1} includes rolling summary`)
   }
   const turn4Prompt = calls[3].payload.inner[0][0]
-  const prevStart = turn4Prompt.indexOf('[Previous summary]\n') + '[Previous summary]\n'.length
-  const prevEnd = turn4Prompt.indexOf('\n\n[Conversation excerpt 4/4]')
+  const prevStart = turn4Prompt.indexOf('<previous_summary>\n') + '<previous_summary>\n'.length
+  const prevEnd = turn4Prompt.indexOf('\n</previous_summary>\n\n<conversation_excerpt index="4" total="4">')
   const carriedSummary = turn4Prompt.slice(prevStart, prevEnd)
   assert.ok(carriedSummary.startsWith('SUMMARY_3_'), 'turn 4 carries turn 3 rolling summary')
   assert.ok(Buffer.byteLength(carriedSummary, 'utf8') <= ROLLING_SUMMARY_MAX_BYTES, 'rolling summary is truncated to byte cap')
@@ -3085,8 +3088,8 @@ await check('auxiliary compaction uses stateless rolling summary + right-aligned
   assert.equal(calls[4].payload.level, levelOf('high'), 'final compaction turn uses requested level')
   assert.equal(calls[4].payload.inner[2], null, 'final turn is stateless')
   assert.ok(calls[4].payload.inner[0][0].includes('SYSTEM_COMPACT_HEAD_MARKER'), 'final turn carries full head')
-  assert.ok(calls[4].payload.inner[0][0].includes('[Earlier conversation summary]\nSUMMARY_4_KEY_DECISIONS'), 'final turn carries rolling summary')
-  assert.ok(calls[4].payload.inner[0][0].includes('[Recent conversation]\n') && calls[4].payload.inner[0][0].includes('TAIL_END_MARKER'), 'final turn preserves right-aligned tail')
+  assert.ok(calls[4].payload.inner[0][0].includes('<earlier_conversation_summary>\nSUMMARY_4_KEY_DECISIONS\n</earlier_conversation_summary>'), 'final turn carries rolling summary')
+  assert.ok(calls[4].payload.inner[0][0].includes('<recent_conversation>\n') && calls[4].payload.inner[0][0].includes('TAIL_END_MARKER'), 'final turn preserves right-aligned tail')
   assert.ok(Buffer.byteLength(calls[4].payload.inner[0][0], 'utf8') <= MAX_REPLAY_PROMPT_BYTES, 'final turn with head stays under cliff')
   assert.equal(adapter.threads.size, 0, 'auxiliary compaction never caches into adapter.threads')
   assert.equal(out.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'Compacted summary ready for continuation.')
@@ -3318,7 +3321,7 @@ await check('threadOf detects last-assistant divergence and synthetic present pr
     ]
     for await (const _ of adapter.generate({ model: 'gemini-neon', system, tools, messages: m3, sessionId: 's-media' })) {}
     assert.equal(upstreamCalls, 2)
-    assert.ok(!bodies[1].includes('以下是此前的对话'), 'follow-up turn continued upstream thread instead of replaying as text')
+    assert.ok(!bodies[1].includes('<conversation_history>'), 'follow-up turn continued upstream thread instead of replaying as text')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -4602,10 +4605,14 @@ await check('host environment and markdown link notes inject on non-auxiliary he
   assert.ok(prompts[0].includes('[file](<C:/Users/name/.dir/file>)'), 'turn 1 head aligns forward-slash link example with DSH angle-bracket syntax')
   assert.ok(
     prompts[0].indexOf(system) < prompts[0].indexOf('This session runs through a local client bridge')
-      && prompts[0].indexOf('This session runs through a local client bridge') < prompts[0].indexOf('In Markdown file links,'),
-    'host environment and markdown notes follow system prompt at tail of head',
+      && prompts[0].indexOf('This session runs through a local client bridge') < prompts[0].indexOf('In Markdown file links,')
+      && prompts[0].indexOf('</system_instructions>') < prompts[0].indexOf('<available_tools>\n'),
+    'system_instructions (with environment and markdown notes) precede available_tools',
   )
+  assert.ok(prompts[0].includes('Any tools declared in <available_tools>'), 'host environment note references available_tools tag')
+  assert.ok(prompts[0].includes('<current_turn>\nfirst\n</current_turn>'), 'opening turn is wrapped in current_turn')
   assert.ok(prompts[1].startsWith('Client tool bridge is active: to run a declared tool locally, reply with ONLY'), 'turn 2 keeps compact client-bridge and protocol reminder')
+  assert.ok(prompts[1].includes('<current_turn>\nsecond\n</current_turn>'), 'threaded turn wraps fresh content in current_turn')
   assert.ok(!prompts[1].includes('cannot see Gemini\'s web UI or Canvas'), 'turn 2 omits host environment note')
   assert.ok(!prompts[1].includes('forward slashes'), 'turn 2 omits forward-slash link rule')
   assert.ok(prompts[2].includes('The user cannot see Gemini\'s web UI or Canvas'), 'non-auxiliary turn without tools still gets host environment note')
@@ -5515,12 +5522,12 @@ await check('auxiliary rolling compaction summarizes prefix statelessly with low
   assert.equal(calls[0].payload.level, levelOf('low'), 'summary turn uses low thinking level')
   assert.equal(calls[0].payload.inner[2], null, 'summary turn is stateless')
   assert.equal(calls[0].payload.inner[0][3], null, 'summary turn carries no images')
-  assert.ok(calls[0].payload.inner[0][0].includes('[Conversation excerpt 1/1]'))
+  assert.ok(calls[0].payload.inner[0][0].includes('<conversation_excerpt index="1" total="1">'))
   assert.equal(calls[0].payload.inner[0][0].includes('COMPACT_INSTRUCTIONS_HEAD'), false, 'summary turn omits head')
   assert.equal(calls[1].hasOnGrow, true, 'final turn streams via onGrow')
   assert.equal(calls[1].payload.level, levelOf('high'), 'final turn uses requested thinking level')
   assert.equal(calls[1].payload.inner[2], null, 'final turn is stateless')
-  assert.ok(calls[1].payload.inner[0][0].startsWith('COMPACT_INSTRUCTIONS_HEAD\n\n[Earlier conversation summary]\nEarlier summary of part A.\n\n[Recent conversation]\n'))
+  assert.ok(calls[1].payload.inner[0][0].startsWith('<system_instructions>\nCOMPACT_INSTRUCTIONS_HEAD\n</system_instructions>\n\n<earlier_conversation_summary>\nEarlier summary of part A.\n</earlier_conversation_summary>\n\n<recent_conversation>\n'))
   assert.ok(calls[1].payload.inner[0][0].includes('RECENT_TAIL_END'), 'final turn preserves verbatim tail end')
   assert.ok(Array.isArray(calls[1].payload.inner[0][3]) && calls[1].payload.inner[0][3].length === 1, 'final turn carries uploaded image')
   const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
@@ -5721,7 +5728,7 @@ await check('rolling compaction resumes completed chunks after transient failure
       streamTurn: async (_session, payload) => {
         const prompt = payload.inner[0][0]
         prompts.push(prompt)
-        if (prompt.includes('[Conversation excerpt')) {
+        if (prompt.includes('<conversation_excerpt')) {
           sumCall++
           if (sumCall === 1) return { text: 'Summary of chunk 1.', steps: [], conv: 'c', resp: 'r1', media: [] }
           if (sumCall === 2) return { text: 'I seem to be encountering an error. Can I try something else for you?', steps: [], conv: 'c', resp: 'r2', media: [] }
@@ -5747,7 +5754,7 @@ await check('rolling compaction resumes completed chunks after transient failure
     if (ev.type === 'text-delta') out += ev.text
   }
   assert.equal(out, 'Compacted final answer ready for user.')
-  const chunk1Calls = prompts.filter((p) => p.includes('[Conversation excerpt 1/'))
+  const chunk1Calls = prompts.filter((p) => p.includes('<conversation_excerpt index="1" total="'))
   assert.equal(chunk1Calls.length, 1, 'chunk 1 is not re-summarized on retry after chunk 2 canned error')
 })
 
@@ -5761,6 +5768,50 @@ await check('clearThreads preserves pendingAttachments', async () => {
   adapter.pendingAttachments.set('k', [{ path: 'a.pdf', mediaType: 'application/pdf', bytes: Buffer.from('x'), name: 'a.pdf' }])
   adapter.clearThreads()
   assert.equal(adapter.pendingAttachments.size, 1, 'clearThreads does not drop local pendingAttachments')
+})
+
+await check('unthreaded replay resolves historical tool names, model switch resets thread, and splitReplayEntriesTail keeps message boundaries', async () => {
+  const calls = []
+  const adapter = new GeminiWebAdapter({
+    site: {
+      uploadImage: async () => ({}),
+      streamTurn: async (_session, payload) => {
+        calls.push({ prompt: payload.inner[0][0], conv: payload.inner[2] })
+        return { text: 'reply text long enough to avoid holding back during stream', steps: [], conv: `c-${calls.length}`, resp: `r-${calls.length}`, media: [] }
+      },
+    },
+    sessions: { ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }), warm() {}, invalidate() {}, discardCar() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const m1 = [{ role: 'user', content: [{ type: 'text', text: 'open file' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m1, sessionId: 's-orch' })) {}
+  const m2 = [
+    ...m1,
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"sample.txt"}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'contents' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'read it' }] },
+    { role: 'user', content: [{ type: 'text', text: 'now summarize' }] },
+  ]
+  for await (const _ of adapter.generate({ model: 'gemini-hydrogen', messages: m2, sessionId: 's-orch' })) {}
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].conv, null, 'model switch starts a fresh unthreaded replay')
+  assert.ok(calls[1].prompt.includes('<conversation_history>'), 'full replay wraps prior turns in conversation_history')
+  assert.ok(calls[1].prompt.includes('Tool result from read (c1):\ncontents'), 'historical tool result includes originating tool name')
+  assert.ok(calls[1].prompt.includes('<current_turn>\nUser: now summarize\n</current_turn>'), 'follow-up user line sits inside current_turn')
+
+  const packed = splitReplayEntriesTail(['User: oldest', 'Assistant: middle', 'User: latest'], 35, 64)
+  assert.deepEqual(packed, { prefix: 'User: oldest', tail: 'Assistant: middle\n\nUser: latest' })
+  const fallback = splitReplayEntriesTail(['User: old', 'User: 0123456789abcdef'], 12, 64)
+  assert.equal(fallback.tail.length <= 12, true)
+  assert.ok(fallback.prefix.startsWith('User: old'))
+
+  const m3 = [
+    ...m2.slice(0, 2),
+    { role: 'tool', toolCallId: 'c1', content: [] },
+  ]
+  for await (const _ of adapter.generate({ model: 'gemini-hydrogen', messages: m3, sessionId: 's-empty' })) {}
+  assert.ok(calls[2].prompt.includes('Tool result from read (c1):\n(empty)'))
 })
 
 console.log(`\n${checks} checks passed`)

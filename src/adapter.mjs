@@ -175,6 +175,39 @@ export function splitReplayTail(body, maxBytes, maxEscaped) {
 }
 
 /**
+ * Message-boundary-first right-aligned split for unthreaded replay compaction.
+ *
+ * Packs whole formatted entries from the tail until (maxBytes, maxEscaped) is
+ * reached so recent turns are never sliced mid-message. Only falls back to
+ * character-level splitReplayTail on the final entry if that single entry
+ * alone exceeds the budget.
+ */
+export function splitReplayEntriesTail(entries, maxBytes, maxEscaped) {
+  const list = Array.isArray(entries) ? entries.filter((entry) => typeof entry === 'string' && entry.length > 0) : []
+  if (list.length === 0) return { prefix: '', tail: '' }
+  const fits = (str) => Buffer.byteLength(str, 'utf8') <= maxBytes && doubleEscapedBytes(str) <= maxEscaped
+  const joined = list.join('\n\n')
+  if (fits(joined)) return { prefix: '', tail: joined }
+  if (maxBytes <= 0 || maxEscaped <= 0) return { prefix: joined, tail: '' }
+  const tailEntries = []
+  let splitIdx = list.length
+  for (let i = list.length - 1; i >= 0; i--) {
+    const candidate = tailEntries.length === 0 ? list[i] : list[i] + '\n\n' + tailEntries.join('\n\n')
+    if (!fits(candidate)) break
+    tailEntries.unshift(list[i])
+    splitIdx = i
+  }
+  if (tailEntries.length > 0) {
+    return { prefix: list.slice(0, splitIdx).join('\n\n'), tail: tailEntries.join('\n\n') }
+  }
+  const last = list[list.length - 1]
+  const { prefix: lastPrefix, tail } = splitReplayTail(last, maxBytes, maxEscaped)
+  const earlier = list.slice(0, -1)
+  if (lastPrefix !== '') earlier.push(lastPrefix)
+  return { prefix: earlier.join('\n\n'), tail }
+}
+
+/**
  * Split an oversized unthreaded replay prompt into ordered chunks that each stay
  * within both raw UTF-8 and double-JSON-escaped byte limits, preferring paragraph
  * (`\n\n`), line (`\n`), and Unicode code-point boundaries.
@@ -450,7 +483,7 @@ function missingArgsRetryPrompt(summary) {
  * Overrides Gemini-Web's built-in web-app assumptions (cloud sandbox, Canvas/web UI)
  * while preserving native image/video/audio generation.
  */
-const HOST_ENVIRONMENT_NOTE = 'This session runs through a local client bridge on the user\'s machine. Any tools declared above are executed by that client—not your built-in runtime—so they are intentionally absent from your native tool list. When you reply with ONLY a {"tool_calls":[...]} JSON object, the client intercepts it, runs those calls locally under session permissions, and returns the real results; use them directly for local files, shell commands, and host actions. The user cannot see Gemini\'s web UI or Canvas, so do not refer to them. Attachments and deliverables pass through the client, which automatically saves and displays your native generated images, video, and audio locally.'
+const HOST_ENVIRONMENT_NOTE = 'This session runs through a local client bridge on the user\'s machine. Any tools declared in <available_tools> are executed by that client—not your built-in runtime—so they are intentionally absent from your native tool list. When you reply with ONLY a {"tool_calls":[...]} JSON object, the client intercepts it, runs those calls locally under session permissions, and returns the real results; use them directly for local files, shell commands, and host actions. The user cannot see Gemini\'s web UI or Canvas, so do not refer to them. Attachments and deliverables pass through the client, which automatically saves and displays your native generated images, video, and audio locally.'
 
 /** Independent Markdown link formatting rule for Gemini-Web's backslash stripping, aligned with DSH `<...>` link syntax. */
 const MARKDOWN_LINK_NOTE = 'In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., [file](<C:/Users/name/.dir/file>)) so backslashes before punctuation like \\. are not stripped.'
@@ -592,6 +625,70 @@ function toolsPreamble(tools) {
   ].join('\n')
 }
 
+/** Wrap non-empty prompt content in explicit XML boundary tags. */
+function wrapTag(tag, content) {
+  if (typeof content !== 'string' || content === '') return ''
+  return '<' + tag + '>\n' + content + '\n</' + tag + '>'
+}
+
+/** Format an image attachment count marker consistently across JS and Go. */
+function imageCountTag(count) {
+  if (!Number.isFinite(count) || count <= 0) return ''
+  return '[' + count + ' image' + (count === 1 ? '' : 's') + ']'
+}
+
+/** Build the prompt head with explicit XML boundaries: system_instructions first, then available_tools. */
+function buildHead(tools, systemText, isAuxiliary) {
+  const sysParts = []
+  if (typeof systemText === 'string' && systemText !== '') sysParts.push(systemText)
+  if (!isAuxiliary) {
+    sysParts.push(HOST_ENVIRONMENT_NOTE, MARKDOWN_LINK_NOTE)
+  }
+  const parts = []
+  if (sysParts.length > 0) parts.push(wrapTag('system_instructions', sysParts.join('\n\n')))
+  const preamble = toolsPreamble(tools)
+  if (preamble !== '') parts.push(wrapTag('available_tools', preamble))
+  return parts.join('\n\n')
+}
+
+/** Format a threaded incremental prompt with explicit current_turn boundaries. */
+function formatThreadedPrompt(body, hasTools) {
+  const wrapped = wrapTag('current_turn', body)
+  if (!hasTools) return wrapped
+  return wrapped === '' ? THREADED_TOOLS_REMINDER : THREADED_TOOLS_REMINDER + '\n\n' + wrapped
+}
+
+/** Build a toolCallId -> tool name lookup across all assistant messages in history. */
+function toolNamesOf(messages) {
+  const names = new Map()
+  for (const message of messages) {
+    if (message?.role !== 'assistant' || !Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
+        names.set(block.id, block.name)
+      }
+    }
+  }
+  return names
+}
+
+/** Format one tool result/error block identically for history replay and current turns. */
+function formatToolResultBlock(result, toolNames = new Map()) {
+  const text = textOf(result)
+  const picture = imageCountTag(imageCountOf(result))
+  const body = text === '' && picture === ''
+    ? '(empty)'
+    : (text === '' ? picture : (picture === '' ? text : text + '\n' + picture))
+  const label = result.isError === true ? 'Tool error' : 'Tool result'
+  const callId = typeof result.toolCallId === 'string' && result.toolCallId.length > 0 ? result.toolCallId : ''
+  const callName = callId !== '' ? toolNames.get(callId) : undefined
+  let target = ''
+  if (callName !== undefined && callId !== '') target = ' from ' + callName + ' (' + callId + ')'
+  else if (callName !== undefined) target = ' from ' + callName
+  else if (callId !== '') target = ' from ' + callId
+  return label + target + ':\n' + body
+}
+
 /**
  * The messages the model has not answered yet: everything after the last
  * assistant turn.
@@ -624,14 +721,9 @@ function isDeveloperMessage(message) {
 }
 
 /** Render one message into its replayed transcript lines without silent truncation. */
-function messageReplayLines(message, uploadedMessages, imageHostPath) {
+function messageReplayLines(message, uploadedMessages, imageHostPath, toolNames = new Map()) {
   if (message.role === 'tool') {
-    const text = textOf(message)
-    const images = imageCountOf(message)
-    const picture = images === 0 ? '' : ` [${images} image${images === 1 ? '' : 's'}]`
-    const label = message.isError === true ? 'Tool error' : 'Tool result'
-    const id = message.toolCallId === undefined ? '' : ` (${message.toolCallId})`
-    return [`${label}${id}: ${text === '' && picture === '' ? '(empty)' : `${text}${picture}`}`]
+    return [formatToolResultBlock(message, toolNames)]
   }
   const lines = []
   if (textOf(message) !== '' || imageCountOf(message) > 0) {
@@ -639,8 +731,8 @@ function messageReplayLines(message, uploadedMessages, imageHostPath) {
   }
   for (const block of Array.isArray(message.content) ? message.content : []) {
     if (block?.type !== 'tool-call') continue
-    const id = block.id ? ` [${block.id}]` : ''
-    lines.push(`Assistant called ${block.name}${id}(${String(block.arguments ?? '{}')})`)
+    const id = block.id ? ' [' + block.id + ']' : ''
+    lines.push('Assistant called ' + block.name + id + '(' + String(block.arguments ?? '{}') + ')')
   }
   return lines
 }
@@ -765,99 +857,69 @@ function transcriptLine(message, uploadedMessages, imageHostPath) {
   const picture = images === 0
     ? ''
     : (omitted.length > 0
-      ? `[${images} image${images === 1 ? '' : 's'} omitted: ${omitted.join(', ')}]`
-      : `[${images} image${images === 1 ? '' : 's'}]`)
-  const body = picture === '' ? text : (text === '' ? picture : `${text} ${picture}`)
-  return `${message.role === 'assistant' ? 'Assistant' : 'User'}: ${body}`
+      ? '[' + images + ' image' + (images === 1 ? '' : 's') + ' omitted: ' + omitted.join(', ') + ']'
+      : imageCountTag(images))
+  const body = picture === '' ? text : (text === '' ? picture : text + ' ' + picture)
+  return (message.role === 'assistant' ? 'Assistant' : 'User') + ': ' + body
 }
 
 /** Replay earlier messages in exact chronological order. */
-function replayLines(messages, uploadedMessages, imageHostPath) {
+function replayLines(messages, uploadedMessages, imageHostPath, toolNames = new Map()) {
   const lines = []
   for (const message of replayWindow(messages)) {
-    lines.push(...messageReplayLines(message, uploadedMessages, imageHostPath))
+    lines.push(...messageReplayLines(message, uploadedMessages, imageHostPath, toolNames))
   }
   return lines
 }
 
-/** Build a toolCallId -> tool name lookup from the last assistant message. */
-function lastToolNamesOf(messages) {
-  const names = new Map()
-  const idx = messages.findLastIndex((message) => message.role === 'assistant')
-  if (idx < 0) return names
-  for (const block of Array.isArray(messages[idx]?.content) ? messages[idx].content : []) {
-    if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
-      names.set(block.id, block.name)
-    }
-  }
-  return names
-}
-
-/** Format the current step's fresh tool-result messages. */
-function freshToolBlocks(results, toolNames = new Map()) {
-  return results.map((result) => {
-    const described = textOf(result)
-    const images = imageCountOf(result)
-    const note = images === 0
-      ? described
-      : `${described}${described === '' ? '' : '\n'}（本次请求另附 ${images} 张图片）`
-    const label = result.isError === true ? 'Tool error from' : 'Tool result from'
-    const callName = typeof result.toolCallId === 'string' ? toolNames.get(result.toolCallId) : undefined
-    const target = callName === undefined
-      ? (result.toolCallId ?? 'tool')
-      : `${callName} (${result.toolCallId})`
-    return `${label} ${target}:\n${note}`
-  })
-}
-
-/**
- * The prompt for one turn.
- *
- * A live upstream thread already holds every earlier turn and the full head,
- * so history and full tool schemas are only sent when starting fresh.
- * On an unthreaded replay, prior conversation precedes the current step's
- * tool results and user messages so chronological order is always preserved.
- * @param {readonly object[]} messages - the request history.
- * @param {string} head - tools preamble and system prompt.
- * @param {boolean} threaded - whether the upstream thread continues.
- * @param {boolean} [hasTools] - whether tools are offered on this turn.
- * @returns {string} the prompt body.
- */
-function promptOf(messages, head, threaded, hasTools = false, replayOpts = undefined) {
+/** Extract the current step's formatted tool results and joined direct user text. */
+function extractFreshParts(messages, toolNames) {
   const fresh = freshOf(messages)
   const rest = fresh.filter((message) => message.role !== 'system' && message.role !== 'tool' && !isDeveloperMessage(message))
   const results = fresh.filter((message) => message.role === 'tool')
-  // Every new user line of this step, not only the last one: a step can carry a
-  // reminder and a real question, and dropping the earlier one lost the question.
   const current = rest.map((message) => {
     const text = textOf(message)
-    if (text !== '') return text
-    const images = imageCountOf(message)
-    return images > 0 ? `[${images} image${images === 1 ? '' : 's'}]` : ''
+    return text !== '' ? text : imageCountTag(imageCountOf(message))
   }).filter((text) => text !== '').join('\n\n')
-  const toolBlocks = freshToolBlocks(results, lastToolNamesOf(messages))
-  if (threaded) {
-    const parts = [...toolBlocks, ...current === '' ? [] : [current]]
-    const body = parts.join('\n\n')
-    return hasTools ? `${THREADED_TOOLS_REMINDER}\n\n${body}` : body
-  }
+  const toolBlocks = results.map((result) => formatToolResultBlock(result, toolNames))
+  return { toolBlocks, current }
+}
+
+/** Build structured unthreaded replay sections and flat per-message entries. */
+function buildReplayParts(messages, replayOpts = undefined, internalExchanges = []) {
+  const toolNames = toolNamesOf(messages)
+  const { toolBlocks, current } = extractFreshParts(messages, toolNames)
   const imageHostPath = typeof replayOpts?.imageHostPath === 'function' ? replayOpts.imageHostPath : undefined
   const uploadedMessages = imageHostPath === undefined
     ? undefined
     : new Set(selectAttachmentMessages(messages, false, replayOpts))
-  const lines = replayLines(messages, uploadedMessages, imageHostPath)
-  const sections = []
-  if (lines.length > 0) {
-    sections.push(`以下是此前的对话，请据此继续：\n\n${lines.join('\n\n')}`)
-  }
-  if (toolBlocks.length > 0) {
-    sections.push(toolBlocks.join('\n\n'))
-  }
+  const historyEntries = replayLines(messages, uploadedMessages, imageHostPath, toolNames)
+  const currentEntries = [...toolBlocks]
   if (current !== '') {
-    sections.push(lines.length > 0 ? `User: ${current}` : current)
+    currentEntries.push(historyEntries.length > 0 || toolBlocks.length > 0 ? 'User: ' + current : current)
   }
-  const body = sections.join('\n\n')
-  return head === '' ? body : `${head}\n\n${body}`
+  if (Array.isArray(internalExchanges) && internalExchanges.length > 0) {
+    currentEntries.push(...formatInternalExchangeEntries(internalExchanges, false))
+  }
+  const sections = []
+  if (historyEntries.length > 0) sections.push(wrapTag('conversation_history', historyEntries.join('\n\n')))
+  if (currentEntries.length > 0) sections.push(wrapTag('current_turn', currentEntries.join('\n\n')))
+  return {
+    entries: [...historyEntries, ...currentEntries],
+    body: sections.join('\n\n'),
+  }
+}
+
+/** The prompt for one turn. */
+function promptOf(messages, head, threaded, hasTools = false, replayOpts = undefined) {
+  if (threaded) {
+    const { toolBlocks, current } = extractFreshParts(messages, toolNamesOf(messages))
+    const parts = [...toolBlocks]
+    if (current !== '') parts.push(toolBlocks.length > 0 ? 'User: ' + current : current)
+    return formatThreadedPrompt(parts.join('\n\n'), hasTools)
+  }
+  const { body } = buildReplayParts(messages, replayOpts)
+  return head === '' ? body : (body === '' ? head : head + '\n\n' + body)
 }
 
 /**
@@ -1801,8 +1863,8 @@ async function attachmentsOf(messages, threaded, { readImage, readFile, readLoca
   return stored.filter((attachment) => attachment !== undefined)
 }
 
-/** Format adapter-internal virtual tool exchanges for threaded follow-up or full replay. */
-function formatInternalExchanges(exchanges, latestOnly) {
+/** Format adapter-internal virtual tool exchanges as individual transcript entries. */
+function formatInternalExchangeEntries(exchanges, latestOnly) {
   const parts = []
   for (const entry of exchanges) {
     if (!latestOnly) {
@@ -1811,7 +1873,7 @@ function formatInternalExchanges(exchanges, latestOnly) {
     const label = entry.isError ? 'Tool error from' : 'Tool result from'
     parts.push(`${label} ${entry.call.name} (${entry.call.id}):\n${entry.resultText}`)
   }
-  return parts.join('\n\n')
+  return parts
 }
 
 /** Execute an adapter-internal `attach_media` call, reading requested video/audio/PDF files. */
@@ -2071,13 +2133,8 @@ export class GeminiWebAdapter {
     const offeredTools = internalTools.length > 0 ? [...callerTools, ...internalTools] : callerTools
     const hasTools = offeredTools.length > 0
     const systemText = systemPromptOf(options)
-    const head = [
-      toolsPreamble(offeredTools),
-      systemText,
-      isAuxiliary ? '' : HOST_ENVIRONMENT_NOTE,
-      isAuxiliary ? '' : MARKDOWN_LINK_NOTE,
-    ].filter(Boolean).join('\n\n')
-    const headHash = headDigest(head)
+    const head = buildHead(offeredTools, systemText, isAuxiliary)
+    const headHash = headDigest(options.model + "\u0000" + head)
     const key = this.threadKey(options.messages, options.sessionId)
     const fresh = freshOf(options.messages)
     if (
@@ -2316,21 +2373,19 @@ export class GeminiWebAdapter {
         emittedRawPrefix = ''
       }
       let raw
-      let rawBody = ''
+      let replayEntries = []
       if (threaded && pendingThreadedPrompt !== undefined) {
         raw = pendingThreadedPrompt
       } else if (threaded) {
         raw = promptOf(options.messages, head, true, hasTools)
       } else {
-        rawBody = promptOf(options.messages, '', false, hasTools, {
+        const replay = buildReplayParts(options.messages, {
           readFile: this.options.readFile,
           cwd: resolvedCwd.isWorkspace ? resolvedCwd.cwd : undefined,
           imageHostPath: this.options.imageHostPath,
-        })
-        if (internalExchanges.length > 0) {
-          rawBody = `${rawBody}\n\n${formatInternalExchanges(internalExchanges, false)}`
-        }
-        raw = head === '' ? rawBody : (rawBody === '' ? head : `${head}\n\n${rawBody}`)
+        }, internalExchanges)
+        replayEntries = replay.entries
+        raw = head === '' ? replay.body : (replay.body === '' ? head : head + '\n\n' + replay.body)
       }
       const prompt = masked.size === 0 ? raw : maskWords(raw, masked)
       lastPromptBytes = Buffer.byteLength(prompt, 'utf8')
@@ -2362,7 +2417,7 @@ export class GeminiWebAdapter {
           )
         }
         const maskedHead = masked.size === 0 ? head : maskWords(head, masked)
-        const maskedBody = masked.size === 0 ? rawBody : maskWords(rawBody, masked)
+        const maskedEntries = masked.size === 0 ? replayEntries : replayEntries.map((entry) => maskWords(entry, masked))
         const tailMaxBytes = MAX_REPLAY_PROMPT_BYTES - Buffer.byteLength(maskedHead, 'utf8') - ROLLING_SUMMARY_MAX_BYTES - 512
         const tailMaxEscaped = MAX_REPLAY_ESCAPED_BYTES - doubleEscapedBytes(maskedHead) - ROLLING_SUMMARY_MAX_ESCAPED_BYTES - 1024
         if (tailMaxBytes <= 0 || tailMaxEscaped <= 0) {
@@ -2372,7 +2427,7 @@ export class GeminiWebAdapter {
             { retryable: false },
           )
         }
-        const { prefix, tail } = splitReplayTail(maskedBody, tailMaxBytes, tailMaxEscaped)
+        const { prefix, tail } = splitReplayEntriesTail(maskedEntries, tailMaxBytes, tailMaxEscaped)
         const prefixChunks = prefix === '' ? [] : splitReplayChunks(prefix, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES)
         if (prefixChunks.length + 1 > maxChunks) {
           throw new GeminiWebError(
@@ -2387,8 +2442,8 @@ export class GeminiWebAdapter {
         }
         for (let i = rollingState.doneIdx; i < prefixChunks.length; i++) {
           const sumPrompt = i === 0
-            ? `Summarize the following conversation excerpt concisely for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the summary.\n\n[Conversation excerpt 1/${prefixChunks.length}]\n${prefixChunks[i]}`
-            : `Update the running summary with the next conversation excerpt for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the updated summary.\n\n[Previous summary]\n${rollingState.summary}\n\n[Conversation excerpt ${i + 1}/${prefixChunks.length}]\n${prefixChunks[i]}`
+            ? 'Summarize the following conversation excerpt concisely for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the summary.\n\n<conversation_excerpt index="1" total="' + prefixChunks.length + '">\n' + prefixChunks[i] + '\n</conversation_excerpt>'
+            : 'Update the running summary with the next conversation excerpt for session compaction. Preserve key facts, decisions, file paths, symbol names, errors, and open tasks. Output only the updated summary.\n\n' + wrapTag('previous_summary', rollingState.summary) + '\n\n<conversation_excerpt index="' + (i + 1) + '" total="' + prefixChunks.length + '">\n' + prefixChunks[i] + '\n</conversation_excerpt>'
           const sumTurn = await this.site.streamTurn(session, {
             inner: buildInner(sumPrompt, undefined, { mode, level: sumLevel, language }),
             mode,
@@ -2417,8 +2472,8 @@ export class GeminiWebAdapter {
         }
         const finalParts = []
         if (maskedHead !== '') finalParts.push(maskedHead)
-        if (rollingState.summary !== '') finalParts.push(`[Earlier conversation summary]\n${rollingState.summary}`)
-        if (tail !== '') finalParts.push(`[Recent conversation]\n${tail}`)
+        if (rollingState.summary !== '') finalParts.push(wrapTag('earlier_conversation_summary', rollingState.summary))
+        if (tail !== '') finalParts.push(wrapTag('recent_conversation', tail))
         finalPrompt = finalParts.join('\n\n')
       }
       await uploadAll()
@@ -2752,7 +2807,7 @@ export class GeminiWebAdapter {
           }))
           internalExchanges.push(...limitExchanges)
           if (turn.conv && turn.resp) {
-            continueThreaded(turn, `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(limitExchanges, true)}`)
+            continueThreaded(turn, formatThreadedPrompt(formatInternalExchangeEntries(limitExchanges, true).join('\n\n'), true))
           } else {
             thread = undefined
             threaded = false
@@ -2906,7 +2961,7 @@ export class GeminiWebAdapter {
           uploadedFor = undefined
           if (!attachmentsFullReplay || newFiles.length > 0) images = undefined
         } else if (turn.conv && turn.resp) {
-          continueThreaded(turn, `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(roundExchanges, true)}`, newFiles)
+          continueThreaded(turn, formatThreadedPrompt(formatInternalExchangeEntries(roundExchanges, true).join('\n\n'), true), newFiles)
         } else {
           thread = undefined
           threaded = false
