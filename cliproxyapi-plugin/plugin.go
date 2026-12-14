@@ -95,14 +95,16 @@ type HostCaller func(method string, payload []byte) ([]byte, error)
 
 // Runtime holds the live configured Gemini-Web adapter for this plugin instance.
 type Runtime struct {
-	mu         sync.RWMutex
-	cfg        PluginConfig
-	adapter    *geminiweb.Adapter
-	hostCaller HostCaller
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
-	stopped    bool
-	wg         sync.WaitGroup
+	lifecycleMu sync.Mutex
+	mu          sync.RWMutex
+	cfg         PluginConfig
+	client      *geminiweb.SiteClient
+	adapter     *geminiweb.Adapter
+	hostCaller  HostCaller
+	baseCtx     context.Context
+	baseCancel  context.CancelFunc
+	stopped     bool
+	wg          sync.WaitGroup
 }
 
 // NewRuntime constructs a Runtime with a host callback function.
@@ -129,14 +131,20 @@ func (r *Runtime) acquireRequest() (context.Context, bool) {
 
 // Shutdown cancels all in-flight async streams and waits for them to finish.
 func (r *Runtime) Shutdown() {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
 	r.mu.Lock()
 	r.stopped = true
 	cancel := r.baseCancel
+	oldClient := r.client
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 	r.wg.Wait()
+	if oldClient != nil {
+		oldClient.CloseIdleConnections()
+	}
 }
 
 func defaultSnapshotPath() string {
@@ -149,6 +157,8 @@ func defaultSnapshotPath() string {
 
 // Configure parses YAML config (with env fallbacks) and initializes the Gemini-Web adapter.
 func (r *Runtime) Configure(configYAML []byte) error {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
 	var cfg PluginConfig
 	if len(configYAML) > 0 {
 		if err := yaml.Unmarshal(configYAML, &cfg); err != nil {
@@ -191,13 +201,18 @@ func (r *Runtime) Configure(configYAML []byte) error {
 	adapter := geminiweb.NewAdapter(client, sessions, cfg.Language)
 
 	r.mu.Lock()
+	oldClient := r.client
 	r.cfg = cfg
+	r.client = client
 	r.adapter = adapter
 	if r.stopped || r.baseCtx == nil || r.baseCtx.Err() != nil {
 		r.baseCtx, r.baseCancel = context.WithCancel(context.Background())
 		r.stopped = false
 	}
 	r.mu.Unlock()
+	if oldClient != nil {
+		oldClient.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -343,7 +358,9 @@ func (r *Runtime) HandleMethod(method string, request []byte) []byte {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
 		var req rpcLifecycleRequest
 		if len(request) > 0 {
-			_ = json.Unmarshal(request, &req)
+			if err := json.Unmarshal(request, &req); err != nil {
+				return abiErrorEnvelope(pluginabi.ErrorCodeRequestScoped, err.Error(), http.StatusBadRequest, false)
+			}
 		}
 		if err := r.Configure(req.ConfigYAML); err != nil {
 			return abiErrorEnvelope("config_error", err.Error(), http.StatusInternalServerError, false)
@@ -483,16 +500,17 @@ func (r *Runtime) handleExecuteStream(request []byte) []byte {
 	defer cancel()
 	var chunks []pluginapi.ExecutorStreamChunk
 	streamID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
+	streamModel := strings.ToLower(strings.TrimSpace(chatReq.Model))
 	created := time.Now().Unix()
 	roleSent := false
 
 	res, err := adapter.Complete(ctx, chatReq, geminiweb.StreamCallbacks{
 		OnReasoning: func(delta string) {
-			chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: sseChunk(streamID, chatReq.Model, created, !roleSent, delta, "", nil, "")})
+			chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: sseChunk(streamID, streamModel, created, !roleSent, delta, "", nil, "")})
 			roleSent = true
 		},
 		OnContent: func(delta string) {
-			chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: sseChunk(streamID, chatReq.Model, created, !roleSent, "", delta, nil, "")})
+			chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: sseChunk(streamID, streamModel, created, !roleSent, "", delta, nil, "")})
 			roleSent = true
 		},
 	})
@@ -519,6 +537,7 @@ func (r *Runtime) runAsyncStream(baseCtx context.Context, streamID string, adapt
 	defer cancel()
 
 	completionID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
+	streamModel := strings.ToLower(strings.TrimSpace(chatReq.Model))
 	created := time.Now().Unix()
 	roleSent := false
 	emitFailed := false
@@ -561,11 +580,11 @@ func (r *Runtime) runAsyncStream(baseCtx context.Context, streamID string, adapt
 
 	res, err := adapter.Complete(ctx, chatReq, geminiweb.StreamCallbacks{
 		OnReasoning: func(delta string) {
-			emit(sseChunk(completionID, chatReq.Model, created, !roleSent, delta, "", nil, ""))
+			emit(sseChunk(completionID, streamModel, created, !roleSent, delta, "", nil, ""))
 			roleSent = true
 		},
 		OnContent: func(delta string) {
-			emit(sseChunk(completionID, chatReq.Model, created, !roleSent, "", delta, nil, ""))
+			emit(sseChunk(completionID, streamModel, created, !roleSent, "", delta, nil, ""))
 			roleSent = true
 		},
 	})
@@ -693,6 +712,14 @@ func sseChunk(id, model string, created int64, includeRole bool, reasoning, cont
 }
 
 func mapGeminiABIError(err error) *pluginabi.Error {
+	if errors.Is(err, context.Canceled) {
+		return &pluginabi.Error{
+			Code:       "canceled",
+			Message:    err.Error(),
+			Retryable:  false,
+			HTTPStatus: 499,
+		}
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return &pluginabi.Error{
 			Code:       pluginabi.ErrorCodeTransientTransport,

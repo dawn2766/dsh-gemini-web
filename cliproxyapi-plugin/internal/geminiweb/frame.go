@@ -72,7 +72,7 @@ var (
 		`|(?:我)?(?:作为|作為)|我(?:似乎|只是|僅是|暂时|暫時|无法|無法|没法|沒法|在[这這])` +
 		`)`)
 	flaggedWordRE = regexp.MustCompile(`【([^】]{1,40})】`)
-	bardErrorInfoRE = regexp.MustCompile(`BardErrorInfo[^\[]*\[(\d+)[^"]*"([^"]+)"`)
+	bardErrorInfoRE = regexp.MustCompile(`BardErrorInfo[^\[]*\[(\d+)[^"\]]*"([^"]+)"`)
 )
 
 const maxFrameBytes = 16 * 1024 * 1024

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -260,7 +261,7 @@ func NewSiteClient(proxyURL string) (*SiteClient, error) {
 	if strings.TrimSpace(proxyURL) != "" {
 		u, err := url.Parse(strings.TrimSpace(proxyURL))
 		if err != nil {
-			return nil, fmt.Errorf("invalid proxy_url: %w", err)
+			return nil, fmt.Errorf("invalid proxy_url")
 		}
 		transport.Proxy = http.ProxyURL(u)
 	}
@@ -270,6 +271,13 @@ func NewSiteClient(proxyURL string) (*SiteClient, error) {
 			Transport: transport,
 		},
 	}, nil
+}
+
+// CloseIdleConnections closes idle HTTP connections held by this client.
+func (c *SiteClient) CloseIdleConnections() {
+	if c != nil && c.HTTP != nil {
+		c.HTTP.CloseIdleConnections()
+	}
 }
 
 func (c *SiteClient) httpClient() *http.Client {
@@ -407,7 +415,10 @@ func (c *SiteClient) Login(ctx context.Context, base, userToken, password string
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, &Error{Code: CodeAuth, Message: "login returned non-JSON response"}
+		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("<")) {
+			return nil, &Error{Code: CodeAuth, Message: "login returned HTML instead of JSON"}
+		}
+		return nil, &Error{Code: CodeServer, Message: "login returned non-JSON response", Retryable: true}
 	}
 	cookies := MergeCookies(nil, resp.Header.Values("Set-Cookie"))
 	if parsed.Code != 1 || len(cookies) == 0 {
@@ -463,7 +474,10 @@ func (c *SiteClient) ListCars(ctx context.Context, base string, cookies []string
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			return nil, &Error{Code: CodeAuth, Message: "car list returned non-JSON"}
+			if bytes.HasPrefix(bytes.TrimSpace(body), []byte("<")) {
+				return nil, &Error{Code: CodeAuth, Message: "car list returned HTML instead of JSON"}
+			}
+			return nil, &Error{Code: CodeServer, Message: "car list returned non-JSON", Retryable: true}
 		}
 		if len(parsed.Data.List) == 0 && parsed.Code != 1 && parsed.Code != 200 {
 			msg := parsed.Msg
@@ -523,6 +537,9 @@ func (c *SiteClient) EnterCar(ctx context.Context, base string, cookies []string
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("<")) {
+			return nil, &Error{Code: CodeAuth, Message: "enter car returned HTML instead of JSON"}
+		}
 		return nil, &Error{Code: CodeServer, Message: "enter car returned non-JSON", Retryable: true}
 	}
 	if parsed.Code != 1 {
@@ -591,6 +608,9 @@ func (c *SiteClient) ScrapeTokens(ctx context.Context, base string, cookies []st
 		if rerr != nil {
 			if rerr == io.EOF {
 				break
+			}
+			if ctx.Err() != nil {
+				return PageTokens{}, nil, ctx.Err()
 			}
 			return PageTokens{}, nil, &Error{Code: CodeTransport, Message: rerr.Error(), Retryable: true, Cause: rerr}
 		}
@@ -814,10 +834,17 @@ func (c *SiteClient) StreamGenerate(ctx context.Context, req StreamGenerateReque
 	// Use a header-phase timer; once headers arrive we switch to per-read stall deadlines.
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
-	headerTimer := time.AfterFunc(time.Duration(headerSecs)*time.Second, cancelStream)
+	var headerDone, headerTimedOut atomic.Bool
+	headerTimer := time.AfterFunc(time.Duration(headerSecs)*time.Second, func() {
+		if headerDone.CompareAndSwap(false, true) {
+			headerTimedOut.Store(true)
+			cancelStream()
+		}
+	})
 
 	httpReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, endpoint, strings.NewReader(encodedBody))
 	if err != nil {
+		headerDone.Store(true)
 		headerTimer.Stop()
 		return nil, err
 	}
@@ -832,17 +859,21 @@ func (c *SiteClient) StreamGenerate(ctx context.Context, req StreamGenerateReque
 	httpReq.Header.Set("x-goog-ext-73010990-jspb", "[0,0,0]")
 
 	resp, err := c.httpClient().Do(httpReq)
+	headerDone.Store(true)
 	headerTimer.Stop()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if streamCtx.Err() != nil {
+		if headerTimedOut.Load() || streamCtx.Err() != nil {
 			return nil, &Error{Code: CodeTimeout, Message: "StreamGenerate header timeout", Retryable: true, Cause: err}
 		}
 		return nil, &Error{Code: CodeTransport, Message: err.Error(), Retryable: true, Cause: err}
 	}
 	defer resp.Body.Close()
+	if headerTimedOut.Load() {
+		return nil, &Error{Code: CodeTimeout, Message: "StreamGenerate header timeout", Retryable: true}
+	}
 
 	mergedCookies := MergeCookies(req.Cookies, resp.Header.Values("Set-Cookie"))
 
@@ -870,11 +901,19 @@ func (c *SiteClient) StreamGenerate(ctx context.Context, req StreamGenerateReque
 	)
 
 	buf := make([]byte, 16*1024)
-	stallTimer := time.AfterFunc(StallTimeout, cancelStream)
+	var stallActive, stallTimedOut atomic.Bool
+	stallTimer := time.AfterFunc(StallTimeout, func() {
+		if stallActive.CompareAndSwap(true, false) {
+			stallTimedOut.Store(true)
+			cancelStream()
+		}
+	})
 	defer stallTimer.Stop()
 	for {
+		stallActive.Store(true)
 		stallTimer.Reset(StallTimeout)
 		n, rerr := resp.Body.Read(buf)
+		stallActive.Store(false)
 		stallTimer.Stop()
 		if n > 0 {
 			chunk := string(buf[:n])
@@ -971,7 +1010,7 @@ func (c *SiteClient) StreamGenerate(ctx context.Context, req StreamGenerateReque
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if streamCtx.Err() != nil {
+			if stallTimedOut.Load() || streamCtx.Err() != nil {
 				return nil, &Error{Code: CodeTimeout, Message: "StreamGenerate stall timeout", Retryable: true, Cause: rerr}
 			}
 			return nil, &Error{Code: CodeTransport, Message: rerr.Error(), Retryable: true, Cause: rerr}

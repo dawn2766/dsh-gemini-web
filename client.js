@@ -578,7 +578,7 @@ window.__ModuleLoader__.load({
                                 : h('button', {
                                     type: 'button',
                                     className: 'gmw-btn gmw-btnSmall',
-                                    disabled: disabled || switchingCar !== undefined,
+                                    disabled: disabled || carsLoading || switchingCar !== undefined,
                                     onClick: () => onSelectCar(car.carId),
                                   }, isSwitching ? t('carsSwitching') : t('carsSwitch')),
                             ),
@@ -623,7 +623,8 @@ window.__ModuleLoader__.load({
       const switchingCarRef = React.useRef(false)
       const carsLoadedRef = React.useRef(false)
       const planLoadedRef = React.useRef(false)
-      const dirtyRef = React.useRef(false)
+      const accountDirtyRef = React.useRef(false)
+      const limitsDirtyRef = React.useRef(false)
       const loadRef = React.useRef(undefined)
       const carsLoadRef = React.useRef(undefined)
       const planLoadRef = React.useRef(undefined)
@@ -639,12 +640,13 @@ window.__ModuleLoader__.load({
           setBase(next.base)
           setUserToken(next.userToken)
           setPassword('')
+          accountDirtyRef.current = false
         }
         if (mode === 'all' || mode === 'limits') {
           setContextWindow(String(next.contextWindow))
           setMaxTokens(String(next.maxTokens))
+          limitsDirtyRef.current = false
         }
-        if (mode === 'all') dirtyRef.current = false
         return true
       }, [])
 
@@ -697,7 +699,16 @@ window.__ModuleLoader__.load({
           return
         }
         setLoadFailure(undefined)
-        adopt(body, preserveDirty && dirtyRef.current)
+        const scope = !preserveDirty
+          ? 'all'
+          : (accountDirtyRef.current && limitsDirtyRef.current)
+              ? 'none'
+              : accountDirtyRef.current
+                ? 'limits'
+                : limitsDirtyRef.current
+                  ? 'account'
+                  : 'all'
+        adopt(body, scope)
         const live = body.session?.live === true && !(typeof body.session?.expires === 'number' && body.session.expires <= Date.now())
         if (body.configured === true && live && !carsLoadedRef.current) {
           void loadCars()
@@ -713,7 +724,7 @@ window.__ModuleLoader__.load({
         // most likely happened; re-reading is one cheap request.
         const onVisible = () => {
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-          if (busyRef.current) return
+          if (busyRef.current || switchingCarRef.current) return
           void load(true)
         }
         if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
@@ -729,6 +740,9 @@ window.__ModuleLoader__.load({
       /** Run one Host operation with the shared busy/error handling. */
       const run = async (operation, payload, onOk, onErr) => {
         if (busyRef.current || switchingCarRef.current) return
+        loadRef.current?.abort()
+        carsLoadRef.current?.abort()
+        planLoadRef.current?.abort()
         busyRef.current = true
         setBusy(operation)
         if (onErr === undefined) {
@@ -754,6 +768,7 @@ window.__ModuleLoader__.load({
                 setCarsNotice(undefined)
                 setCarsError(undefined)
                 carsLoadedRef.current = false
+                planLoadedRef.current = false
               }
             }
             ;(onErr ?? setError)(body)
@@ -769,6 +784,9 @@ window.__ModuleLoader__.load({
 
       const selectCar = async (carId) => {
         if (switchingCarRef.current || busyRef.current) return
+        loadRef.current?.abort()
+        carsLoadRef.current?.abort()
+        planLoadRef.current?.abort()
         switchingCarRef.current = true
         setSwitchingCar(carId)
         setCarsError(undefined)
@@ -887,14 +905,14 @@ window.__ModuleLoader__.load({
             error: fieldError('base'), type: 'url', value: base, disabled: busy !== undefined,
             placeholder: t('fieldBasePlaceholder'),
             autoComplete: 'off', spellCheck: false,
-            onChange: (event) => { dirtyRef.current = true; setBase(event.target.value) },
+            onChange: (event) => { accountDirtyRef.current = true; setBase(event.target.value) },
           }),
           h('div', { className: 'gmw-grid2' },
             h(Field, {
               id: 'gmw-user', label: t('fieldUser'),
               error: fieldError('userToken'), type: 'text', value: userToken, disabled: busy !== undefined,
               autoComplete: 'username', spellCheck: false,
-              onChange: (event) => { dirtyRef.current = true; setUserToken(event.target.value) },
+              onChange: (event) => { accountDirtyRef.current = true; setUserToken(event.target.value) },
             }),
             h(Field, {
               id: 'gmw-password', label: t('fieldPassword'),
@@ -902,7 +920,7 @@ window.__ModuleLoader__.load({
               error: fieldError('password'), type: 'password', value: password, disabled: busy !== undefined,
               autoComplete: 'current-password',
               placeholder: state.hasPassword === true ? '••••••••' : undefined,
-              onChange: (event) => { dirtyRef.current = true; setPassword(event.target.value) },
+              onChange: (event) => { accountDirtyRef.current = true; setPassword(event.target.value) },
             }),
           ),
           formError === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'error', role: 'alert' }, formError),
@@ -942,13 +960,13 @@ window.__ModuleLoader__.load({
               id: 'gmw-context-window', label: t('fieldContextWindow'),
               error: limitsFieldError('contextWindow'), type: 'number', min: 1, step: 1,
               value: contextWindow, disabled: busy !== undefined,
-              onChange: (event) => { dirtyRef.current = true; setContextWindow(event.target.value) },
+              onChange: (event) => { limitsDirtyRef.current = true; setContextWindow(event.target.value) },
             }),
             h(Field, {
               id: 'gmw-max-tokens', label: t('fieldMaxTokens'),
               error: limitsFieldError('maxTokens'), type: 'number', min: 1, step: 1,
               value: maxTokens, disabled: busy !== undefined,
-              onChange: (event) => { dirtyRef.current = true; setMaxTokens(event.target.value) },
+              onChange: (event) => { limitsDirtyRef.current = true; setMaxTokens(event.target.value) },
             }),
           ),
           h('p', { className: 'gmw-hint' }, t('limitsHint')),

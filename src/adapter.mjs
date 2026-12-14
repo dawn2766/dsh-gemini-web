@@ -185,20 +185,33 @@ export function splitReplayTail(body, maxBytes, maxEscaped) {
 export function splitReplayEntriesTail(entries, maxBytes, maxEscaped) {
   const list = Array.isArray(entries) ? entries.filter((entry) => typeof entry === 'string' && entry.length > 0) : []
   if (list.length === 0) return { prefix: '', tail: '' }
-  const fits = (str) => Buffer.byteLength(str, 'utf8') <= maxBytes && doubleEscapedBytes(str) <= maxEscaped
-  const joined = list.join('\n\n')
-  if (fits(joined)) return { prefix: '', tail: joined }
-  if (maxBytes <= 0 || maxEscaped <= 0) return { prefix: joined, tail: '' }
-  const tailEntries = []
+  const rawLens = list.map((entry) => Buffer.byteLength(entry, 'utf8'))
+  const escLens = list.map((entry) => doubleEscapedBytes(entry))
+  // '\n\n' is 2 raw UTF-8 bytes and 6 double-JSON-escaped bytes ("\\n\\n" -> "\\\\n\\\\n").
+  const sepRaw = 2
+  const sepEsc = 6
+  let totalRaw = 0
+  let totalEsc = 0
+  for (let i = 0; i < list.length; i++) {
+    if (i > 0) { totalRaw += sepRaw; totalEsc += sepEsc }
+    totalRaw += rawLens[i]
+    totalEsc += escLens[i]
+  }
+  if (totalRaw <= maxBytes && totalEsc <= maxEscaped) return { prefix: '', tail: list.join('\n\n') }
+  if (maxBytes <= 0 || maxEscaped <= 0) return { prefix: list.join('\n\n'), tail: '' }
+  let tailRaw = 0
+  let tailEsc = 0
   let splitIdx = list.length
   for (let i = list.length - 1; i >= 0; i--) {
-    const candidate = tailEntries.length === 0 ? list[i] : list[i] + '\n\n' + tailEntries.join('\n\n')
-    if (!fits(candidate)) break
-    tailEntries.unshift(list[i])
+    const addRaw = rawLens[i] + (splitIdx < list.length ? sepRaw : 0)
+    const addEsc = escLens[i] + (splitIdx < list.length ? sepEsc : 0)
+    if (tailRaw + addRaw > maxBytes || tailEsc + addEsc > maxEscaped) break
+    tailRaw += addRaw
+    tailEsc += addEsc
     splitIdx = i
   }
-  if (tailEntries.length > 0) {
-    return { prefix: list.slice(0, splitIdx).join('\n\n'), tail: tailEntries.join('\n\n') }
+  if (splitIdx < list.length) {
+    return { prefix: list.slice(0, splitIdx).join('\n\n'), tail: list.slice(splitIdx).join('\n\n') }
   }
   const last = list[list.length - 1]
   const { prefix: lastPrefix, tail } = splitReplayTail(last, maxBytes, maxEscaped)
@@ -2652,6 +2665,10 @@ export class GeminiWebAdapter {
           }
           throw error
         }
+        if (Array.isArray(turn.cookies) && turn.cookies.length > 0) {
+          session = { ...session, cookies: turn.cookies }
+          this.options.sessions.updateCookies?.(session.carId, turn.cookies)
+        }
         const hasMedia = Array.isArray(turn.media) && turn.media.length > 0
         const isEmpty = roundStreamedText.length === 0 && !hasMedia && turn.text.trim().length === 0
         if (isEmpty) {
@@ -2976,6 +2993,7 @@ export class GeminiWebAdapter {
         malformedRetried = false
         invalidUrlRetried = false
         missingArgsRetried = false
+        rollingState = undefined
       }
     }
 

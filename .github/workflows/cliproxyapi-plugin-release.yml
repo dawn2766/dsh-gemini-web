@@ -23,10 +23,16 @@ jobs:
     steps:
       - id: ver
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            VERSION="${{ inputs.version }}"
+            VERSION="${INPUT_VERSION}"
             VERSION="${VERSION#v}"
+            if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid version: ${VERSION}" >&2
+              exit 1
+            fi
             TAG="cliproxyapi-plugin-v${VERSION}"
           else
             TAG="${GITHUB_REF_NAME}"
@@ -186,6 +192,8 @@ jobs:
                   'sha256': hashlib.sha256(data).hexdigest(),
                   'size': len(data),
               })
+          if len(artifacts) != 5:
+              raise SystemExit(f'expected 5 platform artifacts, found {len(artifacts)}')
           reg = {
               'schema_version': 2,
               'plugins': [

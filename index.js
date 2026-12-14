@@ -521,6 +521,7 @@ export function apply(ctx, config) {
     lifecycle.abort(new Error('plugin disposed'))
     sessions.dispose()
     adapter?.clearThreads()
+    cacheVersion++
     cached = undefined
   }, 'dsh-gemini-web: lifecycle')
 
@@ -699,7 +700,7 @@ export function apply(ctx, config) {
       // preflight; rejecting non-JSON bodies is defense-in-depth alongside
       // `webServer` `auth: 'required'` and the `owner` Peer gate above.
       const contentType = String(request.headers?.['content-type'] ?? '')
-      if (!contentType.toLowerCase().includes('application/json')) {
+      if (contentType.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
         respond(response, 415, { ok: false, error: 'unsupported-media-type' })
         return
       }

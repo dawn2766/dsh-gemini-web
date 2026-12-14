@@ -224,18 +224,14 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			avoidCarIDs[carID] = struct{}{}
 		}
 		uploadedCarID = ""
-		if ttl > 0 {
-			a.Sessions.DropCar(carID, ttl)
-		} else {
-			a.Sessions.DropCarIf(carID, 0)
-		}
+		a.Sessions.DropCarIf(carID, ttl)
 	}
 	cleanupBadCar := func(carID string, err error) {
 		if gwErr, ok := AsError(err); ok {
 			if gwErr.Code == CodeAuth {
 				a.Sessions.InvalidateIf(carID, true)
 			} else if ttl := CarCooldownForErr(gwErr); ttl > 0 {
-				a.Sessions.DropCar(carID, ttl)
+				a.Sessions.DropCarIf(carID, ttl)
 			}
 		}
 	}
@@ -439,6 +435,13 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 						forceReplay = true
 						continue
 					}
+					if ok && (gwErr.Code == CodeQuota || gwErr.UpstreamCode == UpstreamCodeAccountUnavailable) && fastCarSwitches < MaxFastCarSwitches {
+						fastCarSwitches++
+						switchCar(sess.CarID, CarCooldownForErr(gwErr))
+						uploadedCarID = ""
+						forceReplay = true
+						continue
+					}
 					if ok && (gwErr.Code == CodeTimeout || (gwErr.Code == CodeServer && gwErr.Retryable)) && platformSwitches < 1 && carSwitches < MaxCarSwitches {
 						platformSwitches++
 						carSwitches++
@@ -471,6 +474,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			if !final {
 				out = out[:StreamSafeLength(out)]
 			}
+			out = reconcileRewrittenTail(emittedOut, out)
 			if cb.OnContent != nil && len(out) > len(emittedOut) && strings.HasPrefix(out, emittedOut) {
 				cb.OnContent(out[len(emittedOut):])
 				emittedOut = out
@@ -730,6 +734,22 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		if hasTools && emittedText == "" && !hasCalls && LooksLikeBrokenEnvelope(streamRes.Text) {
 			return nil, &Error{Code: CodeServer, Message: "malformed or truncated tool_calls envelope", Retryable: true}
 		}
+		if !hasCalls && emittedText == "" && strings.TrimSpace(streamRes.Text) == "" {
+			if activeThread != nil && !threadDead {
+				threadDead = true
+				a.dropThread(threadKey)
+				uploadedCarID = ""
+				forceReplay = true
+				continue
+			}
+			if carSwitches < MaxCarSwitches {
+				carSwitches++
+				switchCar(sess.CarID, 0)
+				forceReplay = true
+				continue
+			}
+			return nil, &Error{Code: CodeEmpty, Message: "StreamGenerate returned empty response", Retryable: true}
+		}
 
 		// Canned fallback/refusal recovery (only when nothing has streamed yet and no tool call parsed).
 		cannedKind := ""
@@ -818,7 +838,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			}
 		} else {
 			finalText := reconcileRewrittenTail(emittedText, streamRes.Text)
-			result.Content = RestoreLocalLinks(finalText)
+			result.Content = reconcileRewrittenTail(emittedOut, RestoreLocalLinks(finalText))
 			emitRestored(finalText, true)
 		}
 
@@ -1313,31 +1333,45 @@ func splitReplayEntriesTail(entries []string, maxBytes, maxEscaped int) (string,
 	if len(list) == 0 {
 		return "", ""
 	}
-	fits := func(s string) bool {
-		return len(s) <= maxBytes && doubleEscapedBytes(s) <= maxEscaped
+	rawLens := make([]int, len(list))
+	escLens := make([]int, len(list))
+	// "\n\n" is 2 raw UTF-8 bytes and 6 double-JSON-escaped bytes.
+	const sepRaw, sepEsc = 2, 6
+	totalRaw, totalEsc := 0, 0
+	for i, e := range list {
+		rawLens[i] = len(e)
+		escLens[i] = doubleEscapedBytes(e)
+		if i > 0 {
+			totalRaw += sepRaw
+			totalEsc += sepEsc
+		}
+		totalRaw += rawLens[i]
+		totalEsc += escLens[i]
 	}
-	joined := strings.Join(list, "\n\n")
-	if fits(joined) {
-		return "", joined
+	if totalRaw <= maxBytes && totalEsc <= maxEscaped {
+		return "", strings.Join(list, "\n\n")
 	}
 	if maxBytes <= 0 || maxEscaped <= 0 {
-		return joined, ""
+		return strings.Join(list, "\n\n"), ""
 	}
+	tailRaw, tailEsc := 0, 0
 	tailStart := len(list)
-	cur := ""
 	for i := len(list) - 1; i >= 0; i-- {
-		candidate := list[i]
-		if cur != "" {
-			candidate = list[i] + "\n\n" + cur
+		addRaw := rawLens[i]
+		addEsc := escLens[i]
+		if tailStart < len(list) {
+			addRaw += sepRaw
+			addEsc += sepEsc
 		}
-		if !fits(candidate) {
+		if tailRaw+addRaw > maxBytes || tailEsc+addEsc > maxEscaped {
 			break
 		}
-		cur = candidate
+		tailRaw += addRaw
+		tailEsc += addEsc
 		tailStart = i
 	}
 	if tailStart < len(list) {
-		return strings.Join(list[:tailStart], "\n\n"), cur
+		return strings.Join(list[:tailStart], "\n\n"), strings.Join(list[tailStart:], "\n\n")
 	}
 	lastPrefix, tail := splitReplayTail(list[len(list)-1], maxBytes, maxEscaped)
 	earlier := append([]string(nil), list[:len(list)-1]...)

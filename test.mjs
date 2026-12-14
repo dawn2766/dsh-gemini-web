@@ -27,6 +27,7 @@ import {
   buildInner,
   CODE_BAD_REQUEST,
   createSiteClient,
+  defaultSiteClient,
   downloadMedia,
   extractMedia,
   fullSizeImageUrl,
@@ -5812,6 +5813,77 @@ await check('unthreaded replay resolves historical tool names, model switch rese
   ]
   for await (const _ of adapter.generate({ model: 'gemini-hydrogen', messages: m3, sessionId: 's-empty' })) {}
   assert.ok(calls[2].prompt.includes('Tool result from read (c1):\n(empty)'))
+})
+
+await check('protocol & session hardening: streamTurn options, BardErrorInfo boundary, HTML non-JSON, cookie refresh, login isolation', async () => {
+  // 1. defaultSiteClient.streamTurn accepts options as 5th arg without treating it as fetchImpl.
+  const savedFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async () => new Response(
+      ')]}\'\n10\n' + JSON.stringify([['wrb.fr', null, JSON.stringify([null, ['c-ck', 'r-ck'], null, null, [['rc-1', ['hello with refreshed cookie long enough to stream']]]])]]) + '\n',
+      { status: 200, headers: { 'content-type': 'text/plain', 'set-cookie': 'SID=fresh-cookie; Path=/' } },
+    )
+    const res = await defaultSiteClient.streamTurn(
+      { base: BASE, cookies: ['SID=old'], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { inner: buildInner('hi', undefined, { mode: [1, 0, 0, 0], level: 0, language: 'en' }), mode: [1, 0, 0, 0], level: 0, language: 'en' },
+      undefined,
+      undefined,
+      { pollIntervalMs: 5 },
+    )
+    assert.ok(Array.isArray(res.cookies) && res.cookies.includes('SID=fresh-cookie'), 'streamTurn merges Set-Cookie')
+  } finally {
+    globalThis.fetch = savedFetch
+  }
+
+  // 2. BardErrorInfo without localized text does not cross array boundary to swallow standard gRPC code.
+  const bardSite = createSiteClient(async () => new Response(
+    ')]}\'\n10\n' + JSON.stringify([['wrb.fr', null, null, null, null, [8, null, [['type.googleapis.com/BardErrorInfo', [1095]], ['other.type', 'unrelated']]]]]) + '\n',
+    { status: 200, headers: { 'content-type': 'text/plain' } },
+  ))
+  await assert.rejects(
+    () => bardSite.streamTurn(
+      { base: BASE, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { inner: buildInner('hi', undefined, { mode: [1, 0, 0, 0], level: 0, language: 'en' }), mode: [1, 0, 0, 0], level: 0, language: 'en' },
+    ),
+    (err) => err.code === CODES.RATE_LIMIT,
+  )
+
+  // 3. listCars classifies HTML login wall as AUTH and non-HTML non-JSON as SERVER.
+  const htmlSite = createSiteClient(async () => new Response('<html><body>Login</body></html>', { status: 200 }))
+  await assert.rejects(() => htmlSite.listCars(BASE, ['a=1']), (err) => err.code === CODES.AUTH)
+  const brokenJsonSite = createSiteClient(async () => new Response('not-json-gateway-error', { status: 200 }))
+  await assert.rejects(() => brokenJsonSite.listCars(BASE, ['a=1']), (err) => err.code === CODES.SERVER)
+
+  // 4. SessionManager._login isolates stale login across dropAuth/account change and updateCookies updates held session.
+  let loginCalls = 0
+  let resolveFirstLogin
+  let persisted = null
+  const sm = new SessionManager({
+    readAccount: async () => ({ base: BASE, userToken: 'u1', password: 'p1', carType: 'gemini', language: 'en' }),
+    writeSnapshot: async (snap) => { persisted = snap },
+    site: {
+      login: () => {
+        loginCalls++
+        if (loginCalls === 1) return new Promise((resolve) => { resolveFirstLogin = resolve })
+        return Promise.resolve(['SID=second'])
+      },
+      listCars: async () => [{ carID: 'car-1', status: 1, clears_in_usage: 0 }],
+      enterCar: async (_b, cookies) => cookies,
+      pageTokens: async (_b, cookies) => ({ tokens: { at: 'a', fsid: 'f', bl: 'b' }, cookies }),
+    },
+  })
+  const first = sm.ensure()
+  await new Promise((r) => setTimeout(r, 10))
+  sm.invalidate('force dropAuth', undefined, { dropAuth: true })
+  const second = await sm.ensure()
+  assert.equal(loginCalls, 2, 'dropAuth starts a fresh login instead of joining stale loginPending')
+  assert.deepEqual(second.cookies, ['SID=second'])
+  resolveFirstLogin(['SID=stale'])
+  await first.catch(() => {})
+  assert.deepEqual(sm.authCookies, ['SID=second'], 'stale login must not overwrite fresh authCookies')
+  sm.updateCookies('car-1', ['SID=refreshed'])
+  assert.deepEqual(sm.current.cookies, ['SID=refreshed'])
+  assert.deepEqual(persisted?.cookies, ['SID=refreshed'])
 })
 
 console.log(`\n${checks} checks passed`)

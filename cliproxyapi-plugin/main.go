@@ -153,13 +153,19 @@ func callHost(method string, payload []byte) ([]byte, error) {
 	}
 
 	var response C.cliproxy_buffer
-	if rc := C.call_host_api(cMethod, reqPtr, C.size_t(len(payload)), &response); rc != 0 {
-		return nil, errors.New("host callback failed")
-	}
+	rc := C.call_host_api(cMethod, reqPtr, C.size_t(len(payload)), &response)
 	var out []byte
-	if response.ptr != nil && response.len > 0 {
-		out = C.GoBytes(response.ptr, C.int(response.len))
+	if response.ptr != nil {
+		if response.len > 0 {
+			out = C.GoBytes(response.ptr, C.int(response.len))
+		}
 		C.free_host_buffer(response.ptr, response.len)
+	}
+	if rc != 0 {
+		if len(out) > 0 {
+			return nil, errors.New(string(out))
+		}
+		return nil, errors.New("host callback failed")
 	}
 	return out, nil
 }

@@ -367,6 +367,9 @@ async function jsonOf(response, what, signal) {
   try {
     return JSON.parse(body)
   } catch (error) {
+    if (body.trimStart().startsWith('<')) {
+      throw new GeminiWebError(`${what} returned HTML instead of JSON (session may have expired)`, CODES.AUTH, { cause: error })
+    }
     throw new GeminiWebError(`${what} returned non-JSON: ${body.slice(0, 200)}`, CODES.SERVER, { cause: error })
   }
 }
@@ -732,6 +735,9 @@ export function buildInner(prompt, thread, options) {
   return inner
 }
 
+/** Maximum buffered bytes for a single batchexecute frame (matches Go maxFrameBytes). */
+const MAX_FRAME_BYTES = 16 * 1024 * 1024
+
 /**
  * Incremental O(N) JSON frame scanner for the response body.
  *
@@ -742,31 +748,39 @@ export function buildInner(prompt, thread, options) {
  * @returns {(chunk: string) => void} push function for decoded chunks.
  */
 function createFrameScanner(onFrame) {
-  let buf = ''
-  let scanPos = 0
-  let start = -1
+  let parts = []
+  let frameSize = 0
+  let active = false
   let depth = 0
   let inString = false
   let escaped = false
+  const reset = () => {
+    parts = []
+    frameSize = 0
+    active = false
+    depth = 0
+    inString = false
+    escaped = false
+  }
   return (chunk) => {
     if (!chunk) return
-    buf += chunk
-    while (scanPos < buf.length) {
-      if (start < 0) {
-        const found = buf.indexOf('[', scanPos)
-        if (found < 0) {
-          buf = ''
-          scanPos = 0
-          return
-        }
-        start = found
-        scanPos = found
+    let i = 0
+    while (i < chunk.length) {
+      if (!active) {
+        const found = chunk.indexOf('[', i)
+        if (found < 0) return
+        i = found
+        active = true
+        parts = []
+        frameSize = 0
         depth = 0
         inString = false
         escaped = false
       }
-      for (; scanPos < buf.length; scanPos++) {
-        const character = buf[scanPos]
+      const sliceStart = i
+      let closed = false
+      for (; i < chunk.length; i++) {
+        const character = chunk[i]
         if (inString) {
           if (escaped) escaped = false
           else if (character === '\\') escaped = true
@@ -778,25 +792,34 @@ function createFrameScanner(onFrame) {
         else if (character === ']') {
           depth--
           if (depth === 0) {
-            const end = scanPos + 1
-            try {
-              onFrame(JSON.parse(buf.slice(start, end)))
-            } catch {
-              // A malformed frame contributes nothing; later frames still carry
-              // the answer, so it never fails the turn.
+            const end = i + 1
+            const seg = chunk.slice(sliceStart, end)
+            if (frameSize + seg.length <= MAX_FRAME_BYTES) {
+              parts.push(seg)
+              const raw = parts.length === 1 ? parts[0] : parts.join('')
+              try {
+                onFrame(JSON.parse(raw))
+              } catch {
+                // A malformed frame contributes nothing; later frames still carry
+                // the answer, so it never fails the turn.
+              }
             }
-            buf = buf.slice(end)
-            scanPos = 0
-            start = -1
+            reset()
+            i = end
+            closed = true
             break
           }
         }
       }
-    }
-    if (start > 0) {
-      buf = buf.slice(start)
-      scanPos -= start
-      start = 0
+      if (!closed) {
+        const seg = chunk.slice(sliceStart)
+        frameSize += seg.length
+        if (frameSize > MAX_FRAME_BYTES) {
+          reset()
+        } else {
+          parts.push(seg)
+        }
+      }
     }
   }
 }
@@ -972,7 +995,15 @@ async function pollPendingTurn(session, { conv, resp, language }, signal, option
       await response.body?.cancel?.().catch(() => {})
       throw new GeminiWebError('hNvQHb returned HTML instead of RPC response (session may have expired)', CODES.AUTH)
     }
-    const raw = await readTextWithTimeout(response, 'hNvQHb', signal)
+    let raw
+    try {
+      raw = await readTextWithTimeout(response, 'hNvQHb', signal)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (!isRetryable(error)) throw error
+      if (++consecutiveErrors >= MAX_POLL_ERRORS || Date.now() - startedAt >= pollTimeoutMs) return undefined
+      continue
+    }
     let parsed
     let rpcError
     const scan = createFrameScanner((frame) => {
@@ -1061,6 +1092,8 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
     throw new GeminiWebError('StreamGenerate returned HTML instead of RPC stream (session may have expired)', CODES.AUTH)
   }
   if (response.body === null) throw new GeminiWebError('StreamGenerate returned no body', CODES.TRANSPORT, { retryable: true })
+  const incomingCookies = typeof response.headers?.getSetCookie === 'function' ? cookiePairs(response) : []
+  const updatedCookies = incomingCookies.length > 0 ? mergeCookies(session.cookies, incomingCookies) : undefined
 
   let text = ''
   let steps = []
@@ -1087,7 +1120,7 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
       }
       if (row[0] !== 'wrb.fr') continue
       if (typeof row[2] !== 'string') {
-        const match = JSON.stringify(row).match(/BardErrorInfo[^[]*\[(\d+)[^"]*"([^"]+)"/)
+        const match = JSON.stringify(row).match(/BardErrorInfo[^[]*\[(\d+)[^"\]]*"([^"]+)"/)
         if (match) {
           upstream = { code: Number(match[1]), message: match[2] }
         } else if (Array.isArray(row[5]) && typeof row[5][0] === 'number') {
@@ -1232,7 +1265,15 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
       )
     }
   }
-  return { text, steps, conv, resp, rcid, media: [...mediaByUrl.values()] }
+  return {
+    text,
+    steps,
+    conv,
+    resp,
+    rcid,
+    media: [...mediaByUrl.values()],
+    ...(updatedCookies === undefined ? {} : { cookies: updatedCookies }),
+  }
 }
 
 /** MIME type → canonical file extension for generated media. */
@@ -1527,7 +1568,16 @@ export function levelOf(effort) {
  */
 export function createSiteClient(fetchImpl) {
   if (fetchImpl === undefined) {
-    return { login, getProfile, listCars, enterCar, pageTokens, uploadImage, streamTurn, downloadMedia }
+    return {
+      login,
+      getProfile,
+      listCars,
+      enterCar,
+      pageTokens,
+      uploadImage,
+      streamTurn: (session, payload, onGrow, signal, options) => streamTurn(session, payload, onGrow, signal, undefined, options),
+      downloadMedia,
+    }
   }
   const withFetch = (options) => ({ ...options, fetch: fetchImpl })
   return {

@@ -195,6 +195,9 @@ export class SessionManager {
     this.planAt = 0
     /** Single-flight login promise shared across concurrent callers. */
     this.loginPending = undefined
+    /** Account key and generation bound to {@link loginPending} to prevent stale cookie bleed. */
+    this.loginPendingKey = undefined
+    this.loginPendingGen = -1
     /** Monotonic counter incremented on every enter() so same-car rebuilds are distinguishable. */
     this.sessionEpoch = 0
   }
@@ -262,12 +265,20 @@ export class SessionManager {
    * is what makes the next attempt pick a different car — and the id is also
    * remembered as rejected for a while, because quota ranking would otherwise
    * hand the same broken car back when it has the most room left.
-   * @param {string | undefined} carId - the car to forget; ignored when it is not the remembered one.
+   * @param {string | undefined} carId - the car to cool down and forget if remembered.
    */
   discardCar(carId, ttlMs = DEAD_CAR_TTL_MS) {
     if (carId === undefined || !(ttlMs > 0)) return
     if (this.carId === carId) this.carId = undefined
     this.rejectedCars.set(carId, Date.now() + ttlMs)
+  }
+
+  /** Merge refreshed response cookies into the active session if carId still owns it. */
+  updateCookies(carId, cookies) {
+    if (!carId || !Array.isArray(cookies) || cookies.length === 0) return
+    if (this.current?.carId !== carId) return
+    this.current = { ...this.current, cookies }
+    void this.options.writeSnapshot(this.current).catch(() => {})
   }
 
   /**
@@ -308,13 +319,13 @@ export class SessionManager {
   async _withAuthRetry(account, signal, fn) {
     let { cookies, fresh } = await this._authCookiesFor(account, signal)
     try {
-      return await fn(cookies)
+      return await fn(cookies, fresh)
     } catch (error) {
       if (fresh || error?.code !== CODES.AUTH || signal?.aborted) throw error
       this.authCookies = undefined
       this.authAt = 0
       cookies = await this._login(account, signal)
-      return fn(cookies)
+      return fn(cookies, true)
     }
   }
 
@@ -322,27 +333,33 @@ export class SessionManager {
   _login(account, signal) {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
     if (this.controller.signal.aborted) return Promise.reject(this.controller.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
-    if (this.loginPending !== undefined) return raceSignal(this.loginPending, signal)
+    const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
+    const gen = this.generation
+    if (this.loginPending !== undefined && this.loginPendingKey === key && this.loginPendingGen === gen) {
+      return raceSignal(this.loginPending, signal)
+    }
     const task = this.site.login(account.base, account, this.controller.signal).then((cookies) => {
-      this.authCookies = cookies
-      this.authAt = Date.now()
+      if (this.generation === gen && this.accountKey === key) {
+        this.authCookies = cookies
+        this.authAt = Date.now()
+      }
       return cookies
     }).finally(() => {
-      if (this.loginPending === task) this.loginPending = undefined
+      if (this.loginPending === task) {
+        this.loginPending = undefined
+        this.loginPendingKey = undefined
+        this.loginPendingGen = -1
+      }
     })
     task.catch(() => {})
     this.loginPending = task
+    this.loginPendingKey = key
+    this.loginPendingGen = gen
     return raceSignal(task, signal)
   }
 
-  /**
-   * Obtain reusable login cookies for the current account without disturbing an
-   * active session.
-   * @param {object} account - configured account.
-   * @param {AbortSignal} [signal] - cancellation signal.
-   * @returns {Promise<{ cookies: string[], fresh: boolean }>} cookie jar and whether a fresh login was performed.
-   */
-  async _authCookiesFor(account, signal) {
+  /** Reset cached state when the configured account changes and return its key + password hash. */
+  _syncAccount(account) {
     const hash = credHash(account.password)
     const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
     if (this.accountKey !== undefined && this.accountKey !== key) {
@@ -356,17 +373,38 @@ export class SessionManager {
       this.rejectedCars.clear()
     }
     this.accountKey = key
+    return { hash, key }
+  }
+
+  /** Return account.snapshot when it matches the active account and is still within SESSION_TTL_MS. */
+  _validStoredSnapshot(account, hash) {
+    const stored = account.snapshot
+    if (this.discardStored
+      || stored === undefined
+      || stored.base !== account.base
+      || stored.userToken !== account.userToken
+      || stored.carType !== account.carType
+      || stored.credHash !== hash
+      || Date.now() - stored.at >= SESSION_TTL_MS) {
+      return undefined
+    }
+    return stored
+  }
+
+  /**
+   * Obtain reusable login cookies for the current account without disturbing an
+   * active session.
+   * @param {object} account - configured account.
+   * @param {AbortSignal} [signal] - cancellation signal.
+   * @returns {Promise<{ cookies: string[], fresh: boolean }>} cookie jar and whether a fresh login was performed.
+   */
+  async _authCookiesFor(account, signal) {
+    const { hash } = this._syncAccount(account)
     if (this.authCookies !== undefined && Date.now() - this.authAt < SESSION_TTL_MS) {
       return { cookies: this.authCookies, fresh: false }
     }
-    const stored = account.snapshot
-    if (!this.discardStored
-      && stored !== undefined
-      && stored.base === account.base
-      && stored.userToken === account.userToken
-      && stored.carType === account.carType
-      && stored.credHash === hash
-      && Date.now() - stored.at < SESSION_TTL_MS) {
+    const stored = this._validStoredSnapshot(account, hash)
+    if (stored !== undefined) {
       this.authCookies = stored.cookies
       this.authAt = stored.at
       return { cookies: stored.cookies, fresh: false }
@@ -442,11 +480,7 @@ export class SessionManager {
     // Advance generation so an in-flight background rebuild cannot overwrite this explicit selection.
     const gen = ++this.generation
     const combinedSignal = signal === undefined ? this.controller.signal : AbortSignal.any([signal, this.controller.signal])
-    const enterTarget = async (jar) => {
-      const snapshot = await this.enter(account, jar, target, combinedSignal, gen)
-      if (gen === this.generation) this.rejectedCars.delete(target)
-      return snapshot
-    }
+    const enterTarget = (jar, fresh) => this.enter(account, jar, target, combinedSignal, gen, { freshLogin: fresh })
     return this._withAuthRetry(account, combinedSignal, enterTarget)
   }
 
@@ -505,31 +539,9 @@ export class SessionManager {
    */
   async build(force = false, signal, gen = this.generation, avoidCarIds) {
     const account = await this._requireAccount()
-    const hash = credHash(account.password)
-    const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
-    // A changed account, password, origin, or car type invalidates what is held.
-    if (this.accountKey !== undefined && this.accountKey !== key) {
-      this.current = undefined
-      this.carId = undefined
-      this.authCookies = undefined
-      this.authAt = 0
-      this.plan = undefined
-      this.planAt = 0
-      this.discardStored = true
-      this.rejectedCars.clear()
-    }
-    this.accountKey = key
-
-    const stored = account.snapshot
-    if (!force
-      && !this.discardStored
-      && stored !== undefined
-      && !avoidCarIds?.has(stored.carId)
-      && stored.base === account.base
-      && stored.userToken === account.userToken
-      && stored.carType === account.carType
-      && stored.credHash === hash
-      && Date.now() - stored.at < SESSION_TTL_MS) {
+    const { hash } = this._syncAccount(account)
+    const stored = force ? undefined : this._validStoredSnapshot(account, hash)
+    if (stored !== undefined && !avoidCarIds?.has(stored.carId)) {
       const adopted = { ...stored, epoch: ++this.sessionEpoch }
       if (gen === this.generation) {
         this.current = adopted

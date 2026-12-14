@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -179,5 +180,20 @@ func TestDecodeChatRequestSplitsModelLevelSuffix(t *testing.T) {
 	}
 	if req.Model != "gemini-hydrogen" || req.ReasoningEffort != "high" {
 		t.Fatalf("got model=%q effort=%q, want gemini-hydrogen / high", req.Model, req.ReasoningEffort)
+	}
+}
+
+func TestLifecycleRejectsMalformedJSONAndMapsCanceled(t *testing.T) {
+	rt := NewRuntime(nil)
+	var env pluginabi.Envelope
+	if err := json.Unmarshal(rt.HandleMethod(pluginabi.MethodPluginRegister, []byte(`{bad-json`)), &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if env.OK || env.Error == nil || env.Error.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("expected 400 error on malformed register JSON, got %+v", env)
+	}
+	detail := mapGeminiABIError(context.Canceled)
+	if detail.HTTPStatus != 499 || detail.Retryable {
+		t.Fatalf("unexpected canceled mapping: %+v", detail)
 	}
 }

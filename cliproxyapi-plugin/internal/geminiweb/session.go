@@ -85,6 +85,7 @@ type SessionManager struct {
 	cfg           AccountConfig
 	snapshotPath  string
 	session       *SessionSnapshot
+	rememberedCar string
 	authCookies   []string
 	authAt        time.Time
 	cooldowns     map[string]time.Time
@@ -259,6 +260,9 @@ func (m *SessionManager) DropCar(carID string, ttl time.Duration) {
 	if ttl > 0 && carID != "" {
 		m.cooldowns[carID] = time.Now().Add(ttl)
 	}
+	if m.rememberedCar == carID {
+		m.rememberedCar = ""
+	}
 	if m.session != nil && m.session.CarID == carID {
 		m.generation++
 		m.session = nil
@@ -275,6 +279,9 @@ func (m *SessionManager) DropCarIf(expectedCarID string, ttl time.Duration) bool
 	if ttl > 0 {
 		m.cooldowns[expectedCarID] = time.Now().Add(ttl)
 	}
+	if m.rememberedCar == expectedCarID {
+		m.rememberedCar = ""
+	}
 	m.generation++
 	m.session = nil
 	return true
@@ -285,15 +292,28 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 	cfg := m.cfg
 	authCookies := append([]string(nil), m.authCookies...)
 	authFresh := len(authCookies) > 0 && time.Since(m.authAt) < SessionTTL
-	rememberedCar := ""
-	rememberedCooled := false
-	if m.session != nil {
+	rememberedCar := m.rememberedCar
+	if rememberedCar == "" && m.session != nil {
 		rememberedCar = m.session.CarID
+	}
+	rememberedCooled := false
+	if rememberedCar != "" {
 		if until, ok := m.cooldowns[rememberedCar]; ok && until.After(time.Now()) {
 			rememberedCooled = true
 		}
 	}
 	m.mu.Unlock()
+
+	invalidateIfGen := func() {
+		m.mu.Lock()
+		if m.generation == gen {
+			m.generation++
+			m.session = nil
+			m.authCookies = nil
+			m.authAt = time.Time{}
+		}
+		m.mu.Unlock()
+	}
 
 	if cfg.Base == "" || cfg.UserToken == "" || cfg.Password == "" {
 		return nil, &Error{Code: CodeAuth, Message: "gemini-web account not configured (base_url, user_token, password required)"}
@@ -308,8 +328,10 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 		authCookies = cookies
 		freshLogin = true
 		m.mu.Lock()
-		m.authCookies = append([]string(nil), cookies...)
-		m.authAt = time.Now()
+		if m.generation == gen {
+			m.authCookies = append([]string(nil), cookies...)
+			m.authAt = time.Now()
+		}
 		m.mu.Unlock()
 	}
 
@@ -391,6 +413,7 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 			if m.generation == gen {
 				wasEntered := m.hasEntered
 				m.session = sess
+				m.rememberedCar = carID
 				m.hasEntered = true
 				snapToSave = cloneSnapshot(sess)
 				if wasEntered {
@@ -422,7 +445,7 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 					return nil, rerr
 				}
 				if !authFresh {
-					m.Invalidate(true)
+					invalidateIfGen()
 					return nil, rerr
 				}
 			} else {
@@ -451,8 +474,10 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 			freshLogin = true
 			authFresh = false
 			m.mu.Lock()
-			m.authCookies = append([]string(nil), cookies...)
-			m.authAt = time.Now()
+			if m.generation == gen {
+				m.authCookies = append([]string(nil), cookies...)
+				m.authAt = time.Now()
+			}
 			m.mu.Unlock()
 			candidates, err = m.pickCandidates(ctx, cfg.Base, authCookies, "", avoid)
 		}
@@ -469,27 +494,24 @@ func (m *SessionManager) buildSession(ctx context.Context, gen uint64, avoid map
 		// Re-login once if cached auth cookies expired during EnterCar/ScrapeTokens.
 		cookies, lerr := m.client.Login(ctx, cfg.Base, cfg.UserToken, cfg.Password)
 		if lerr != nil {
-			m.Invalidate(true)
+			invalidateIfGen()
 			return nil, lerr
 		}
 		authCookies = cookies
 		freshLogin = true
 		m.mu.Lock()
-		m.authCookies = append([]string(nil), cookies...)
-		m.authAt = time.Now()
-		m.mu.Unlock()
-		var perr error
-		candidates, perr = m.pickCandidates(ctx, cfg.Base, authCookies, "", avoid)
-		if perr != nil {
-			return nil, perr
+		if m.generation == gen {
+			m.authCookies = append([]string(nil), cookies...)
+			m.authAt = time.Now()
 		}
+		m.mu.Unlock()
 		sess, lastErr, _, authFailed = tryEnter(candidates, authCookies, freshLogin)
 		if sess != nil {
 			return sess, nil
 		}
 	}
 	if authFailed {
-		m.Invalidate(true)
+		invalidateIfGen()
 		return nil, lastErr
 	}
 	if lastErr != nil {
@@ -566,6 +588,9 @@ func (m *SessionManager) markCooldown(carID string, ttl time.Duration) {
 	}
 	m.mu.Lock()
 	m.cooldowns[carID] = time.Now().Add(ttl)
+	if m.rememberedCar == carID {
+		m.rememberedCar = ""
+	}
 	m.mu.Unlock()
 }
 
@@ -593,6 +618,7 @@ func (m *SessionManager) loadSnapshotLocked() {
 	m.epoch++
 	snap.SessionEpoch = m.epoch
 	m.session = &snap
+	m.rememberedCar = snap.CarID
 	m.hasEntered = true
 	m.authCookies = append([]string(nil), snap.Cookies...)
 	m.authAt = time.UnixMilli(snap.CreatedAtMs)

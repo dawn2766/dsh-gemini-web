@@ -533,6 +533,18 @@ await check('plan op requires a configured account', async () => {
   assert.equal(unconfigured.body.error, 'not-configured')
 })
 
+await check('Content-Type CSRF check requires exact application/json essence', async () => {
+  const credentials = fakeCredentials()
+  const { ctx, routes } = fakeContext({ credentials, webServer: {} })
+  apply(ctx)
+  const req = fakeRequest('POST', { op: 'read' })
+  req.headers['content-type'] = 'text/plain; x=application/json'
+  const resp = fakeResponse()
+  await routes[0].handler(req, resp, OWNER_PEER)
+  assert.equal(resp.status, 415)
+  assert.equal(JSON.parse(resp.payload).error, 'unsupported-media-type')
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

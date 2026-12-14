@@ -1484,4 +1484,64 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("splitReplayEntriesTail fallback = (%q, %q)", fbPrefix, fbTail)
 		}
 	})
+
+	t.Run("hardening_regression", func(t *testing.T) {
+		// 1. BardErrorInfo regex does not cross array boundary.
+		row := `["wrb.fr",null,null,null,null,[8,null,[["type.googleapis.com/BardErrorInfo",[1095]],["other.type","unrelated"]]]]`
+		if bardErrorInfoRE.MatchString(row) {
+			t.Fatalf("bardErrorInfoRE should not match across array boundary")
+		}
+
+		// 2. ListCars classifies HTML as CodeAuth and non-HTML non-JSON as CodeServer.
+		var mode atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if mode.Load() == 0 {
+				_, _ = w.Write([]byte("<html>login</html>"))
+				return
+			}
+			_, _ = w.Write([]byte("gateway error"))
+		}))
+		defer srv.Close()
+		client, _ := NewSiteClient("")
+		if _, err := client.ListCars(context.Background(), srv.URL, []string{"a=1"}); err == nil {
+			t.Fatalf("expected error on HTML listCars")
+		} else if gwErr, ok := AsError(err); !ok || gwErr.Code != CodeAuth {
+			t.Fatalf("expected CodeAuth on HTML listCars, got %v", err)
+		}
+		mode.Store(1)
+		if _, err := client.ListCars(context.Background(), srv.URL, []string{"a=1"}); err == nil {
+			t.Fatalf("expected error on non-JSON listCars")
+		} else if gwErr, ok := AsError(err); !ok || gwErr.Code != CodeServer {
+			t.Fatalf("expected CodeServer on non-JSON listCars, got %v", err)
+		}
+
+		// 3. Remembered car survives Invalidate(false) and skips ListCars on rebuild.
+		var listCalls atomic.Int32
+		srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "share-session=ok; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				listCalls.Add(1)
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-keep","status":1,"clears_in_usage":0}]}}`))
+			case "/auth/loginSession":
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/app/":
+				_, _ = w.Write([]byte(`"SNlM0e":"at1","FdrFJe":"fs1","cfb2h":"bl1"`))
+			}
+		}))
+		defer srv2.Close()
+		sm := NewSessionManager(client, AccountConfig{Base: srv2.URL, UserToken: "u", Password: "p", CarType: "gemini"}, "")
+		if _, err := sm.Get(context.Background()); err != nil {
+			t.Fatalf("initial Get failed: %v", err)
+		}
+		sm.Invalidate(false)
+		if _, err := sm.Get(context.Background()); err != nil {
+			t.Fatalf("rebuild Get failed: %v", err)
+		}
+		if listCalls.Load() != 1 {
+			t.Fatalf("expected rememberedCar to skip second ListCars, got %d calls", listCalls.Load())
+		}
+	})
 }
