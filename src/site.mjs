@@ -542,8 +542,15 @@ export async function enterCar(base, cookies, carId, carType, signal, options) {
   // reason, and that reason is the only thing that says which car to avoid.
   if (body?.code !== 1) {
     const detail = String(body?.msg ?? body?.message ?? '')
+    const numCode = Number(body?.code)
     if (isAuthPayload(body?.code, detail)) {
       throw new GeminiWebError(`enter car ${carId} unauthorized: ${detail || `code ${body?.code}`}`, CODES.AUTH)
+    }
+    if (numCode === 429) {
+      throw new GeminiWebError(`enter car ${carId} rate limited: ${detail || 'code 429'}`, CODES.RATE_LIMIT, { retryable: true })
+    }
+    if (numCode >= 500) {
+      throw new GeminiWebError(`enter car ${carId} server error: ${detail || `code ${numCode}`}`, CODES.SERVER, { retryable: true })
     }
     throw new GeminiWebError(`car ${carId} unusable: ${detail || 'no reason given'}`, CODES.SERVER, { carScoped: true })
   }

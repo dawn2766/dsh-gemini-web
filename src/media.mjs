@@ -56,7 +56,7 @@ const UPLOADABLE_MIME_BY_EXT = {
 const RE_DSH_FILE_HANDLE = /\[File ("(?:\\.|[^"\\])*") \(\d+ bytes, sha256:[a-f0-9]+\): verbatim read-only copy saved at ("(?:\\.|[^"\\])*")\./gi
 
 /** Matches DSH `@"path with spaces"` and `@path` file mentions (excluding emails). */
-const RE_AT_FILE_MENTION = /(?:^|[\s([{"'，。！？；：（）【】《》])@(?:"([^"\r\n]+)"|([^\s"'<>，。！？；：（）【】《》]+))/g
+const RE_AT_FILE_MENTION = /(?<![A-Za-z0-9._%+-])@(?:"([^"\r\n]+)"|([^\s"'<>，。！？；：（）【】《》]+))/g
 
 /**
  * Return the upload MIME type for a filename, or undefined when the file should

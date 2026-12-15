@@ -317,24 +317,28 @@ func TestBuildHeadAppendsEnvironmentAndMarkdownNotes(t *testing.T) {
 	head := buildHead([]ToolDef{{Name: "read"}}, "CALLER-SYSTEM", false)
 	sysIdx := strings.Index(head, "CALLER-SYSTEM")
 	envIdx := strings.Index(head, HostEnvironmentNote)
+	bridgeIdx := strings.Index(head, HostToolBridgeNote)
 	mdIdx := strings.Index(head, MarkdownLinkNote)
 	closeSysIdx := strings.Index(head, "</system_instructions>")
 	toolsIdx := strings.Index(head, "<available_tools>\n")
-	if sysIdx < 0 || envIdx < 0 || mdIdx < 0 || closeSysIdx < 0 || toolsIdx < 0 {
+	if sysIdx < 0 || envIdx < 0 || bridgeIdx < 0 || mdIdx < 0 || closeSysIdx < 0 || toolsIdx < 0 {
 		t.Fatalf("buildHead missing expected sections: %q", head)
 	}
-	if !(sysIdx < envIdx && envIdx < mdIdx && mdIdx < closeSysIdx && closeSysIdx < toolsIdx) {
-		t.Fatalf("unexpected section order: sys=%d env=%d md=%d closeSys=%d tools=%d", sysIdx, envIdx, mdIdx, closeSysIdx, toolsIdx)
+	if !(sysIdx < envIdx && envIdx < bridgeIdx && bridgeIdx < mdIdx && mdIdx < closeSysIdx && closeSysIdx < toolsIdx) {
+		t.Fatalf("unexpected section order: sys=%d env=%d bridge=%d md=%d closeSys=%d tools=%d", sysIdx, envIdx, bridgeIdx, mdIdx, closeSysIdx, toolsIdx)
 	}
 	if !strings.Contains(head, "Any tools declared in <available_tools>") {
-		t.Fatalf("HostEnvironmentNote missing available_tools reference: %q", head)
+		t.Fatalf("HostToolBridgeNote missing available_tools reference: %q", head)
 	}
 	noTools := buildHead(nil, "", false)
 	if !strings.Contains(noTools, HostEnvironmentNote) || !strings.Contains(noTools, MarkdownLinkNote) {
 		t.Fatalf("buildHead without tools missing notes: %q", noTools)
 	}
+	if strings.Contains(noTools, HostToolBridgeNote) || strings.Contains(noTools, "<available_tools>") || strings.Contains(noTools, "tool_calls") {
+		t.Fatalf("buildHead without tools should omit tool bridge instructions: %q", noTools)
+	}
 	aux := buildHead(nil, "COMPACT", true)
-	if strings.Contains(aux, HostEnvironmentNote) || strings.Contains(aux, MarkdownLinkNote) {
+	if strings.Contains(aux, HostEnvironmentNote) || strings.Contains(aux, HostToolBridgeNote) || strings.Contains(aux, MarkdownLinkNote) {
 		t.Fatalf("auxiliary buildHead should omit environment/markdown notes: %q", aux)
 	}
 }
@@ -854,7 +858,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			return out
 		}
 
-		// 1. Multi-tool turn: keeps current user image + fresh tool image, skips ancient user and historical tool images.
+		// 1. Multi-tool turn: keeps current user image + fresh tool image, skips ancient user and historical tool images and marks them omitted.
 		msgsTool := []ChatMessage{
 			imgMsg("user", "QU5DSUVOVA==", "ancient user"), // ANCIENT
 			{Role: "assistant", Content: "saw ancient"},
@@ -864,9 +868,36 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "assistant", Content: "calling tool 2"},
 			imgMsg("tool", "RlJFU0hfVE9PTA==", "fresh tool img"), // FRESH_TOOL
 		}
-		_, _, atts1 := formatFullReplayEntries("", msgsTool)
+		replay1, _, _, atts1 := formatFullReplayEntries("", msgsTool)
 		if got := strings.Join(gotData(atts1), ","); got != "CURR,FRESH_TOOL" {
 			t.Fatalf("multi-tool replay attachments = %q, want CURR,FRESH_TOOL", got)
+		}
+		if !strings.Contains(replay1, "User: ancient user [1 image omitted]") {
+			t.Fatalf("expected omitted marker on ancient unselected image, got %q", replay1)
+		}
+		if !strings.Contains(replay1, "old tool img\n[1 image omitted]") {
+			t.Fatalf("expected omitted marker on skipped historical tool image, got %q", replay1)
+		}
+		if !strings.Contains(replay1, "User: current user [1 image]") {
+			t.Fatalf("expected uploaded marker on selected current user image, got %q", replay1)
+		}
+
+		// 1b. In-turn tool image followed by text-only tool step (no user/fresh attachment) preserves only the latest in-turn tool image.
+		msgsInTurnTool := []ChatMessage{
+			{Role: "user", Content: "inspect screenshot then read file"},
+			{Role: "assistant", Content: "step 1"},
+			imgMsg("tool", "T0xEX1RPT0w=", "first shot"),  // OLD_TOOL
+			{Role: "assistant", Content: "step 2"},
+			imgMsg("tool", "TEFURVNU", "second shot"),     // LATEST
+			{Role: "assistant", Content: "step 3"},
+			{Role: "tool", ToolCallID: "c3", Content: "file text"},
+		}
+		replayInTurn, _, _, attsInTurn := formatFullReplayEntries("", msgsInTurnTool)
+		if got := strings.Join(gotData(attsInTurn), ","); got != "LATEST" {
+			t.Fatalf("in-turn tool fallback attachments = %q, want LATEST", got)
+		}
+		if !strings.Contains(replayInTurn, "first shot\n[1 image omitted]") {
+			t.Fatalf("expected omitted marker on earlier in-turn tool image, got %q", replayInTurn)
 		}
 
 		// 2. Pure chat follow-up (no tool messages between prevUser and lastUser): retains prevUser image.
@@ -878,7 +909,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "user", Content: "<system-reminder>ignore me</system-reminder>"},
 			{Role: "user", Content: "what color is the shirt?"},
 		}
-		_, _, atts2 := formatFullReplayEntries("", msgsChat)
+		_, _, _, atts2 := formatFullReplayEntries("", msgsChat)
 		if got := strings.Join(gotData(atts2), ","); got != "PREV" {
 			t.Fatalf("pure-chat follow-up attachments = %q, want PREV", got)
 		}
@@ -891,7 +922,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "assistant", Content: "done"},
 			{Role: "user", Content: "next unrelated question"},
 		}
-		_, _, atts3 := formatFullReplayEntries("", msgsAfterTool)
+		_, _, _, atts3 := formatFullReplayEntries("", msgsAfterTool)
 		if got := strings.Join(gotData(atts3), ","); got != "PREV" {
 			t.Fatalf("follow-up after tool turn attachments = %q, want PREV", got)
 		}
@@ -910,7 +941,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "assistant", Content: "saw tool img"},
 			{Role: "user", Content: "follow-up on tool image"},
 		}
-		_, _, atts4 := formatFullReplayEntries("", msgsToolFallback)
+		_, _, _, atts4 := formatFullReplayEntries("", msgsToolFallback)
 		if got := strings.Join(gotData(atts4), ","); got != "TOOL_IMG" {
 			t.Fatalf("tool-image fallback attachments = %q, want TOOL_IMG", got)
 		}
@@ -1131,7 +1162,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "assistant", Content: "reply 1"},
 			{Role: "user", Content: "second"},
 		}
-		replayText, _, _ := formatFullReplayEntries("", replayMsgs)
+		replayText, _, _, _ := formatFullReplayEntries("", replayMsgs)
 		if strings.Contains(replayText, "time sampled") || strings.Contains(replayText, "dev-hidden") {
 			t.Fatalf("formatFullReplay leaked ignored history message: %q", replayText)
 		}
@@ -1439,7 +1470,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			{Role: "assistant", Content: "read it"},
 			{Role: "user", Content: "now summarize"},
 		}
-		replay, _, _ := formatFullReplayEntries("", msgs)
+		replay, _, _, _ := formatFullReplayEntries("", msgs)
 		for _, want := range []string{
 			"<conversation_history>\n",
 			"Assistant called read [c1](",
@@ -1450,7 +1481,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 				t.Fatalf("formatFullReplay missing %q in %q", want, replay)
 			}
 		}
-		emptyReplay, _, _ := formatFullReplayEntries("", []ChatMessage{
+		emptyReplay, _, _, _ := formatFullReplayEntries("", []ChatMessage{
 			msgs[0],
 			msgs[1],
 			{Role: "tool", ToolCallID: "c1", Content: ""},
@@ -1466,7 +1497,7 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		if fresh, _ := formatFreshMessages(devMsgs); strings.Contains(fresh, "dev-fresh-hidden") || fresh != "visible" {
 			t.Fatalf("formatFreshMessages should skip developer role, got %q", fresh)
 		}
-		if devReplay, _, _ := formatFullReplayEntries("HEAD", devMsgs); strings.Contains(devReplay, "dev-fresh-hidden") || !strings.HasPrefix(devReplay, "HEAD\n\n") {
+		if devReplay, _, _, _ := formatFullReplayEntries("HEAD", devMsgs); strings.Contains(devReplay, "dev-fresh-hidden") || !strings.HasPrefix(devReplay, "HEAD\n\n") {
 			t.Fatalf("formatFullReplayEntries unexpected output: %q", devReplay)
 		}
 		if got := formatThreadedPrompt("hello", false); got != "<current_turn>\nhello\n</current_turn>" {
@@ -1559,13 +1590,16 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("expected distinct thread keys past system-reminder, got %q vs %q", k1, k2)
 		}
 
-		// 2. extractTextAndAttachmentCount ignores non-data http(s) image URLs.
-		_, httpAtts := extractTextAndAttachmentCount([]any{
+		// 2. extractTextAndAttachmentCount counts only data URLs and preserves HTTP image URL placeholder.
+		httpText, httpAtts := extractTextAndAttachmentCount([]any{
 			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
 			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,UFJFVg=="}},
 		})
 		if httpAtts != 1 {
 			t.Fatalf("expected only data URL to be counted, got %d", httpAtts)
+		}
+		if !strings.Contains(httpText, "[image url: https://example.com/a.png]") {
+			t.Fatalf("expected HTTP image url placeholder in text, got %q", httpText)
 		}
 
 		// 3. Single-car canned refusal preserves non-retryable CodeContentRefused.
@@ -1622,6 +1656,228 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 		}, StreamCallbacks{})
 		if err == nil {
 			t.Fatalf("expected error when corrective retry fails on corrupted tool args")
+		}
+	})
+
+	t.Run("EnterCar JSON 429 and 5xx classification does not cool healthy cars on platform 5xx", func(t *testing.T) {
+		var jsonCode atomic.Int32
+		var entered []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "SID=ok; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-a","status":1},{"carID":"car-b","status":1}]}}`))
+			case "/auth/loginSession":
+				entered = append(entered, r.URL.Query().Get("carid"))
+				_, _ = fmt.Fprintf(w, `{"code":%d,"msg":"upstream busy"}`, jsonCode.Load())
+			}
+		}))
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		jsonCode.Store(429)
+		_, err := client.EnterCar(context.Background(), srv.URL, []string{"SID=ok"}, "car-a", "gemini")
+		if gwErr, ok := AsError(err); !ok || gwErr.Code != CodeRateLimit || !gwErr.Retryable {
+			t.Fatalf("EnterCar code=429 got %v, want retryable CodeRateLimit", err)
+		}
+
+		entered = nil
+		jsonCode.Store(503)
+		sm := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		_, err = sm.Get(context.Background())
+		if gwErr, ok := AsError(err); !ok || gwErr.Code != CodeServer || gwErr.CarScoped || !gwErr.Retryable {
+			t.Fatalf("EnterCar code=503 got %v, want non-CarScoped retryable CodeServer", err)
+		}
+		if len(entered) != 1 || entered[0] != "car-a" {
+			t.Fatalf("expected JSON 503 to stop immediately on car-a, entered=%v", entered)
+		}
+		sm.mu.Lock()
+		cooled := len(sm.cooldowns)
+		sm.mu.Unlock()
+		if cooled != 0 {
+			t.Fatalf("expected 0 cooled cars on JSON 503, got %d", cooled)
+		}
+	})
+
+	t.Run("DropCarIf fences by SessionEpoch and RestoreSession keeps single healthy car on ttl=0 switch", func(t *testing.T) {
+		var loginCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/frontend-api/login":
+				loginCalls.Add(1)
+				w.Header().Add("Set-Cookie", "SID=ok; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"only-car","status":1}]}}`))
+			case "/auth/loginSession":
+				w.Header().Add("Set-Cookie", "car=only-car; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/app/":
+				_, _ = w.Write([]byte(`"SNlM0e":"at1","FdrFJe":"fs1","cfb2h":"bl1"`))
+			case rpcPath:
+				inner, _ := json.Marshal([]any{nil, []any{"c1", "r1"}, nil, nil, []any{[]any{"rc_1", []any{"出了点问题。请稍后重试。"}}}})
+				wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(inner)}})
+				_, _ = fmt.Fprintf(w, ")]}'\n100\n%s\n", string(wrapper))
+			}
+		}))
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sm := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, "")
+		s1, err := sm.Get(context.Background())
+		if err != nil {
+			t.Fatalf("initial Get failed: %v", err)
+		}
+		sm.Invalidate(false)
+		s2, err := sm.Get(context.Background())
+		if err != nil || s2.SessionEpoch == s1.SessionEpoch {
+			t.Fatalf("expected new epoch on rebuild: s1=%+v s2=%+v err=%v", s1, s2, err)
+		}
+		// Stale epoch must not drop or cool the rebuilt session on the same car.
+		if sm.DropCarIf(s1.CarID, s1.SessionEpoch, QuotaCarTTL) {
+			t.Fatal("expected DropCarIf with stale epoch to return false")
+		}
+		sm.mu.Lock()
+		stillHeld := sm.session != nil && sm.session.SessionEpoch == s2.SessionEpoch
+		_, cooled := sm.cooldowns[s1.CarID]
+		sm.mu.Unlock()
+		if !stillHeld || cooled {
+			t.Fatalf("stale DropCarIf mutated newer session: stillHeld=%v cooled=%v", stillHeld, cooled)
+		}
+
+		// Single-car ttl=0 switch failure restores the healthy session.
+		adapter := NewAdapter(client, sm, "zh-CN")
+		_, _ = adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-neon",
+			Messages: []ChatMessage{{Role: "user", Content: "hello"}},
+		}, StreamCallbacks{})
+		sm.mu.Lock()
+		restored := sm.session != nil && sm.session.CarID == "only-car" && sm.session.SessionEpoch == s2.SessionEpoch
+		sm.mu.Unlock()
+		if !restored {
+			t.Fatal("expected healthy session to be restored when ttl=0 car switch has no alternative")
+		}
+	})
+
+	t.Run("rolling compaction preserves current_turn boundary when current turn fits", func(t *testing.T) {
+		var mu sync.Mutex
+		var reqPrompts []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "SID=ok; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","status":1}]}}`))
+			case "/auth/loginSession":
+				w.Header().Add("Set-Cookie", "car=car-1; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/app/":
+				_, _ = w.Write([]byte(`"SNlM0e":"at1","FdrFJe":"fs1","cfb2h":"bl1"`))
+			case rpcPath:
+				_ = r.ParseForm()
+				var outer, inner []any
+				_ = json.Unmarshal([]byte(r.FormValue("f.req")), &outer)
+				if len(outer) > 1 {
+					if s, ok := outer[1].(string); ok {
+						_ = json.Unmarshal([]byte(s), &inner)
+					}
+				}
+				promptStr := ""
+				if len(inner) > 0 {
+					if slot0, ok := inner[0].([]any); ok && len(slot0) > 0 {
+						promptStr, _ = slot0[0].(string)
+					}
+				}
+				mu.Lock()
+				idx := len(reqPrompts)
+				reqPrompts = append(reqPrompts, promptStr)
+				mu.Unlock()
+				ans := "HISTORY_SUMMARY"
+				if idx > 0 {
+					ans = "Final answer preserving current turn."
+				}
+				payload, _ := json.Marshal([]any{nil, []any{"c1", "r1"}, nil, nil, []any{[]any{"rc_1", []any{ans}}}})
+				wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(payload)}})
+				_, _ = fmt.Fprintf(w, ")]}'\n100\n%s\n", string(wrapper))
+			}
+		}))
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sm := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, "")
+		adapter := NewAdapter(client, sm, "zh-CN")
+
+		hugeOld := strings.Repeat("a", 400*1024)
+		recentHist := strings.Repeat("b", 300*1024)
+		res, err := adapter.Complete(context.Background(), ChatRequest{
+			Model: "gemini-neon",
+			Messages: []ChatMessage{
+				{Role: "user", Content: hugeOld},
+				{Role: "assistant", Content: recentHist},
+				{Role: "user", Content: "CURRENT_TURN_QUESTION_XYZ"},
+			},
+		}, StreamCallbacks{})
+		if err != nil || !strings.Contains(res.Content, "Final answer") {
+			t.Fatalf("Complete failed: res=%+v err=%v", res, err)
+		}
+		if len(reqPrompts) != 2 {
+			t.Fatalf("expected 2 calls (1 summary + 1 final), got %d", len(reqPrompts))
+		}
+		finalPrompt := reqPrompts[1]
+		if !strings.Contains(finalPrompt, "<earlier_conversation_summary>\nHISTORY_SUMMARY") ||
+			!strings.Contains(finalPrompt, "<conversation_history>\n") ||
+			!strings.Contains(finalPrompt, "<current_turn>\nUser: CURRENT_TURN_QUESTION_XYZ\n</current_turn>") ||
+			strings.Contains(finalPrompt, "<recent_conversation>") {
+			t.Fatalf("expected preserved current_turn + conversation_history without recent_conversation, got head/tail mismatch")
+		}
+	})
+
+	t.Run("OpenAI file/input_file/input_audio parsing, HTTP image_url placeholder, and omitted file marker", func(t *testing.T) {
+		content := []any{
+			map[string]any{"type": "text", "text": "check these"},
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://cdn.example.com/pic.png"}},
+			map[string]any{"type": "file", "file": map[string]any{"filename": "report.pdf", "file_data": "JVBERi0xLjQ="}},
+			map[string]any{"type": "input_file", "filename": "empty.txt"},
+			map[string]any{"type": "input_audio", "input_audio": map[string]any{"data": "SUQz", "format": "mp3"}},
+		}
+		text, atts := extractMessageContent(content)
+		if !strings.Contains(text, "[image url: https://cdn.example.com/pic.png]") || !strings.Contains(text, "[file: empty.txt]") {
+			t.Fatalf("unexpected extracted text: %q", text)
+		}
+		if len(atts) != 2 {
+			t.Fatalf("expected 2 binary attachments (pdf + mp3), got %d: %+v", len(atts), atts)
+		}
+		if atts[0].Filename != "report.pdf" || atts[0].MediaType != "application/pdf" {
+			t.Fatalf("pdf attachment mismatch: %+v", atts[0])
+		}
+		if atts[1].MediaType != "audio/mpeg" || !strings.HasSuffix(atts[1].Filename, ".mp3") {
+			t.Fatalf("audio attachment mismatch: %+v", atts[1])
+		}
+
+		// URL-only image message counts as a direct user message.
+		urlOnly := ChatMessage{
+			Role: "user",
+			Content: []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/only.jpg"}}},
+		}
+		if !isDirectUserMessage(urlOnly) {
+			t.Fatal("expected HTTP image_url-only user message to be treated as direct user message")
+		}
+
+		// Omitted historical file is marked with filename.
+		msgs := []ChatMessage{
+			{Role: "user", Content: []any{map[string]any{"type": "file", "file": map[string]any{"filename": "ancient.pdf", "file_data": "JVBERi0="}}, map[string]any{"type": "text", "text": "old doc"}}},
+			{Role: "assistant", Content: "noted"},
+			{Role: "user", Content: []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,Q1VSUg=="}}, map[string]any{"type": "text", "text": "new pic"}}},
+		}
+		replay, _, _, selected := formatFullReplayEntries("", msgs)
+		if len(selected) != 1 || string(selected[0].Data) != "CURR" {
+			t.Fatalf("expected only current image uploaded, got %+v", selected)
+		}
+		if !strings.Contains(replay, "User: old doc [1 file omitted: ancient.pdf]") {
+			t.Fatalf("expected omitted file marker in replay, got %q", replay)
 		}
 	})
 }

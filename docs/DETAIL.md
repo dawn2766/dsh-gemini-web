@@ -215,7 +215,7 @@ sentence.
    language model…", "我只是一个语言模型…"). A threaded hit resets only that
    thread on the same car once. Unthreaded normal prompts allow one same-car
    retry (skipped when the full replay is `>= 300 KiB`), then at most **one**
-   car switch (`TRANSIENT_CAR_TTL_MS`). If the second car also hits, the turn
+   car switch (request-scoped `ttl = 0`, without writing global cooldown). If the second car also hits, the turn
    fails fast (`retryable: false`) without poisoning that car: `>= 300 KiB`
    replays raise `CONTEXT_WINDOW_EXCEEDED` (triggering compaction), refusals
    raise `CONTENT_REFUSED`, and fallbacks raise non-retryable `UNKNOWN` (outside
@@ -344,8 +344,10 @@ Reads and uploads run at most four at a time. An upload that is refused with
 `401`/`403` classifies as `AUTH`, so it takes part in the same session heal as the
 turn itself instead of failing the turn outright.
 
-The images travel as images. No line is added to the prompt counting them, and none
-describes them: the harness would be talking to the model in the user's voice.
+Binary images and files travel as uploaded attachments, paired with compact count
+markers (`[N image(s)]`, `[N file(s)]`). When older attachments fall outside the
+replay lookback window, the transcript marks them omitted alongside their host
+path or filename (`[N image(s) omitted: ...]`, `[N file(s) omitted: ...]`).
 
 Reading is `attachments.readImage(ref)`, which answers `{ ref, data }` — the media
 type lives on the nested `ref`. Reading it off the top level yields `undefined`, the

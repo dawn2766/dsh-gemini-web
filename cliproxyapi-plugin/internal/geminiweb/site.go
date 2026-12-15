@@ -550,6 +550,12 @@ func (c *SiteClient) EnterCar(ctx context.Context, base string, cookies []string
 		if parsed.Code == 401 || parsed.Code == 403 || authMsgRE.MatchString(msg) {
 			return nil, &Error{Code: CodeAuth, UpstreamCode: parsed.Code, Message: msg}
 		}
+		if parsed.Code == 429 {
+			return nil, &Error{Code: CodeRateLimit, UpstreamCode: parsed.Code, Message: msg, Retryable: true}
+		}
+		if parsed.Code >= 500 {
+			return nil, &Error{Code: CodeServer, UpstreamCode: parsed.Code, Message: msg, Retryable: true, CarScoped: false}
+		}
 		return nil, &Error{Code: CodeServer, UpstreamCode: parsed.Code, Message: msg, Retryable: true, CarScoped: true}
 	}
 	return MergeCookies(cookies, resp.Header.Values("Set-Cookie")), nil

@@ -269,11 +269,15 @@ func (m *SessionManager) DropCar(carID string, ttl time.Duration) {
 	}
 }
 
-// DropCarIf invalidates the active session (and records cooldown when ttl > 0) only if expectedCarID still owns it.
-func (m *SessionManager) DropCarIf(expectedCarID string, ttl time.Duration) bool {
+// DropCarIf invalidates the active session (and records cooldown when ttl > 0) only if
+// expectedCarID and expectedEpoch (when > 0) still match the held session.
+func (m *SessionManager) DropCarIf(expectedCarID string, expectedEpoch uint64, ttl time.Duration) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if expectedCarID == "" || m.session == nil || m.session.CarID != expectedCarID {
+		return false
+	}
+	if expectedEpoch > 0 && m.session.SessionEpoch != expectedEpoch {
 		return false
 	}
 	if ttl > 0 {
@@ -284,6 +288,25 @@ func (m *SessionManager) DropCarIf(expectedCarID string, ttl time.Duration) bool
 	}
 	m.generation++
 	m.session = nil
+	return true
+}
+
+// RestoreSession reinstates a previously held session when an uncooled car switch finds no
+// alternative car and no replacement session has been built in the meantime.
+func (m *SessionManager) RestoreSession(snap *SessionSnapshot) bool {
+	if snap == nil || snap.CarID == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.session != nil || time.Since(time.UnixMilli(snap.CreatedAtMs)) >= SessionTTL {
+		return false
+	}
+	if until, ok := m.cooldowns[snap.CarID]; ok && until.After(time.Now()) {
+		return false
+	}
+	m.session = cloneSnapshot(snap)
+	m.rememberedCar = snap.CarID
 	return true
 }
 

@@ -497,7 +497,10 @@ function missingArgsRetryPrompt(summary) {
  * Overrides Gemini-Web's built-in web-app assumptions (cloud sandbox, Canvas/web UI)
  * while preserving native image/video/audio generation.
  */
-const HOST_ENVIRONMENT_NOTE = 'This session runs through a local client bridge on the user\'s machine. Any tools declared in <available_tools> are executed by that client—not your built-in runtime—so they are intentionally absent from your native tool list. When you reply with ONLY a {"tool_calls":[...]} JSON object, the client intercepts it, runs those calls locally under session permissions, and returns the real results; use them directly for local files, shell commands, and host actions. The user cannot see Gemini\'s web UI or Canvas, so do not refer to them. Attachments and deliverables pass through the client, which automatically saves and displays your native generated images, video, and audio locally.'
+const HOST_ENVIRONMENT_NOTE = 'This session runs through a local client bridge on the user\'s machine. The user cannot see Gemini\'s web UI or Canvas, so do not refer to them. Attachments and deliverables pass through the client, which automatically saves and displays your native generated images, video, and audio locally.'
+
+/** Client tool-bridge note, appended only when tools are actually declared in `<available_tools>`. */
+const HOST_TOOL_BRIDGE_NOTE = 'Any tools declared in <available_tools> are executed by that client—not your built-in runtime—so they are intentionally absent from your native tool list. When you reply with ONLY a {"tool_calls":[...]} JSON object, the client intercepts it, runs those calls locally under session permissions, and returns the real results; use them directly for local files, shell commands, and host actions.'
 
 /** Independent Markdown link formatting rule for Gemini-Web's backslash stripping, aligned with DSH `<...>` link syntax. */
 const MARKDOWN_LINK_NOTE = 'In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., [file](<C:/Users/name/.dir/file>)) so backslashes before punctuation like \\. are not stripped.'
@@ -538,6 +541,13 @@ function textOf(message) {
 function imageCountOf(message) {
   return Array.isArray(message?.content)
     ? message.content.filter((block) => block?.type === 'image' && block.offloaded !== true).length
+    : 0
+}
+
+/** How many file attachment blocks a message carries. */
+function fileCountOf(message) {
+  return Array.isArray(message?.content)
+    ? message.content.filter((block) => block?.type === 'file').length
     : 0
 }
 
@@ -651,12 +661,58 @@ function imageCountTag(count) {
   return '[' + count + ' image' + (count === 1 ? '' : 's') + ']'
 }
 
+/** Format a file attachment count marker consistently across JS and Go. */
+function fileCountTag(count) {
+  if (!Number.isFinite(count) || count <= 0) return ''
+  return '[' + count + ' file' + (count === 1 ? '' : 's') + ']'
+}
+
+/** Format image/file attachment markers, labeling omitted historical attachments with host paths or filenames. */
+function attachmentMarkerOf(message, { omitted = false, imageHostPath, fileHostPath } = {}) {
+  const images = imageCountOf(message)
+  const files = fileCountOf(message)
+  if (images === 0 && files === 0) return ''
+  const parts = []
+  const collectHints = (kind, hostPathFn) => {
+    const hints = []
+    for (const block of Array.isArray(message?.content) ? message.content : []) {
+      if (block?.type !== kind || (kind === 'image' && block.offloaded === true)) continue
+      const hostPath = typeof hostPathFn === 'function' ? hostPathFn(block.attachment) : undefined
+      const label = typeof hostPath === 'string' && hostPath.length > 0
+        ? hostPath
+        : (typeof block.attachment?.name === 'string' && block.attachment.name.length > 0 ? block.attachment.name : undefined)
+      if (label !== undefined) hints.push(label)
+    }
+    return hints
+  }
+  if (images > 0) {
+    if (!omitted) parts.push(imageCountTag(images))
+    else {
+      const hints = collectHints('image', imageHostPath)
+      const noun = images === 1 ? 'image' : 'images'
+      parts.push(hints.length > 0 ? '[' + images + ' ' + noun + ' omitted: ' + hints.join(', ') + ']' : '[' + images + ' ' + noun + ' omitted]')
+    }
+  }
+  if (files > 0) {
+    if (!omitted) parts.push(fileCountTag(files))
+    else {
+      const hints = collectHints('file', fileHostPath)
+      const noun = files === 1 ? 'file' : 'files'
+      parts.push(hints.length > 0 ? '[' + files + ' ' + noun + ' omitted: ' + hints.join(', ') + ']' : '[' + files + ' ' + noun + ' omitted]')
+    }
+  }
+  return parts.join(' ')
+}
+
 /** Build the prompt head with explicit XML boundaries: system_instructions first, then available_tools. */
 function buildHead(tools, systemText, isAuxiliary) {
+  const hasTools = Array.isArray(tools) && tools.length > 0
   const sysParts = []
   if (typeof systemText === 'string' && systemText !== '') sysParts.push(systemText)
   if (!isAuxiliary) {
-    sysParts.push(HOST_ENVIRONMENT_NOTE, MARKDOWN_LINK_NOTE)
+    sysParts.push(HOST_ENVIRONMENT_NOTE)
+    if (hasTools) sysParts.push(HOST_TOOL_BRIDGE_NOTE)
+    sysParts.push(MARKDOWN_LINK_NOTE)
   }
   const parts = []
   if (sysParts.length > 0) parts.push(wrapTag('system_instructions', sysParts.join('\n\n')))
@@ -687,12 +743,12 @@ function toolNamesOf(messages) {
 }
 
 /** Format one tool result/error block identically for history replay and current turns. */
-function formatToolResultBlock(result, toolNames = new Map()) {
+function formatToolResultBlock(result, toolNames = new Map(), markerOpts = undefined) {
   const text = textOf(result)
-  const picture = imageCountTag(imageCountOf(result))
-  const body = text === '' && picture === ''
+  const marker = attachmentMarkerOf(result, markerOpts)
+  const body = text === '' && marker === ''
     ? '(empty)'
-    : (text === '' ? picture : (picture === '' ? text : text + '\n' + picture))
+    : (text === '' ? marker : (marker === '' ? text : text + '\n' + marker))
   const label = result.isError === true ? 'Tool error' : 'Tool result'
   const callId = typeof result.toolCallId === 'string' && result.toolCallId.length > 0 ? result.toolCallId : ''
   const callName = callId !== '' ? toolNames.get(callId) : undefined
@@ -715,14 +771,14 @@ function freshOf(messages) {
 
 /** Whether a user message is an injected step timestamp rather than dialogue. */
 function isEphemeralTimestamp(message) {
-  if (message?.role !== 'user' || imageCountOf(message) > 0) return false
+  if (message?.role !== 'user' || imageCountOf(message) > 0 || fileCountOf(message) > 0) return false
   const body = textOf(message).trimStart().replace(/^<system-reminder>\s*/i, '')
   return /^Time sampled while preparing turn \d+/i.test(body)
 }
 
 /** Whether a user message is a harness `<system-reminder>` wrapper. */
 function isSystemReminder(message) {
-  if (message?.role !== 'user' || imageCountOf(message) > 0) return false
+  if (message?.role !== 'user' || imageCountOf(message) > 0 || fileCountOf(message) > 0) return false
   return textOf(message).trimStart().startsWith('<system-reminder>')
 }
 
@@ -732,13 +788,15 @@ function isDeveloperMessage(message) {
 }
 
 /** Render one message into its replayed transcript lines without silent truncation. */
-function messageReplayLines(message, uploadedMessages, imageHostPath, toolNames = new Map()) {
+function messageReplayLines(message, uploadedMessages, replayOpts, toolNames = new Map()) {
+  const omitted = uploadedMessages !== undefined && !uploadedMessages.has(message)
+  const markerOpts = { omitted, imageHostPath: replayOpts?.imageHostPath, fileHostPath: replayOpts?.fileHostPath }
   if (message.role === 'tool') {
-    return [formatToolResultBlock(message, toolNames)]
+    return [formatToolResultBlock(message, toolNames, markerOpts)]
   }
   const lines = []
-  if (textOf(message) !== '' || imageCountOf(message) > 0) {
-    lines.push(transcriptLine(message, uploadedMessages, imageHostPath))
+  if (textOf(message) !== '' || imageCountOf(message) > 0 || fileCountOf(message) > 0) {
+    lines.push(transcriptLine(message, markerOpts))
   }
   for (const block of Array.isArray(message.content) ? message.content : []) {
     if (block?.type !== 'tool-call') continue
@@ -854,23 +912,10 @@ function estimateContextTokens(head, messages) {
 }
 
 /** One replayed message as one line of transcript. */
-function transcriptLine(message, uploadedMessages, imageHostPath) {
+function transcriptLine(message, markerOpts = undefined) {
   const text = textOf(message)
-  const images = imageCountOf(message)
-  const omitted = []
-  if (images > 0 && message.role === 'user' && uploadedMessages !== undefined && !uploadedMessages.has(message) && Array.isArray(message.content)) {
-    for (const block of message.content) {
-      if (block?.type !== 'image' || block.offloaded === true) continue
-      const hostPath = imageHostPath(block.attachment)
-      if (typeof hostPath === 'string' && hostPath.length > 0) omitted.push(hostPath)
-    }
-  }
-  const picture = images === 0
-    ? ''
-    : (omitted.length > 0
-      ? '[' + images + ' image' + (images === 1 ? '' : 's') + ' omitted: ' + omitted.join(', ') + ']'
-      : imageCountTag(images))
-  const body = picture === '' ? text : (text === '' ? picture : text + ' ' + picture)
+  const marker = attachmentMarkerOf(message, markerOpts)
+  const body = marker === '' ? text : (text === '' ? marker : text + ' ' + marker)
   return (message.role === 'assistant' ? 'Assistant' : 'User') + ': ' + body
 }
 
@@ -881,7 +926,7 @@ function extractFreshParts(messages, toolNames) {
   const results = fresh.filter((message) => message.role === 'tool')
   const current = rest.map((message) => {
     const text = textOf(message)
-    return text !== '' ? text : imageCountTag(imageCountOf(message))
+    return text !== '' ? text : attachmentMarkerOf(message)
   }).filter((text) => text !== '').join('\n\n')
   const toolBlocks = results.map((result) => formatToolResultBlock(result, toolNames))
   return { toolBlocks, current }
@@ -891,12 +936,9 @@ function extractFreshParts(messages, toolNames) {
 function buildReplayParts(messages, replayOpts = undefined, internalExchanges = []) {
   const toolNames = toolNamesOf(messages)
   const { toolBlocks, current } = extractFreshParts(messages, toolNames)
-  const imageHostPath = typeof replayOpts?.imageHostPath === 'function' ? replayOpts.imageHostPath : undefined
-  const uploadedMessages = imageHostPath === undefined
-    ? undefined
-    : new Set(selectAttachmentMessages(messages, false, replayOpts))
+  const uploadedMessages = new Set(selectAttachmentMessages(messages, false, replayOpts))
   const historyEntries = replayWindow(messages).flatMap((message) =>
-    messageReplayLines(message, uploadedMessages, imageHostPath, toolNames))
+    messageReplayLines(message, uploadedMessages, replayOpts, toolNames))
   const currentEntries = [...toolBlocks]
   if (current !== '') {
     currentEntries.push(historyEntries.length > 0 || toolBlocks.length > 0 ? 'User: ' + current : current)
@@ -908,6 +950,8 @@ function buildReplayParts(messages, replayOpts = undefined, internalExchanges = 
   if (historyEntries.length > 0) sections.push(wrapTag('conversation_history', historyEntries.join('\n\n')))
   if (currentEntries.length > 0) sections.push(wrapTag('current_turn', currentEntries.join('\n\n')))
   return {
+    historyEntries,
+    currentEntries,
     entries: [...historyEntries, ...currentEntries],
     body: sections.join('\n\n'),
   }
@@ -1745,7 +1789,7 @@ function argumentsOf(value, linkOpts) {
  */
 function isDirectUserMessage(message) {
   if (message?.role !== 'user' || isSystemReminder(message) || isEphemeralTimestamp(message)) return false
-  if (imageCountOf(message) === 0 && /^Background subagent\b/i.test(textOf(message).trimStart())) return false
+  if (imageCountOf(message) === 0 && fileCountOf(message) === 0 && /^Background subagent\b/i.test(textOf(message).trimStart())) return false
   return true
 }
 
@@ -1780,12 +1824,19 @@ function selectAttachmentMessages(messages, threaded, { readFile, cwd } = {}) {
       (m?.role === 'user' || freshSet.has(m)) && messageHasAttachments(m, { readFile, cwd }),
     )
     if (!currentTurnHasAttachments) {
+      // First preserve the latest tool attachment from the current turn (e.g. read_image followed by another tool).
+      for (let i = messages.length - 1; i > lastUserIdx; i--) {
+        if (messages[i]?.role === 'tool' && !freshSet.has(messages[i]) && messageHasAttachments(messages[i], { readFile, cwd })) {
+          selectedHistory.push(messages[i])
+          break
+        }
+      }
       // Walk back up to MAX_REPLAY_IMAGE_LOOKBACK_TURNS direct user turns
       // (regardless of intervening tool calls) so switching models after
       // sending an image preserves that image without re-uploading ancient ones.
       let prevUserIdx = -1
       let scanned = 0
-      for (let i = lastUserIdx - 1; i >= 0 && scanned < MAX_REPLAY_IMAGE_LOOKBACK_TURNS; i--) {
+      for (let i = lastUserIdx - 1; selectedHistory.length === 0 && i >= 0 && scanned < MAX_REPLAY_IMAGE_LOOKBACK_TURNS; i--) {
         if (!isDirectUserMessage(messages[i])) continue
         if (prevUserIdx < 0) prevUserIdx = i
         scanned++
@@ -2379,6 +2430,8 @@ export class GeminiWebAdapter {
         emittedRawPrefix = ''
       }
       let raw
+      let replayHistoryEntries = []
+      let replayCurrentEntries = []
       let replayEntries = []
       if (threaded && pendingThreadedPrompt !== undefined) {
         raw = pendingThreadedPrompt
@@ -2389,7 +2442,10 @@ export class GeminiWebAdapter {
           readFile: this.options.readFile,
           cwd: resolvedCwd.isWorkspace ? resolvedCwd.cwd : undefined,
           imageHostPath: this.options.imageHostPath,
+          fileHostPath: this.options.fileHostPath,
         }, internalExchanges)
+        replayHistoryEntries = replay.historyEntries
+        replayCurrentEntries = replay.currentEntries
         replayEntries = replay.entries
         raw = head === '' ? replay.body : (replay.body === '' ? head : head + '\n\n' + replay.body)
       }
@@ -2424,6 +2480,8 @@ export class GeminiWebAdapter {
           )
         }
         const maskedHead = masked.size === 0 ? head : maskWords(head, masked)
+        const maskedHistoryEntries = masked.size === 0 ? replayHistoryEntries : replayHistoryEntries.map((entry) => maskWords(entry, masked))
+        const maskedCurrentEntries = masked.size === 0 ? replayCurrentEntries : replayCurrentEntries.map((entry) => maskWords(entry, masked))
         const maskedEntries = masked.size === 0 ? replayEntries : replayEntries.map((entry) => maskWords(entry, masked))
         const tailMaxBytes = MAX_REPLAY_PROMPT_BYTES - Buffer.byteLength(maskedHead, 'utf8') - ROLLING_SUMMARY_MAX_BYTES - 512
         const tailMaxEscaped = MAX_REPLAY_ESCAPED_BYTES - doubleEscapedBytes(maskedHead) - ROLLING_SUMMARY_MAX_ESCAPED_BYTES - 1024
@@ -2434,7 +2492,29 @@ export class GeminiWebAdapter {
             { retryable: false },
           )
         }
-        const { prefix, tail } = splitReplayEntriesTail(maskedEntries, tailMaxBytes, tailMaxEscaped)
+        let prefix = ''
+        let tail = ''
+        let preservedCurrent = ''
+        const currentText = maskedCurrentEntries.join('\n\n')
+        const currentSection = currentText === '' ? '' : wrapTag('current_turn', currentText)
+        if (maskedHistoryEntries.length > 0 && currentSection !== '') {
+          const curBytes = Buffer.byteLength(currentSection, 'utf8') + 2
+          const curEsc = doubleEscapedBytes(currentSection) + 6
+          if (tailMaxBytes - curBytes > 0 && tailMaxEscaped - curEsc > 0) {
+            const split = splitReplayEntriesTail(maskedHistoryEntries, tailMaxBytes - curBytes, tailMaxEscaped - curEsc)
+            prefix = split.prefix
+            tail = split.tail
+            preservedCurrent = currentSection
+          } else {
+            const split = splitReplayEntriesTail(maskedEntries, tailMaxBytes, tailMaxEscaped)
+            prefix = split.prefix
+            tail = split.tail
+          }
+        } else {
+          const split = splitReplayEntriesTail(maskedEntries, tailMaxBytes, tailMaxEscaped)
+          prefix = split.prefix
+          tail = split.tail
+        }
         const prefixChunks = prefix === '' ? [] : splitReplayChunks(prefix, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES)
         if (prefixChunks.length + 1 > maxChunks) {
           throw new GeminiWebError(
@@ -2487,7 +2567,12 @@ export class GeminiWebAdapter {
           const summaryBody = masked.size === 0 ? rollingState.summary : maskWords(rollingState.summary, masked)
           finalParts.push(wrapTag('earlier_conversation_summary', summaryBody))
         }
-        if (tail !== '') finalParts.push(wrapTag('recent_conversation', tail))
+        if (preservedCurrent !== '') {
+          if (tail !== '') finalParts.push(wrapTag('conversation_history', tail))
+          finalParts.push(preservedCurrent)
+        } else if (tail !== '') {
+          finalParts.push(wrapTag('recent_conversation', tail))
+        }
         finalPrompt = finalParts.join('\n\n')
         lastCompacted = prefixChunks.length > 0
       }
@@ -2955,9 +3040,10 @@ export class GeminiWebAdapter {
           }
         }
         if (externalCalls.length > 0) {
-          if (newFiles.length > 0 && !isAuxiliary) {
+          const toQueue = switched ? turnAttachedFiles : newFiles
+          if (toQueue.length > 0 && !isAuxiliary) {
             const existing = this.pendingAttachments.get(key) ?? []
-            this.pendingAttachments.set(key, mergeAttachments(existing, newFiles))
+            this.pendingAttachments.set(key, mergeAttachments(existing, toQueue))
             while (this.pendingAttachments.size > 32) {
               this.pendingAttachments.delete(this.pendingAttachments.keys().next().value)
             }
@@ -3060,6 +3146,10 @@ export class GeminiWebAdapter {
     const calls = mixedExternalCalls ?? (finalParsedCalls !== null ? finalParsedCalls : toolCallsOf(result.text, callerTools, { allowTail: roundStreamedText.length <= 200, linkOpts: finalLinkOpts }))
     const hasMedia = Array.isArray(result.media) && result.media.length > 0
     if (calls === undefined && roundStreamedText.length === 0 && !hasMedia && hasTools && looksLikeBrokenEnvelope(result.text)) {
+      if (!isAuxiliary && queuedAttachments.length > 0 && !signal?.aborted) {
+        const existing = this.pendingAttachments.get(key) ?? []
+        this.pendingAttachments.set(key, mergeAttachments(queuedAttachments, existing))
+      }
       const raw = result.text.trim()
       const preview = raw.length <= 240 ? raw : `${raw.slice(0, 120)} ... ${raw.slice(-120)}`
       this.options.log?.(`malformed tool_calls envelope (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
@@ -3117,6 +3207,10 @@ export class GeminiWebAdapter {
       if (textStarted) {
         yield { type: 'block-end', index: textIndex, block: { type: 'text', text: emittedText } }
       } else {
+        if (!isAuxiliary && queuedAttachments.length > 0 && !signal?.aborted) {
+          const existing = this.pendingAttachments.get(key) ?? []
+          this.pendingAttachments.set(key, mergeAttachments(queuedAttachments, existing))
+        }
         // No answer text, no tool call, and no media (even if thinking steps arrived).
         throw new GeminiWebError('Gemini-Web returned no content', CODES.EMPTY, { retryable: true })
       }

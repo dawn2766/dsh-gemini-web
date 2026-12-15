@@ -29,6 +29,7 @@ import {
   createSiteClient,
   defaultSiteClient,
   downloadMedia,
+  enterCar,
   extractMedia,
   fullSizeImageUrl,
   isRetryable,
@@ -4619,6 +4620,7 @@ await check('host environment and markdown link notes inject on non-auxiliary he
   assert.ok(prompts[2].includes('The user cannot see Gemini\'s web UI or Canvas'), 'non-auxiliary turn without tools still gets host environment note')
   assert.ok(prompts[2].includes('forward slashes (/) even for Windows paths'), 'non-auxiliary turn without tools still gets forward-slash link rule')
   assert.ok(!prompts[2].includes('You can call these tools:'), 'turn without tools omits tool preamble')
+  assert.ok(!prompts[2].includes('<available_tools>') && !prompts[2].includes('tool_calls'), 'turn without tools omits client tool-bridge instructions')
   assert.ok(prompts[3].includes('You can call these tools:'), 'auxiliary turn with tools keeps pure tool preamble')
   assert.ok(!prompts[3].includes('cannot see Gemini\'s web UI or Canvas'), 'auxiliary turn omits host environment note')
   assert.ok(!prompts[3].includes('forward slashes'), 'auxiliary turn omits forward-slash link rule')
@@ -6006,6 +6008,163 @@ await check('context orchestration hardening: chunk minEnd, file lookback, prese
     (err) => err.code === CODES.CONTEXT_WINDOW_EXCEEDED && err.retryable === false,
   )
   assert.deepEqual(cookieUpdated, { carId: 'car-1', cookies: ['SID=from-sum'] }, 'rolling compaction persists refreshed cookies')
+})
+
+await check('v2.5 hardening: enterCar 429/5xx, rolling current_turn, in-turn tool & file attachments, Chinese @path, mixed switch_car & malformed queue restore', async () => {
+  // 1. enterCar classifies JSON 429 as RATE_LIMIT and >=500 as non-carScoped SERVER (no car cooldown).
+  let enterCode = 429
+  globalThis.fetch = async () => new Response(JSON.stringify({ code: enterCode, msg: 'busy' }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+  try {
+    await assert.rejects(
+      () => enterCar(BASE, ['SID=ok'], 'car-1', 'gemini'),
+      (err) => err.code === CODES.RATE_LIMIT && err.retryable === true && err.carScoped !== true,
+    )
+    enterCode = 503
+    await assert.rejects(
+      () => enterCar(BASE, ['SID=ok'], 'car-1', 'gemini'),
+      (err) => err.code === CODES.SERVER && err.retryable === true && err.carScoped !== true,
+    )
+  } finally {
+    globalThis.fetch = realFetch
+  }
+  const entered = []
+  const sm503 = new SessionManager({
+    readAccount: async () => ({ base: BASE, userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+    site: {
+      login: async () => ['SID=ok'],
+      listCars: async () => [{ carID: 'car-a', status: 1 }, { carID: 'car-b', status: 1 }],
+      enterCar: async (_b, _c, carId) => {
+        entered.push(carId)
+        throw new GeminiWebError('server busy', CODES.SERVER, { retryable: true })
+      },
+      pageTokens: async () => ({ tokens: { at: 'a', fsid: 'f', bl: 'b' }, cookies: [] }),
+    },
+  })
+  await assert.rejects(() => sm503.ensure(), (err) => err.code === CODES.SERVER)
+  assert.deepEqual(entered, ['car-a'], 'non-carScoped enterCar 5xx stops immediately without probing other cars')
+  assert.equal(sm503.deadCars().size, 0, 'non-carScoped enterCar 5xx never cools healthy cars')
+
+  // 2. Rolling compaction preserves <conversation_history> + <current_turn> when current turn fits.
+  const compPrompts = []
+  const compAdapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }),
+      warm() {}, invalidate() {}, discardCar() {}, updateCookies() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      uploadImage: async () => '/contrib/u1',
+      streamTurn: async (_s, payload) => {
+        const p = payload.inner[0][0]
+        compPrompts.push(p)
+        if (p.includes('<conversation_excerpt')) return { text: 'SUM_OF_OLD', steps: [], media: [] }
+        return { text: 'Final answer with preserved current turn.', steps: [], conv: 'c1', resp: 'r1', media: [] }
+      },
+    },
+  })
+  for await (const _ of compAdapter.generate({
+    provider: 'gemini-web',
+    model: 'gemini-neon',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'a'.repeat(400 * 1024) }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'b'.repeat(300 * 1024) }] },
+      { role: 'user', content: [{ type: 'text', text: 'CURRENT_TURN_MARKER' }] },
+    ],
+  })) {}
+  assert.equal(compPrompts.length, 2)
+  assert.ok(compPrompts[1].includes('<earlier_conversation_summary>\nSUM_OF_OLD\n</earlier_conversation_summary>'))
+  assert.ok(compPrompts[1].includes('<conversation_history>\n'))
+  assert.ok(compPrompts[1].includes('<current_turn>\nUser: CURRENT_TURN_MARKER\n</current_turn>'))
+  assert.ok(!compPrompts[1].includes('<recent_conversation>'))
+
+  // 3. In-turn tool image fallback + pure file block anchor + omitted file/tool markers.
+  const uploaded = []
+  const promptsAtt = []
+  const attAdapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }),
+      warm() {}, invalidate() {}, discardCar() {}, updateCookies() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async (ref) => { uploaded.push(ref.attachmentId); return { data: new Uint8Array([1]), mediaType: 'image/png' } },
+    readFile: async (ref) => { uploaded.push(ref.attachmentId); return { data: new Uint8Array([2]), mediaType: 'application/pdf', name: ref.name } },
+    imageHostPath: (ref) => `C:/cache/${ref.name}`,
+    fileHostPath: (ref) => `C:/files/${ref.name}`,
+    site: {
+      uploadImage: async () => '/contrib/u1',
+      streamTurn: async (_s, payload) => {
+        promptsAtt.push(payload.inner[0][0])
+        return { text: 'ok', steps: [], conv: 'c', resp: 'r', media: [] }
+      },
+    },
+  })
+  for await (const _ of attAdapter.generate({
+    provider: 'gemini-web',
+    model: 'gemini-auto',
+    messages: [
+      { role: 'user', content: [{ type: 'file', attachment: { attachmentId: 'f-old', mediaType: 'application/pdf', name: 'old.pdf' } }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'saw old pdf' }] },
+      { role: 'user', content: [{ type: 'text', text: 'inspect shots then read file' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 't1', name: 'read_image', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 't1', content: [{ type: 'image', attachment: { attachmentId: 'img-1', mediaType: 'image/png', name: 's1.png' } }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 't2', name: 'read_image', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 't2', content: [{ type: 'image', attachment: { attachmentId: 'img-2', mediaType: 'image/png', name: 's2.png' } }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 't3', name: 'read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 't3', content: [{ type: 'text', text: 'plain text' }] },
+    ],
+  })) {}
+  assert.deepEqual(uploaded, ['img-2'], 'preserves only the latest in-turn tool image when current turn has no user/fresh attachments')
+  assert.ok(promptsAtt[0].includes('User: [1 file omitted: C:/files/old.pdf]'), 'pure file block in history keeps omitted fileHostPath')
+  assert.ok(promptsAtt[0].includes('[1 image omitted: C:/cache/s1.png]'), 'earlier omitted tool image preserves imageHostPath')
+  assert.ok(promptsAtt[0].includes('Tool result from read_image (t2):\n[1 image]'), 'selected tool image is not marked omitted')
+
+  // Pure file block in current turn emits [1 file] anchor.
+  for await (const _ of attAdapter.generate({
+    provider: 'gemini-web',
+    model: 'gemini-auto',
+    messages: [{ role: 'user', content: [{ type: 'file', attachment: { attachmentId: 'f-cur', mediaType: 'application/pdf', name: 'cur.pdf' } }] }],
+  })) {}
+  assert.ok(promptsAtt[1].includes('<current_turn>\n[1 file]\n</current_turn>'), 'pure file user turn emits [1 file] anchor')
+
+  // 4. Chinese text directly preceding @path matches while email does not.
+  const refs = extractReferencedFiles('请看@report.pdf，不要发给 user@example.pdf', 'C:/work')
+  assert.equal(refs.length, 1)
+  assert.equal(refs[0].name, 'report.pdf')
+
+  // 5. Post-run MALFORMED_RESPONSE restores queued pendingAttachments.
+  const malAdapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }),
+      warm() {}, invalidate() {}, discardCar() {}, updateCookies() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      uploadImage: async () => '/contrib/u1',
+      streamTurn: async () => ({ text: '{"tool_calls":[{"name":"read","arguments":{', steps: [], conv: '', resp: '', media: [] }),
+    },
+  })
+  const malMsgs = [{ role: 'user', content: [{ type: 'text', text: 'run' }] }]
+  const malKey = malAdapter.threadKey(malMsgs, 's-mal')
+  malAdapter.pendingAttachments.set(malKey, [{ path: 'a.pdf', mediaType: 'application/pdf', data: new Uint8Array([1]), name: 'a.pdf' }])
+  await assert.rejects(
+    async () => {
+      for await (const _ of malAdapter.generate({
+        provider: 'gemini-web',
+        model: 'gemini-auto',
+        sessionId: 's-mal',
+        tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
+        messages: malMsgs,
+      })) {}
+    },
+    (err) => err.code === CODES.MALFORMED,
+  )
+  assert.equal(malAdapter.pendingAttachments.get(malKey)?.length, 1, 'MALFORMED_RESPONSE restores queued pendingAttachments')
 })
 
 console.log(`\n${checks} checks passed`)

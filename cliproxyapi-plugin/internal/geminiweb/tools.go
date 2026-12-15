@@ -14,7 +14,9 @@ const (
 
 	ThreadedToolsReminder = `Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings) and the client will execute it and return the result; otherwise reply in prose.`
 
-	HostEnvironmentNote = `This session runs through a local client bridge on the user's machine. Any tools declared in <available_tools> are executed by that client—not your built-in runtime—so they are intentionally absent from your native tool list. When you reply with ONLY a {"tool_calls":[...]} JSON object, the client intercepts it, runs those calls locally under session permissions, and returns the real results; use them directly for local files, shell commands, and host actions. The user cannot see Gemini's web UI or Canvas, so do not refer to them. Attachments and deliverables pass through the client.`
+	HostEnvironmentNote = `This session runs through a local client bridge on the user's machine. The user cannot see Gemini's web UI or Canvas, so do not refer to them. Attachments and deliverables pass through the client.`
+
+	HostToolBridgeNote = `Any tools declared in <available_tools> are executed by that client—not your built-in runtime—so they are intentionally absent from your native tool list. When you reply with ONLY a {"tool_calls":[...]} JSON object, the client intercepts it, runs those calls locally under session permissions, and returns the real results; use them directly for local files, shell commands, and host actions.`
 
 	MarkdownLinkNote = `In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., [file](<C:/Users/name/.dir/file>)) so backslashes before punctuation like \. are not stripped.`
 

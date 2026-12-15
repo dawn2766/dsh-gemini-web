@@ -219,21 +219,32 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		rollingDoneIdx   int
 		rollingSummary   string
 		lastCannedErr    error
+		lastUncooledSess *SessionSnapshot
 	)
 
-	switchCar := func(carID string, ttl time.Duration) {
-		if carID != "" {
-			avoidCarIDs[carID] = struct{}{}
+	switchCar := func(sess *SessionSnapshot, ttl time.Duration) {
+		if sess == nil {
+			return
+		}
+		if sess.CarID != "" {
+			avoidCarIDs[sess.CarID] = struct{}{}
 		}
 		uploadedCarID = ""
-		a.Sessions.DropCarIf(carID, ttl)
+		if a.Sessions.DropCarIf(sess.CarID, sess.SessionEpoch, ttl) && ttl == 0 {
+			lastUncooledSess = sess
+		} else if ttl > 0 {
+			lastUncooledSess = nil
+		}
 	}
-	cleanupBadCar := func(carID string, err error) {
+	cleanupBadCar := func(sess *SessionSnapshot, err error) {
+		if sess == nil {
+			return
+		}
 		if gwErr, ok := AsError(err); ok {
 			if gwErr.Code == CodeAuth {
-				a.Sessions.InvalidateIf(carID, true)
+				a.Sessions.InvalidateIf(sess.CarID, true)
 			} else if ttl := CarCooldownForErr(gwErr); ttl > 0 {
-				a.Sessions.DropCarIf(carID, ttl)
+				a.Sessions.DropCarIf(sess.CarID, sess.SessionEpoch, ttl)
 			}
 		}
 	}
@@ -241,11 +252,16 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 	for {
 		sess, err := a.Sessions.GetAvoiding(ctx, avoidCarIDs)
 		if err != nil {
+			if lastUncooledSess != nil && ctx.Err() == nil {
+				a.Sessions.RestoreSession(lastUncooledSess)
+				lastUncooledSess = nil
+			}
 			if lastCannedErr != nil && ctx.Err() == nil {
 				return nil, lastCannedErr
 			}
 			return nil, err
 		}
+		lastUncooledSess = nil
 		lastCannedErr = nil
 
 		var activeThread *threadEntry
@@ -254,7 +270,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 
 		var promptText string
-		var replayEntries []string
+		var historyEntries, currentEntries []string
 		var rawAtts []RawAttachment
 		conv, respID := "", ""
 		if activeThread != nil {
@@ -264,18 +280,25 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			promptText = formatThreadedPrompt(freshText, len(tools) > 0)
 			rawAtts = atts
 		} else {
-			promptText, replayEntries, rawAtts = formatFullReplayEntries(head, nonSys)
+			promptText, historyEntries, currentEntries, rawAtts = formatFullReplayEntries(head, nonSys)
 		}
 
 		maskedHead := head
-		maskedEntries := replayEntries
+		maskedHistory := historyEntries
+		maskedCurrent := currentEntries
 		if len(flaggedWords) > 0 {
 			promptText = MaskWords(promptText, flaggedWords)
 			maskedHead = MaskWords(maskedHead, flaggedWords)
-			if len(replayEntries) > 0 {
-				maskedEntries = make([]string, len(replayEntries))
-				for i, entry := range replayEntries {
-					maskedEntries[i] = MaskWords(entry, flaggedWords)
+			if len(historyEntries) > 0 {
+				maskedHistory = make([]string, len(historyEntries))
+				for i, entry := range historyEntries {
+					maskedHistory[i] = MaskWords(entry, flaggedWords)
+				}
+			}
+			if len(currentEntries) > 0 {
+				maskedCurrent = make([]string, len(currentEntries))
+				for i, entry := range currentEntries {
+					maskedCurrent[i] = MaskWords(entry, flaggedWords)
 				}
 			}
 		}
@@ -289,6 +312,9 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 		var prefixChunks []string
 		var tail string
+		var preserveCurrent bool
+		var currentSection string
+		var historyTail string
 		if !fitsSingleTurn(promptText) {
 			if activeThread != nil {
 				return nil, &Error{
@@ -319,7 +345,26 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				}
 			}
 			var prefix string
-			prefix, tail = splitReplayEntriesTail(maskedEntries, tailMaxBytes, tailMaxEscaped)
+			if len(maskedHistory) > 0 && len(maskedCurrent) > 0 {
+				candidateCurrent := wrapTag("current_turn", strings.Join(maskedCurrent, "\n\n"))
+				if len(candidateCurrent) <= tailMaxBytes && doubleEscapedBytes(candidateCurrent) <= tailMaxEscaped {
+					preserveCurrent = true
+					currentSection = candidateCurrent
+					histMaxBytes := tailMaxBytes - len(currentSection) - 64
+					histMaxEscaped := tailMaxEscaped - doubleEscapedBytes(currentSection) - 128
+					if histMaxBytes > 0 && histMaxEscaped > 0 {
+						prefix, historyTail = splitReplayEntriesTail(maskedHistory, histMaxBytes, histMaxEscaped)
+					} else {
+						prefix = strings.Join(maskedHistory, "\n\n")
+					}
+				}
+			}
+			if !preserveCurrent {
+				allMasked := make([]string, 0, len(maskedHistory)+len(maskedCurrent))
+				allMasked = append(allMasked, maskedHistory...)
+				allMasked = append(allMasked, maskedCurrent...)
+				prefix, tail = splitReplayEntriesTail(allMasked, tailMaxBytes, tailMaxEscaped)
+			}
 			if prefix != "" {
 				prefixChunks = splitReplayChunks(prefix, ReplayChunkBytes, ReplayChunkEscapedBytes)
 			}
@@ -402,7 +447,14 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					}
 					finalParts = append(finalParts, wrapTag("earlier_conversation_summary", summaryBody))
 				}
-				if tail != "" {
+				if preserveCurrent {
+					if historyTail != "" {
+						finalParts = append(finalParts, wrapTag("conversation_history", historyTail))
+					}
+					if currentSection != "" {
+						finalParts = append(finalParts, currentSection)
+					}
+				} else if tail != "" {
 					finalParts = append(finalParts, wrapTag("recent_conversation", tail))
 				}
 				promptText = strings.Join(finalParts, "\n\n")
@@ -441,24 +493,24 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					}
 					if ok && gwErr.Code == CodeRateLimit && carSwitches < MaxCarSwitches {
 						carSwitches++
-						switchCar(sess.CarID, CarCooldownForErr(gwErr))
+						switchCar(sess, CarCooldownForErr(gwErr))
 						forceReplay = true
 						continue
 					}
 					if ok && (gwErr.Code == CodeQuota || gwErr.UpstreamCode == UpstreamCodeAccountUnavailable) && fastCarSwitches < MaxFastCarSwitches {
 						fastCarSwitches++
-						switchCar(sess.CarID, CarCooldownForErr(gwErr))
+						switchCar(sess, CarCooldownForErr(gwErr))
 						forceReplay = true
 						continue
 					}
 					if ok && (gwErr.Code == CodeTimeout || (gwErr.Code == CodeServer && gwErr.Retryable)) && platformSwitches < 1 && carSwitches < MaxCarSwitches {
 						platformSwitches++
 						carSwitches++
-						switchCar(sess.CarID, CarCooldownForErr(gwErr))
+						switchCar(sess, CarCooldownForErr(gwErr))
 						forceReplay = true
 						continue
 					}
-					cleanupBadCar(sess.CarID, uploadErr)
+					cleanupBadCar(sess, uploadErr)
 					return nil, uploadErr
 				}
 				uploadedCache = uploaded
@@ -536,7 +588,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		}
 		if err != nil {
 			if emittedText != "" {
-				cleanupBadCar(sess.CarID, err)
+				cleanupBadCar(sess, err)
 				return nil, err
 			}
 			gwErr, ok := AsError(err)
@@ -578,32 +630,32 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 					forceReplay = true
 					continue
 				}
-				cleanupBadCar(sess.CarID, err)
+				cleanupBadCar(sess, err)
 				return nil, err
 			case CodeQuota:
 				if fastCarSwitches < MaxFastCarSwitches {
 					fastCarSwitches++
-					switchCar(sess.CarID, CarCooldownForErr(gwErr))
+					switchCar(sess, CarCooldownForErr(gwErr))
 					forceReplay = true
 					continue
 				}
-				cleanupBadCar(sess.CarID, err)
+				cleanupBadCar(sess, err)
 				return nil, err
 			case CodeRateLimit:
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
-					switchCar(sess.CarID, CarCooldownForErr(gwErr))
+					switchCar(sess, CarCooldownForErr(gwErr))
 					forceReplay = true
 					continue
 				}
-				cleanupBadCar(sess.CarID, err)
+				cleanupBadCar(sess, err)
 				return nil, err
 			case CodeTimeout:
 				// TIMEOUT already spent 45-120s; switch cars at most once without writing global cooldown.
 				if platformSwitches < 1 && carSwitches < MaxCarSwitches {
 					platformSwitches++
 					carSwitches++
-					switchCar(sess.CarID, 0)
+					switchCar(sess, 0)
 					forceReplay = true
 					continue
 				}
@@ -619,11 +671,11 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if gwErr.UpstreamCode == UpstreamCodeAccountUnavailable {
 					if fastCarSwitches < MaxFastCarSwitches {
 						fastCarSwitches++
-						switchCar(sess.CarID, CarCooldownForErr(gwErr))
+						switchCar(sess, CarCooldownForErr(gwErr))
 						forceReplay = true
 						continue
 					}
-					cleanupBadCar(sess.CarID, err)
+					cleanupBadCar(sess, err)
 					return nil, err
 				}
 				if gwErr.Retryable {
@@ -633,12 +685,12 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 							platformSwitches++
 						}
 						carSwitches++
-						switchCar(sess.CarID, CarCooldownForErr(gwErr))
+						switchCar(sess, CarCooldownForErr(gwErr))
 						forceReplay = true
 						continue
 					}
 				}
-				cleanupBadCar(sess.CarID, err)
+				cleanupBadCar(sess, err)
 				return nil, err
 			case CodeTransport:
 				if !transRetried {
@@ -661,7 +713,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				}
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
-					switchCar(sess.CarID, CarCooldownForErr(gwErr))
+					switchCar(sess, CarCooldownForErr(gwErr))
 					forceReplay = true
 					continue
 				}
@@ -669,7 +721,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			case CodeUnknown:
 				if gwErr.UpstreamCode != 0 && !unknownSwitched {
 					unknownSwitched = true
-					switchCar(sess.CarID, CarCooldownForErr(gwErr))
+					switchCar(sess, CarCooldownForErr(gwErr))
 					forceReplay = true
 					continue
 				}
@@ -730,7 +782,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				cleanupBadCar(sess.CarID, rerr)
+				cleanupBadCar(sess, rerr)
 				return nil, rerr
 			}
 			if retryRes == nil {
@@ -753,7 +805,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 			}
 			if carSwitches < MaxCarSwitches {
 				carSwitches++
-				switchCar(sess.CarID, 0)
+				switchCar(sess, 0)
 				forceReplay = true
 				continue
 			}
@@ -810,7 +862,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				if carSwitches < MaxCarSwitches {
 					carSwitches++
 					lastCannedErr = cannedErr()
-					switchCar(sess.CarID, 0)
+					switchCar(sess, 0)
 					forceReplay = true
 					continue
 				}
@@ -983,7 +1035,22 @@ func extractTextAndAttachmentCount(content any) (string, int) {
 					texts = append(texts, s)
 				}
 			case "image_url", "input_image":
-				if isBase64DataURL(extractImageURL(m)) {
+				rawURL := extractImageURL(m)
+				if isBase64DataURL(rawURL) {
+					attCount++
+				} else if trimmed := strings.TrimSpace(rawURL); isHTTPURL(trimmed) {
+					texts = append(texts, "[image url: "+trimmed+"]")
+				}
+			case "file", "input_file":
+				filename, fileData := extractFileFields(m)
+				if hasBase64Payload(fileData) {
+					attCount++
+				} else if filename != "" {
+					texts = append(texts, "[file: "+filename+"]")
+				}
+			case "input_audio":
+				dataStr, _ := extractAudioFields(m)
+				if hasBase64Payload(dataStr) {
 					attCount++
 				}
 			}
@@ -1101,7 +1168,11 @@ func buildHead(tools []ToolDef, sysPrompt string, isAuxiliary bool) string {
 		sysParts = append(sysParts, trimmed)
 	}
 	if !isAuxiliary {
-		sysParts = append(sysParts, HostEnvironmentNote, MarkdownLinkNote)
+		sysParts = append(sysParts, HostEnvironmentNote)
+		if len(tools) > 0 {
+			sysParts = append(sysParts, HostToolBridgeNote)
+		}
+		sysParts = append(sysParts, MarkdownLinkNote)
 	}
 	var parts []string
 	if len(sysParts) > 0 {
@@ -1134,7 +1205,20 @@ func extractMessageContent(content any) (string, []RawAttachment) {
 					texts = append(texts, s)
 				}
 			case "image_url", "input_image":
-				if att, ok := decodeDataURL(extractImageURL(m), idx); ok {
+				rawURL := extractImageURL(m)
+				if att, ok := decodeDataURL(rawURL, idx); ok {
+					atts = append(atts, att)
+				} else if trimmed := strings.TrimSpace(rawURL); isHTTPURL(trimmed) {
+					texts = append(texts, "[image url: "+trimmed+"]")
+				}
+			case "file", "input_file":
+				if att, ok := decodeFilePart(m, idx); ok {
+					atts = append(atts, att)
+				} else if filename, _ := extractFileFields(m); filename != "" {
+					texts = append(texts, "[file: "+filename+"]")
+				}
+			case "input_audio":
+				if att, ok := decodeAudioPart(m, idx); ok {
 					atts = append(atts, att)
 				}
 			}
@@ -1171,6 +1255,219 @@ func isBase64DataURL(raw string) bool {
 	return strings.Contains(raw[5:comma], ";base64") && len(strings.TrimSpace(raw[comma+1:])) > 0
 }
 
+func hasBase64Payload(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "data:") {
+		return isBase64DataURL(trimmed)
+	}
+	return true
+}
+
+func extractFileFields(m map[string]any) (filename, fileData string) {
+	var nested map[string]any
+	if f, ok := m["file"].(map[string]any); ok {
+		nested = f
+	}
+	pick := func(keys ...string) string {
+		for _, src := range []map[string]any{nested, m} {
+			if src == nil {
+				continue
+			}
+			for _, k := range keys {
+				if s, ok := src[k].(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+		return ""
+	}
+	return pick("filename", "name"), pick("file_data", "data")
+}
+
+func extractAudioFields(m map[string]any) (dataStr, format string) {
+	var nested map[string]any
+	if a, ok := m["input_audio"].(map[string]any); ok {
+		nested = a
+	}
+	pick := func(key string) string {
+		for _, src := range []map[string]any{nested, m} {
+			if src == nil {
+				continue
+			}
+			if s, ok := src[key].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+		return ""
+	}
+	return pick("data"), pick("format")
+}
+
+func mimeForFilename(name string) string {
+	dot := strings.LastIndexByte(name, '.')
+	if dot < 0 || dot+1 >= len(name) {
+		return "application/octet-stream"
+	}
+	switch strings.ToLower(name[dot+1:]) {
+	case "pdf":
+		return "application/pdf"
+	case "png":
+		return "image/png"
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "webp":
+		return "image/webp"
+	case "gif":
+		return "image/gif"
+	case "mp3":
+		return "audio/mpeg"
+	case "wav":
+		return "audio/wav"
+	case "ogg":
+		return "audio/ogg"
+	case "m4a":
+		return "audio/mp4"
+	case "flac":
+		return "audio/flac"
+	case "mp4":
+		return "video/mp4"
+	case "webm":
+		return "video/webm"
+	case "mov":
+		return "video/quicktime"
+	case "txt":
+		return "text/plain"
+	case "md":
+		return "text/markdown"
+	case "csv":
+		return "text/csv"
+	case "json":
+		return "application/json"
+	case "xml":
+		return "application/xml"
+	case "html", "htm":
+		return "text/html"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func decodeRawBase64(payload string) ([]byte, bool) {
+	clean := strings.NewReplacer("\r", "", "\n", "", " ", "", "\t", "").Replace(payload)
+	data, err := base64.StdEncoding.DecodeString(clean)
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	return data, true
+}
+
+func decodeFilePart(m map[string]any, idx int) (RawAttachment, bool) {
+	filename, fileData := extractFileFields(m)
+	if fileData == "" {
+		return RawAttachment{}, false
+	}
+	if strings.HasPrefix(fileData, "data:") {
+		att, ok := decodeDataURL(fileData, idx)
+		if !ok {
+			return RawAttachment{}, false
+		}
+		if filename != "" {
+			att.Filename = filename
+			if att.MediaType == "" || att.MediaType == "application/octet-stream" {
+				att.MediaType = mimeForFilename(filename)
+			}
+		}
+		return att, true
+	}
+	data, ok := decodeRawBase64(fileData)
+	if !ok {
+		return RawAttachment{}, false
+	}
+	if filename == "" {
+		filename = fmt.Sprintf("file-%d.bin", idx+1)
+	}
+	return RawAttachment{
+		Data:      data,
+		MediaType: mimeForFilename(filename),
+		Filename:  filename,
+	}, true
+}
+
+func decodeAudioPart(m map[string]any, idx int) (RawAttachment, bool) {
+	dataStr, format := extractAudioFields(m)
+	if dataStr == "" {
+		return RawAttachment{}, false
+	}
+	if strings.HasPrefix(dataStr, "data:") {
+		return decodeDataURL(dataStr, idx)
+	}
+	data, ok := decodeRawBase64(dataStr)
+	if !ok {
+		return RawAttachment{}, false
+	}
+	ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(format), "."))
+	if ext == "" {
+		ext = "wav"
+	}
+	mediaType := "audio/" + ext
+	switch ext {
+	case "mp3":
+		mediaType = "audio/mpeg"
+	case "m4a":
+		mediaType = "audio/mp4"
+	}
+	return RawAttachment{
+		Data:      data,
+		MediaType: mediaType,
+		Filename:  fmt.Sprintf("audio-%d.%s", idx+1, ext),
+	}, true
+}
+
+func attachmentTags(atts []RawAttachment, omitted bool) string {
+	if len(atts) == 0 {
+		return ""
+	}
+	imgCount := 0
+	var fileNames []string
+	for _, a := range atts {
+		if strings.HasPrefix(strings.ToLower(a.MediaType), "image/") {
+			imgCount++
+		} else {
+			name := a.Filename
+			if name == "" {
+				name = "attachment"
+			}
+			fileNames = append(fileNames, name)
+		}
+	}
+	var parts []string
+	if imgCount > 0 {
+		if omitted {
+			if imgCount == 1 {
+				parts = append(parts, "[1 image omitted]")
+			} else {
+				parts = append(parts, fmt.Sprintf("[%d images omitted]", imgCount))
+			}
+		} else {
+			parts = append(parts, imageCountTag(imgCount))
+		}
+	}
+	if len(fileNames) > 0 {
+		noun := "files"
+		if len(fileNames) == 1 {
+			noun = "file"
+		}
+		if omitted {
+			parts = append(parts, fmt.Sprintf("[%d %s omitted: %s]", len(fileNames), noun, strings.Join(fileNames, ", ")))
+		} else {
+			parts = append(parts, fmt.Sprintf("[%d %s: %s]", len(fileNames), noun, strings.Join(fileNames, ", ")))
+		}
+	}
+	return strings.Join(parts, " ")
+}
 func decodeDataURL(raw string, idx int) (RawAttachment, bool) {
 	if !strings.HasPrefix(raw, "data:") {
 		return RawAttachment{}, false
@@ -1209,6 +1506,10 @@ func decodeDataURL(raw string, idx int) (RawAttachment, bool) {
 
 func formatMessageLine(m ChatMessage, toolNames map[string]string) (string, []RawAttachment) {
 	text, atts := extractMessageContent(m.Content)
+	return formatMessageLineWithContent(m, text, atts, toolNames, false), atts
+}
+
+func formatMessageLineWithContent(m ChatMessage, text string, atts []RawAttachment, toolNames map[string]string, omitted bool) string {
 	role := strings.ToLower(strings.TrimSpace(m.Role))
 	switch role {
 	case "assistant":
@@ -1223,7 +1524,7 @@ func formatMessageLine(m ChatMessage, toolNames map[string]string) (string, []Ra
 			}
 			parts = append(parts, fmt.Sprintf("Assistant called %s%s(%s)", tc.Function.Name, id, tc.Function.Arguments))
 		}
-		return strings.Join(parts, "\n"), nil
+		return strings.Join(parts, "\n")
 	case "tool":
 		callName := m.Name
 		if callName == "" && m.ToolCallID != "" && toolNames != nil {
@@ -1237,7 +1538,7 @@ func formatMessageLine(m ChatMessage, toolNames map[string]string) (string, []Ra
 		} else if m.ToolCallID != "" {
 			label += " from " + m.ToolCallID
 		}
-		pic := imageCountTag(len(atts))
+		pic := attachmentTags(atts, omitted)
 		body := text
 		switch {
 		case body == "" && pic == "":
@@ -1247,16 +1548,16 @@ func formatMessageLine(m ChatMessage, toolNames map[string]string) (string, []Ra
 		case pic != "":
 			body = body + "\n" + pic
 		}
-		return label + ":\n" + body, atts
+		return label + ":\n" + body
 	default:
-		pic := imageCountTag(len(atts))
+		pic := attachmentTags(atts, omitted)
 		if strings.TrimSpace(text) == "" && pic != "" {
-			return "User: " + pic, atts
+			return "User: " + pic
 		}
 		if pic != "" {
-			return "User: " + text + " " + pic, atts
+			return "User: " + text + " " + pic
 		}
-		return "User: " + text, atts
+		return "User: " + text
 	}
 }
 
@@ -1498,7 +1799,7 @@ func extractFreshEntries(fresh []ChatMessage, toolNames map[string]string, hasHi
 		msgAtts[i] = a
 		if strings.TrimSpace(text) != "" {
 			userTexts = append(userTexts, text)
-		} else if pic := imageCountTag(len(a)); pic != "" {
+		} else if pic := attachmentTags(a, false); pic != "" {
 			userTexts = append(userTexts, pic)
 		}
 	}
@@ -1514,9 +1815,9 @@ func extractFreshEntries(fresh []ChatMessage, toolNames map[string]string, hasHi
 	return entries, msgAtts
 }
 
-func formatFullReplayEntries(head string, msgs []ChatMessage) (string, []string, []RawAttachment) {
+func formatFullReplayEntries(head string, msgs []ChatMessage) (string, []string, []string, []RawAttachment) {
 	if len(msgs) == 0 {
-		return head, nil, nil
+		return head, nil, nil, nil
 	}
 	toolNames := toolNamesOf(msgs)
 	freshStart := freshStartIndex(msgs)
@@ -1527,19 +1828,24 @@ func formatFullReplayEntries(head string, msgs []ChatMessage) (string, []string,
 			break
 		}
 	}
-	historyEntries := make([]string, 0, freshStart)
+	msgTexts := make([]string, len(msgs))
 	msgAtts := make([][]RawAttachment, len(msgs))
+	hasHistory := false
 	for i := 0; i < freshStart; i++ {
 		if isIgnoredHistoryMessage(msgs[i]) {
 			continue
 		}
-		line, a := formatMessageLine(msgs[i], toolNames)
-		msgAtts[i] = a
-		if line != "" {
-			historyEntries = append(historyEntries, line)
+		text, a := extractMessageContent(msgs[i].Content)
+		msgTexts[i] = text
+		role := strings.ToLower(strings.TrimSpace(msgs[i].Role))
+		if role != "assistant" {
+			msgAtts[i] = a
+			hasHistory = true
+		} else if strings.TrimSpace(text) != "" || len(msgs[i].ToolCalls) > 0 {
+			hasHistory = true
 		}
 	}
-	currentEntries, freshAtts := extractFreshEntries(msgs[freshStart:], toolNames, len(historyEntries) > 0)
+	currentEntries, freshAtts := extractFreshEntries(msgs[freshStart:], toolNames, hasHistory)
 	copy(msgAtts[freshStart:], freshAtts)
 	hasAttFromLastUser := false
 	if lastUserIdx >= 0 {
@@ -1547,7 +1853,8 @@ func formatFullReplayEntries(head string, msgs []ChatMessage) (string, []string,
 			if len(msgAtts[i]) == 0 {
 				continue
 			}
-			if i >= freshStart || strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "user" {
+			role := strings.ToLower(strings.TrimSpace(msgs[i].Role))
+			if i >= freshStart || role == "user" {
 				hasAttFromLastUser = true
 				break
 			}
@@ -1555,9 +1862,16 @@ func formatFullReplayEntries(head string, msgs []ChatMessage) (string, []string,
 	}
 	priorAttIdx := -1
 	if !hasAttFromLastUser && lastUserIdx >= 0 {
+		// First preserve the latest tool attachment from the current turn.
+		for i := freshStart - 1; i > lastUserIdx; i-- {
+			if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "tool" && len(msgAtts[i]) > 0 {
+				priorAttIdx = i
+				break
+			}
+		}
 		prevUserIdx := -1
 		scanned := 0
-		for i := lastUserIdx - 1; i >= 0 && scanned < MaxReplayImageLookbackTurns; i-- {
+		for i := lastUserIdx - 1; priorAttIdx < 0 && i >= 0 && scanned < MaxReplayImageLookbackTurns; i-- {
 			if !isDirectUserMessage(msgs[i]) {
 				continue
 			}
@@ -1580,19 +1894,25 @@ func formatFullReplayEntries(head string, msgs []ChatMessage) (string, []string,
 		}
 	}
 	var atts []RawAttachment
+	selectedIndices := make(map[int]bool)
 	for i, a := range msgAtts {
 		if len(a) == 0 {
 			continue
 		}
-		if i >= freshStart || i == priorAttIdx {
+		role := strings.ToLower(strings.TrimSpace(msgs[i].Role))
+		if i >= freshStart || i == priorAttIdx || (lastUserIdx >= 0 && i >= lastUserIdx && role == "user") {
+			selectedIndices[i] = true
 			atts = append(atts, a...)
+		}
+	}
+	historyEntries := make([]string, 0, freshStart)
+	for i := 0; i < freshStart; i++ {
+		if isIgnoredHistoryMessage(msgs[i]) {
 			continue
 		}
-		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) != "user" {
-			continue
-		}
-		if lastUserIdx >= 0 && i >= lastUserIdx {
-			atts = append(atts, a...)
+		line := formatMessageLineWithContent(msgs[i], msgTexts[i], msgAtts[i], toolNames, !selectedIndices[i])
+		if line != "" {
+			historyEntries = append(historyEntries, line)
 		}
 	}
 	var sections []string
@@ -1602,17 +1922,14 @@ func formatFullReplayEntries(head string, msgs []ChatMessage) (string, []string,
 	if len(currentEntries) > 0 {
 		sections = append(sections, wrapTag("current_turn", strings.Join(currentEntries, "\n\n")))
 	}
-	allEntries := make([]string, 0, len(historyEntries)+len(currentEntries))
-	allEntries = append(allEntries, historyEntries...)
-	allEntries = append(allEntries, currentEntries...)
 	body := strings.Join(sections, "\n\n")
 	switch {
 	case head == "":
-		return body, allEntries, atts
+		return body, historyEntries, currentEntries, atts
 	case body == "":
-		return head, allEntries, atts
+		return head, historyEntries, currentEntries, atts
 	default:
-		return head + "\n\n" + body, allEntries, atts
+		return head + "\n\n" + body, historyEntries, currentEntries, atts
 	}
 }
 
