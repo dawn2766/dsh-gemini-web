@@ -544,10 +544,17 @@ function imageCountOf(message) {
     : 0
 }
 
-/** How many file attachment blocks a message carries. */
+/** Whether a file block is an uploadable media/PDF/image attachment (excludes plain text/code files). */
+function isUploadableFileBlock(block) {
+  if (block?.type !== 'file') return false
+  const refType = typeof block.attachment?.mediaType === 'string' ? block.attachment.mediaType : undefined
+  return mediaTypeForFilename(block.attachment?.name) !== undefined || isAttachableMediaType(refType) || refType?.startsWith('image/')
+}
+
+/** How many uploadable file attachment blocks a message carries. */
 function fileCountOf(message) {
   return Array.isArray(message?.content)
-    ? message.content.filter((block) => block?.type === 'file').length
+    ? message.content.filter(isUploadableFileBlock).length
     : 0
 }
 
@@ -668,7 +675,7 @@ function fileCountTag(count) {
 }
 
 /** Format image/file attachment markers, labeling omitted historical attachments with host paths or filenames. */
-function attachmentMarkerOf(message, { omitted = false, imageHostPath, fileHostPath } = {}) {
+function attachmentMarkerOf(message, { omitted = false, imageHostPath, fileHostPath, existingText = '' } = {}) {
   const images = imageCountOf(message)
   const files = fileCountOf(message)
   if (images === 0 && files === 0) return ''
@@ -676,12 +683,12 @@ function attachmentMarkerOf(message, { omitted = false, imageHostPath, fileHostP
   const collectHints = (kind, hostPathFn) => {
     const hints = []
     for (const block of Array.isArray(message?.content) ? message.content : []) {
-      if (block?.type !== kind || (kind === 'image' && block.offloaded === true)) continue
+      if (kind === 'image' ? (block?.type !== 'image' || block.offloaded === true) : !isUploadableFileBlock(block)) continue
       const hostPath = typeof hostPathFn === 'function' ? hostPathFn(block.attachment) : undefined
       const label = typeof hostPath === 'string' && hostPath.length > 0
         ? hostPath
         : (typeof block.attachment?.name === 'string' && block.attachment.name.length > 0 ? block.attachment.name : undefined)
-      if (label !== undefined) hints.push(label)
+      if (label !== undefined && (existingText === '' || !existingText.includes(label))) hints.push(label)
     }
     return hints
   }
@@ -745,7 +752,7 @@ function toolNamesOf(messages) {
 /** Format one tool result/error block identically for history replay and current turns. */
 function formatToolResultBlock(result, toolNames = new Map(), markerOpts = undefined) {
   const text = textOf(result)
-  const marker = attachmentMarkerOf(result, markerOpts)
+  const marker = attachmentMarkerOf(result, markerOpts === undefined ? { existingText: text } : { ...markerOpts, existingText: text })
   const body = text === '' && marker === ''
     ? '(empty)'
     : (text === '' ? marker : (marker === '' ? text : text + '\n' + marker))
@@ -914,7 +921,7 @@ function estimateContextTokens(head, messages) {
 /** One replayed message as one line of transcript. */
 function transcriptLine(message, markerOpts = undefined) {
   const text = textOf(message)
-  const marker = attachmentMarkerOf(message, markerOpts)
+  const marker = attachmentMarkerOf(message, markerOpts === undefined ? { existingText: text } : { ...markerOpts, existingText: text })
   const body = marker === '' ? text : (text === '' ? marker : text + ' ' + marker)
   return (message.role === 'assistant' ? 'Assistant' : 'User') + ': ' + body
 }
@@ -1801,12 +1808,7 @@ function messageHasAttachments(message, { readFile, cwd }) {
   if (!Array.isArray(message?.content)) return false
   for (const block of message.content) {
     if (block?.type === 'image' && block.offloaded !== true) return true
-    if (block?.type === 'file' && typeof readFile === 'function') {
-      const refType = typeof block.attachment?.mediaType === 'string' ? block.attachment.mediaType : undefined
-      if (mediaTypeForFilename(block.attachment?.name) !== undefined || isAttachableMediaType(refType) || refType?.startsWith('image/')) {
-        return true
-      }
-    }
+    if (typeof readFile === 'function' && isUploadableFileBlock(block)) return true
     if (isUserDialogue && block?.type === 'text' && typeof block.text === 'string' && extractReferencedFiles(block.text, cwd).length > 0) return true
   }
   return false
@@ -1891,7 +1893,7 @@ async function attachmentsOf(messages, threaded, { readImage, readFile, readLoca
           seenIds.add(id)
         }
         items.push({ kind: 'image', attachment: block.attachment })
-      } else if (block?.type === 'file' && typeof readFile === 'function') {
+      } else if (typeof readFile === 'function' && isUploadableFileBlock(block)) {
         const id = block.attachment?.attachmentId
         if (typeof id === 'string' && id.length > 0) {
           if (seenIds.has(id)) continue
@@ -2848,9 +2850,9 @@ export class GeminiWebAdapter {
           this.options.log?.(`retrying malformed tool_calls envelope once (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
           continueThreaded(
             turn,
-            turn.text.includes(INVALID_URL_TOKEN) || turn.text.includes('/search?q=')
+            wrapTag('current_turn', turn.text.includes(INVALID_URL_TOKEN) || turn.text.includes('/search?q=')
               ? INVALID_URL_RETRY_PROMPT
-              : MALFORMED_ENVELOPE_RETRY_PROMPT,
+              : MALFORMED_ENVELOPE_RETRY_PROMPT),
           )
           continue
         }
@@ -2869,7 +2871,7 @@ export class GeminiWebAdapter {
             ? INVALID_URL_TOKEN
             : '/search?q='
           this.options.log?.(`retrying tool_calls corrupted by upstream ${reason} once (${corruptedNames.join(', ')})`)
-          continueThreaded(turn, INVALID_URL_RETRY_PROMPT)
+          continueThreaded(turn, wrapTag('current_turn', INVALID_URL_RETRY_PROMPT))
           continue
         }
         const missingArgsSummary = roundStreamedText.length === 0
@@ -2884,7 +2886,7 @@ export class GeminiWebAdapter {
         if (missingArgsSummary !== '') {
           missingArgsRetried = true
           this.options.log?.(`retrying tool_calls with missing required args once (${missingArgsSummary})`)
-          continueThreaded(turn, missingArgsRetryPrompt(missingArgsSummary))
+          continueThreaded(turn, wrapTag('current_turn', missingArgsRetryPrompt(missingArgsSummary)))
           continue
         }
         if (internalTools.length === 0 || turnCalls === undefined) {

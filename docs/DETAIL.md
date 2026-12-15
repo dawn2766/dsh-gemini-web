@@ -344,10 +344,12 @@ Reads and uploads run at most four at a time. An upload that is refused with
 `401`/`403` classifies as `AUTH`, so it takes part in the same session heal as the
 turn itself instead of failing the turn outright.
 
-Binary images and files travel as uploaded attachments, paired with compact count
-markers (`[N image(s)]`, `[N file(s)]`). When older attachments fall outside the
-replay lookback window, the transcript marks them omitted alongside their host
-path or filename (`[N image(s) omitted: ...]`, `[N file(s) omitted: ...]`).
+Binary images and uploadable media/PDF files travel as uploaded attachments,
+paired with compact count markers (`[N image(s)]`, `[N file(s)]`). When older
+attachments fall outside the replay lookback window, the transcript marks them
+omitted alongside their host path or filename unless that path is already present
+in the message text (plain text/code files stay as path references and are never
+binary-uploaded or marked omitted).
 
 Reading is `attachments.readImage(ref)`, which answers `{ ref, data }` — the media
 type lives on the nested `ref`. Reading it off the top level yields `undefined`, the

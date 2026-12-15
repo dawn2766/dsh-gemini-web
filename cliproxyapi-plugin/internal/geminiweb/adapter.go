@@ -771,7 +771,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				Base:     sess.Base,
 				Cookies:  streamRes.Cookies,
 				Tokens:   sess.Tokens,
-				Prompt:   retryPrompt,
+				Prompt:   wrapTag("current_turn", retryPrompt),
 				Model:    model,
 				Level:    req.ReasoningEffort,
 				Language: a.Language,

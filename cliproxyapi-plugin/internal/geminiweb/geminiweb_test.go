@@ -1880,4 +1880,60 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("expected omitted file marker in replay, got %q", replay)
 		}
 	})
+
+	t.Run("corrective retry prompt is wrapped in current_turn", func(t *testing.T) {
+		var prompts []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "SID=ok; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","status":1}]}}`))
+			case "/auth/loginSession":
+				w.Header().Add("Set-Cookie", "car=car-1; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/app/":
+				_, _ = w.Write([]byte(`"SNlM0e":"at1","FdrFJe":"fs1","cfb2h":"bl1"`))
+			case rpcPath:
+				_ = r.ParseForm()
+				var outer, inner []any
+				_ = json.Unmarshal([]byte(r.FormValue("f.req")), &outer)
+				if len(outer) > 1 {
+					if s, ok := outer[1].(string); ok {
+						_ = json.Unmarshal([]byte(s), &inner)
+					}
+				}
+				promptStr := ""
+				if len(inner) > 0 {
+					if slot0, ok := inner[0].([]any); ok && len(slot0) > 0 {
+						promptStr, _ = slot0[0].(string)
+					}
+				}
+				prompts = append(prompts, promptStr)
+				ans := `{"tool_calls":[{"name":"read","arguments":{"path":"a.txt"}}]}`
+				if len(prompts) == 1 {
+					ans = `{"tool_calls":[{"name":"read","arguments":{`
+				}
+				payload, _ := json.Marshal([]any{nil, []any{"c1", "r1"}, nil, nil, []any{[]any{"rc_1", []any{ans}}}})
+				wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(payload)}})
+				_, _ = fmt.Fprintf(w, ")]}'\n100\n%s\n", string(wrapper))
+			}
+		}))
+		defer srv.Close()
+		client, _ := NewSiteClient("")
+		sm := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, "")
+		adapter := NewAdapter(client, sm, "zh-CN")
+		res, err := adapter.Complete(context.Background(), ChatRequest{
+			Model:    "gemini-auto",
+			Tools:    []OpenAITool{{Type: "function", Function: &OpenAIFuncSpec{Name: "read", Parameters: map[string]any{"type": "object", "required": []any{"path"}}}}},
+			Messages: []ChatMessage{{Role: "user", Content: "read a.txt"}},
+		}, StreamCallbacks{})
+		if err != nil || len(res.ToolCalls) != 1 {
+			t.Fatalf("expected recovered tool call, res=%+v err=%v", res, err)
+		}
+		if len(prompts) != 2 || !strings.HasPrefix(prompts[1], "<current_turn>\n") || !strings.HasSuffix(prompts[1], "\n</current_turn>") {
+			t.Fatalf("expected corrective retry wrapped in <current_turn>, got %q", prompts)
+		}
+	})
 }

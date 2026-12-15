@@ -6131,6 +6131,27 @@ await check('v2.5 hardening: enterCar 429/5xx, rolling current_turn, in-turn too
   })) {}
   assert.ok(promptsAtt[1].includes('<current_turn>\n[1 file]\n</current_turn>'), 'pure file user turn emits [1 file] anchor')
 
+  // Plain text file block is never marked omitted; already-present hostPath is not duplicated in omitted marker.
+  for await (const _ of attAdapter.generate({
+    provider: 'gemini-web',
+    model: 'gemini-auto',
+    messages: [
+      { role: 'user', content: [
+        { type: 'file', attachment: { attachmentId: 'f-txt', mediaType: 'text/plain', name: 'notes.txt' } },
+        { type: 'text', text: 'check notes.txt' },
+      ] },
+      { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+      { role: 'user', content: [
+        { type: 'file', attachment: { attachmentId: 'f-dup', mediaType: 'application/pdf', name: 'dup.pdf' } },
+        { type: 'text', text: 'See C:/files/dup.pdf for details' },
+      ] },
+      { role: 'assistant', content: [{ type: 'text', text: 'ok2' }] },
+      { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'img-cur', mediaType: 'image/png', name: 'cur.png' } }, { type: 'text', text: 'new' }] },
+    ],
+  })) {}
+  assert.ok(promptsAtt[2].includes('User: check notes.txt') && !promptsAtt[2].includes('notes.txt]'), 'plain text file block is not marked omitted')
+  assert.ok(promptsAtt[2].includes('User: See C:/files/dup.pdf for details [1 file omitted]') && !promptsAtt[2].includes('omitted: C:/files/dup.pdf'), 'omitted marker avoids duplicating path already present in message text')
+
   // 4. Chinese text directly preceding @path matches while email does not.
   const refs = extractReferencedFiles('请看@report.pdf，不要发给 user@example.pdf', 'C:/work')
   assert.equal(refs.length, 1)
