@@ -133,7 +133,7 @@ function classifyHttpError(status, body, what, { checkFilter = false, checkOverf
   if (status === 408) {
     return new GeminiWebError(`${what} timed out (HTTP 408)${snippet}`, CODES.TIMEOUT, { retryable: true })
   }
-  return new GeminiWebError(`${what} HTTP ${status}${snippet}`, CODES.SERVER, { retryable: status >= 500 })
+  return new GeminiWebError(`${what} HTTP ${status}${snippet}`, status >= 500 ? CODES.SERVER : CODES.UNKNOWN, { retryable: status >= 500 })
 }
 
 /** Single classifier for batchexecute `er` / `wrb.fr` upstream error frames. */
@@ -246,7 +246,7 @@ async function readTextWithTimeout(response, what, signal, timeoutMs = BODY_READ
   }
 }
 
-function sleep(ms, signal) {
+export function sleep(ms, signal) {
   if (signal?.aborted) return Promise.reject(abortErrorOf(signal))
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -761,6 +761,7 @@ function createFrameScanner(onFrame) {
   let depth = 0
   let inString = false
   let escaped = false
+  let discarding = false
   const reset = () => {
     parts = []
     frameSize = 0
@@ -768,6 +769,7 @@ function createFrameScanner(onFrame) {
     depth = 0
     inString = false
     escaped = false
+    discarding = false
   }
   return (chunk) => {
     if (!chunk) return
@@ -783,6 +785,7 @@ function createFrameScanner(onFrame) {
         depth = 0
         inString = false
         escaped = false
+        discarding = false
       }
       const sliceStart = i
       let closed = false
@@ -800,15 +803,17 @@ function createFrameScanner(onFrame) {
           depth--
           if (depth === 0) {
             const end = i + 1
-            const seg = chunk.slice(sliceStart, end)
-            if (frameSize + seg.length <= MAX_FRAME_BYTES) {
-              parts.push(seg)
-              const raw = parts.length === 1 ? parts[0] : parts.join('')
-              try {
-                onFrame(JSON.parse(raw))
-              } catch {
-                // A malformed frame contributes nothing; later frames still carry
-                // the answer, so it never fails the turn.
+            if (!discarding) {
+              const seg = chunk.slice(sliceStart, end)
+              if (frameSize + seg.length <= MAX_FRAME_BYTES) {
+                parts.push(seg)
+                const raw = parts.length === 1 ? parts[0] : parts.join('')
+                try {
+                  onFrame(JSON.parse(raw))
+                } catch {
+                  // A malformed frame contributes nothing; later frames still carry
+                  // the answer, so it never fails the turn.
+                }
               }
             }
             reset()
@@ -819,12 +824,15 @@ function createFrameScanner(onFrame) {
         }
       }
       if (!closed) {
-        const seg = chunk.slice(sliceStart)
-        frameSize += seg.length
-        if (frameSize > MAX_FRAME_BYTES) {
-          reset()
-        } else {
-          parts.push(seg)
+        if (!discarding) {
+          const seg = chunk.slice(sliceStart)
+          frameSize += seg.length
+          if (frameSize > MAX_FRAME_BYTES) {
+            parts = []
+            discarding = true
+          } else {
+            parts.push(seg)
+          }
         }
       }
     }
@@ -1043,7 +1051,9 @@ async function pollPendingTurn(session, { conv, resp, language }, signal, option
     }
     consecutiveErrors = 0
     const turns = Array.isArray(parsed?.[0]) ? parsed[0] : []
-    const turn = (resp ? turns.find((t) => t?.[0]?.[1] === resp) : undefined) ?? turns[0]
+    const turn = resp
+      ? (turns.find((t) => t?.[0]?.[1] === resp) ?? (turns[0]?.[0]?.[1] ? undefined : turns[0]))
+      : turns[0]
     const candidate = turn?.[3]?.[0]?.[0]
     if (Array.isArray(candidate)) {
       const rcid = typeof candidate[0] === 'string' && candidate[0].length > 0 ? candidate[0] : undefined
@@ -1091,6 +1101,7 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
   }, { tries: 1, timeoutMs: headerTimeoutMs, returnServerError: true, ...fetchImpl ? { fetch: fetchImpl } : {} })
   if (!response.ok) {
     const body = await readTextWithTimeout(response, 'StreamGenerate', signal).catch(() => '')
+    if (signal?.aborted) throw abortErrorOf(signal)
     throw classifyHttpError(response.status, body, 'StreamGenerate', { checkFilter: true, checkOverflow: true })
   }
   const rawType = String(response.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase()
@@ -1166,8 +1177,11 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
       }
       const titles = stepsOf(candidate)
       const answer = answerOf(candidate)
-      const nextSteps = titles.length > steps.length ? titles : steps
-      const nextText = answer.length > text.length ? answer : text
+      const nextSteps = titles.length > steps.length
+        || (titles.length === steps.length && titles.length > 0 && titles[titles.length - 1].length > steps[steps.length - 1].length)
+        ? titles
+        : steps
+      const nextText = answer.length > 0 && answer !== text ? answer : text
       if (nextSteps === steps && nextText === text && newMedia.length === 0) continue
       steps = nextSteps
       text = nextText
@@ -1533,9 +1547,19 @@ export async function downloadMedia(session, item, signal, options = {}) {
         await response.body?.cancel?.().catch(() => {})
         throw new GeminiWebError('media download returned HTML instead of binary data (session may have expired)', CODES.AUTH)
       }
-      const data = await readBoundedBytes(response, maxBytes, signal)
-      if (data.byteLength === 0) {
-        throw new GeminiWebError('media download returned empty body', CODES.EMPTY)
+      let data
+      try {
+        data = await readBoundedBytes(response, maxBytes, signal)
+        if (data.byteLength === 0) {
+          throw new GeminiWebError('media download returned empty body', CODES.EMPTY)
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error
+        if (hasFallback) {
+          lastError = error
+          break
+        }
+        throw error
       }
       const fallback = KIND_DEFAULTS[item.kind] ?? KIND_DEFAULTS.image
       const sniffed = sniffMediaType(data, item.kind)

@@ -34,7 +34,7 @@ import { basename, isAbsolute, normalize, resolve } from 'node:path'
 
 import { CODES, GeminiWebError, asFailure } from './failure.mjs'
 import { DOWNLOAD_CONCURRENCY, PRESENT_CALL_ID_PREFIX, buildPresentToolCall, extractReferencedFiles, formatBytes, formatMediaNote, isAttachableMediaType, isZhLocale, mapLimit, mediaTypeForFilename, readLocalMediaFile, readLocalMediaFileDetailed, saveGeneratedMedia, workingDirectoryOf } from './media.mjs'
-import { CODE_ACCOUNT_UNAVAILABLE, CODE_BAD_REQUEST, CODE_THREAD_DEAD, buildInner, defaultSiteClient, levelOf, modeOf } from './site.mjs'
+import { CODE_ACCOUNT_UNAVAILABLE, CODE_BAD_REQUEST, CODE_THREAD_DEAD, buildInner, defaultSiteClient, levelOf, modeOf, sleep } from './site.mjs'
 import { QUOTA_CAR_TTL_MS, SESSION_TTL_MS, TRANSIENT_CAR_TTL_MS, carCooldownFor } from './session.mjs'
 
 /** Model id prefix; the suffix is the site's own model name. */
@@ -435,15 +435,23 @@ const APOLOGY_MAX_CHARS = 120
 /** Whether a streamed prefix could still be a JSON tool envelope (not a non-JSON code fence). */
 function mayBeEnvelope(text) {
   const trimmed = text.trimStart()
-  if (trimmed.startsWith('{')) return true
-  if (!trimmed.startsWith('```')) return false
-  const nl = trimmed.indexOf('\n')
-  if (nl < 0) {
-    const lang = trimmed.slice(3).trim().toLowerCase()
-    return lang === '' || 'json'.startsWith(lang)
+  let body = trimmed
+  if (trimmed.startsWith('```')) {
+    const nl = trimmed.indexOf('\n')
+    if (nl < 0) {
+      const lang = trimmed.slice(3).trim().toLowerCase()
+      return lang === '' || 'json'.startsWith(lang)
+    }
+    const lang = trimmed.slice(3, nl).trim().toLowerCase()
+    if (lang !== '' && lang !== 'json') return false
+    body = trimmed.slice(nl + 1).trimStart()
+    if (body.length === 0) return true
   }
-  const lang = trimmed.slice(3, nl).trim().toLowerCase()
-  return lang === '' || lang === 'json'
+  if (!body.startsWith('{')) return false
+  const afterBrace = body.slice(1).trimStart()
+  if (afterBrace.length === 0) return true
+  return afterBrace.startsWith('"tool_calls"') || '"tool_calls"'.startsWith(afterBrace)
+    || afterBrace.startsWith('"name"') || '"name"'.startsWith(afterBrace)
 }
 
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
@@ -680,6 +688,8 @@ function attachmentMarkerOf(message, { omitted = false, imageHostPath, fileHostP
   const files = fileCountOf(message)
   if (images === 0 && files === 0) return ''
   const parts = []
+  const normPath = (value) => value.replace(/\\\\/g, '/').replace(/\\/g, '/')
+  const normExisting = existingText === '' ? '' : normPath(existingText)
   const collectHints = (kind, hostPathFn) => {
     const hints = []
     for (const block of Array.isArray(message?.content) ? message.content : []) {
@@ -688,7 +698,7 @@ function attachmentMarkerOf(message, { omitted = false, imageHostPath, fileHostP
       const label = typeof hostPath === 'string' && hostPath.length > 0
         ? hostPath
         : (typeof block.attachment?.name === 'string' && block.attachment.name.length > 0 ? block.attachment.name : undefined)
-      if (label !== undefined && (existingText === '' || !existingText.includes(label))) hints.push(label)
+      if (label !== undefined && (normExisting === '' || !normExisting.includes(normPath(label)))) hints.push(label)
     }
     return hints
   }
@@ -911,6 +921,8 @@ function estimateContextTokens(head, messages) {
           bytes += Buffer.byteLength(String(block.name ?? ''), 'utf8') + Buffer.byteLength(String(block.arguments ?? ''), 'utf8') + 16
         } else if (block?.type === 'image' && block.offloaded !== true) {
           bytes += 1024
+        } else if (isUploadableFileBlock(block)) {
+          bytes += 2048
         }
       }
     }
@@ -1002,7 +1014,7 @@ function objectSlices(text) {
         if (depth === 0) {
           slices.push({
             slice: text.slice(index, cursor + 1),
-            atTail: text.slice(cursor + 1).trim().length === 0,
+            atTail: nextNonWs(text, cursor + 1) === text.length,
           })
           index = cursor
           break
@@ -1023,7 +1035,7 @@ function fencedSlices(text) {
     if (inner.startsWith('{')) {
       slices.push({
         slice: inner,
-        atTail: text.slice(match.index + match[0].length).trim().length === 0,
+        atTail: nextNonWs(text, match.index + match[0].length) === text.length,
       })
     }
   }
@@ -1172,18 +1184,13 @@ function toolCallsOf(text, tools, { allowTail = true, linkOpts } = {}) {
   if (!Array.isArray(tools) || tools.length === 0) return undefined
   const offered = new Set(tools.map((tool) => tool.name).filter(Boolean))
   const trimmed = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/, '').trim()
-  const rawCandidates = [
-    ...trimmed.startsWith('{') ? [{ slice: trimmed, whole: true, atTail: true }] : [],
-    ...fencedSlices(text).map((item) => ({ ...item, whole: item.slice === trimmed })),
-    ...(trimmed.startsWith('{') ? objectSlices(trimmed) : objectSlices(text)).map((item) => ({ ...item, whole: item.slice === trimmed })),
-  ]
   const seen = new Set()
-  for (const candidate of rawCandidates) {
-    if (seen.has(candidate.slice)) continue
+  const tryCandidate = (candidate) => {
+    if (seen.has(candidate.slice)) return undefined
     seen.add(candidate.slice)
-    if (!candidate.whole && !(allowTail && candidate.atTail)) continue
+    if (!candidate.whole && !(allowTail && candidate.atTail)) return undefined
     const parsed = parseLooseJson(candidate.slice)
-    if (parsed === undefined) continue
+    if (parsed === undefined) return undefined
     const list = Array.isArray(parsed?.tool_calls)
       ? parsed.tool_calls
       : (candidate.whole && isSingleCall(parsed) ? [parsed] : [])
@@ -1203,9 +1210,42 @@ function toolCallsOf(text, tools, { allowTail = true, linkOpts } = {}) {
         arguments: args,
       })
     }
-    if (!invalidArgs && calls.length > 0) return calls
+    return !invalidArgs && calls.length > 0 ? calls : undefined
+  }
+  if (trimmed.startsWith('{')) {
+    const direct = tryCandidate({ slice: trimmed, whole: true, atTail: true })
+    if (direct !== undefined) return direct
+  }
+  for (const item of fencedSlices(text)) {
+    const found = tryCandidate({ ...item, whole: item.slice === trimmed })
+    if (found !== undefined) return found
+  }
+  for (const item of trimmed.startsWith('{') ? objectSlices(trimmed) : objectSlices(text)) {
+    const found = tryCandidate({ ...item, whole: item.slice === trimmed })
+    if (found !== undefined) return found
   }
   return undefined
+}
+
+/** Return unknown tool names when a valid JSON tool envelope references only undeclared tools. */
+function unknownToolNamesOf(text, tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return []
+  const offered = new Set(tools.map((tool) => tool.name).filter(Boolean))
+  const trimmed = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/, '').trim()
+  if (!trimmed.startsWith('{')) return []
+  const parsed = parseLooseJson(trimmed)
+  if (parsed === undefined) return []
+  const list = Array.isArray(parsed?.tool_calls)
+    ? parsed.tool_calls
+    : (isSingleCall(parsed) ? [parsed] : [])
+  if (list.length === 0) return []
+  const unknown = []
+  for (const call of list) {
+    if (typeof call?.name === 'string' && call.name.length > 0 && !offered.has(call.name)) {
+      unknown.push(call.name)
+    }
+  }
+  return [...new Set(unknown)]
 }
 
 /** Whether a parsed object is a bare single tool call rather than prose. */
@@ -1865,14 +1905,19 @@ function selectAttachmentMessages(messages, threaded, { readFile, cwd } = {}) {
   return [...selectedHistory, ...fresh]
 }
 
-async function attachmentsOf(messages, threaded, { readImage, readFile, readLocalFile = readLocalMediaFile, cwd, log }, signal) {
+async function attachmentsOf(messages, threaded, { readImage, readFile, fileHostPath, readLocalFile = readLocalMediaFile, cwd, log }, signal) {
   const considered = selectAttachmentMessages(messages, threaded, { readFile, cwd })
   const items = []
   const seenIds = new Set()
   const seenPaths = new Set()
+  const pathKeyOf = (rawPath) => {
+    if (typeof rawPath !== 'string' || rawPath.length === 0) return undefined
+    const normalized = normalize(rawPath)
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+  }
   const pushReferencedText = (text) => {
     for (const ref of extractReferencedFiles(text, cwd)) {
-      const key = process.platform === 'win32' ? ref.path.toLowerCase() : ref.path
+      const key = pathKeyOf(ref.path)
       if (seenPaths.has(key)) continue
       seenPaths.add(key)
       items.push({ kind: 'local', ref })
@@ -1899,7 +1944,13 @@ async function attachmentsOf(messages, threaded, { readImage, readFile, readLoca
           if (seenIds.has(id)) continue
           seenIds.add(id)
         }
-        items.push({ kind: 'file', attachment: block.attachment })
+        const hostPath = typeof fileHostPath === 'function' ? fileHostPath(block.attachment) : undefined
+        const hostKey = pathKeyOf(hostPath)
+        if (hostKey !== undefined) {
+          if (seenPaths.has(hostKey)) continue
+          seenPaths.add(hostKey)
+        }
+        items.push({ kind: 'file', attachment: block.attachment, path: hostPath })
       } else if (isUserDialogue && block?.type === 'text' && typeof block.text === 'string') {
         pushReferencedText(block.text)
       }
@@ -1912,7 +1963,7 @@ async function attachmentsOf(messages, threaded, { readImage, readFile, readLoca
     }
     if (item.kind === 'file') {
       const file = await readFile(item.attachment, signal)
-      return file === undefined ? undefined : { ...file, name: file.name ?? item.attachment?.name }
+      return file === undefined ? undefined : { ...file, name: file.name ?? item.attachment?.name, ...(item.path ? { path: item.path } : {}) }
     }
     return readLocalFile(item.ref, signal, log)
   })
@@ -2267,12 +2318,19 @@ export class GeminiWebAdapter {
       await attachmentsOf(options.messages, threaded, {
         readImage: this.options.readImage,
         readFile: this.options.readFile,
+        fileHostPath: this.options.fileHostPath,
         readLocalFile: this.options.readLocalFile,
         cwd: resolvedCwd.isWorkspace ? resolvedCwd.cwd : undefined,
         log: this.options.log,
       }, turnSignal),
       turnAttachedFiles,
     )
+    const requeuePendingAttachments = () => {
+      if (!isAuxiliary && queuedAttachments.length > 0 && !signal?.aborted) {
+        const existing = this.pendingAttachments.get(key) ?? []
+        this.pendingAttachments.set(key, mergeAttachments(queuedAttachments, existing))
+      }
+    }
     let images
     let uploaded = []
     let uploadedFor
@@ -2387,7 +2445,9 @@ export class GeminiWebAdapter {
         return
       }
       // Fallback when upstream rewrote an earlier prefix mid-stream.
-      const safeText = reconcileRewrittenTail(roundStreamedText, trimIncompleteLink(restoreLocalLinks(update.text, linkOptsFor())))
+      const restoredFull = restoreLocalLinks(update.text, linkOptsFor())
+      const trimmedFull = trimIncompleteLink(restoredFull)
+      const safeText = reconcileRewrittenTail(roundStreamedText, trimmedFull)
       if (safeText.length > roundStreamedText.length && safeText.startsWith(roundStreamedText)) {
         if (!textStarted) {
           textStarted = true
@@ -2398,6 +2458,10 @@ export class GeminiWebAdapter {
         roundStreamedText = safeText
         streamedText = committedText + roundStreamedText
         textSent = streamedText.length
+        if (trimmedFull.length === restoredFull.length) {
+          emittedRawPrefix = update.text
+          emittedRawLen = update.text.length
+        }
       }
     }
 
@@ -2469,6 +2533,29 @@ export class GeminiWebAdapter {
             { retryable: false },
           )
         }
+        // Fast path before rolling summary: trim oversized historical tool outputs
+        // (older than the last 2 history entries) to avoid multi-round summary latency.
+        if (!isAuxiliary && replayHistoryEntries.length > 2) {
+          let trimmedAny = false
+          const slimHistory = replayHistoryEntries.map((entry, idx) => {
+            if (idx >= replayHistoryEntries.length - 2 || !entry.startsWith('Tool result') || entry.length <= 16_384) return entry
+            trimmedAny = true
+            return `${entry.slice(0, 4096)}\n\n[... tool output middle pruned (${entry.length - 8192} chars omitted for replay) ...]\n\n${entry.slice(-4096)}`
+          })
+          if (trimmedAny) {
+            const slimParts = []
+            if (slimHistory.length > 0) slimParts.push(wrapTag('conversation_history', slimHistory.join('\n\n')))
+            if (replayCurrentEntries.length > 0) slimParts.push(wrapTag('current_turn', replayCurrentEntries.join('\n\n')))
+            const slimBody = slimParts.join('\n\n')
+            const slimRaw = head === '' ? slimBody : (slimBody === '' ? head : head + '\n\n' + slimBody)
+            const slimPrompt = masked.size === 0 ? slimRaw : maskWords(slimRaw, masked)
+            if (fitsSingleTurn(slimPrompt)) {
+              finalPrompt = slimPrompt
+            }
+          }
+        }
+      }
+      if (!fitsSingleTurn(finalPrompt)) {
         // Unthreaded replays above the single-turn cliff use stateless rolling
         // summary + right-aligned verbatim tail (bounded by maxChunks) so model
         // switches in long chats succeed and preserve recent attachments.
@@ -2566,7 +2653,9 @@ export class GeminiWebAdapter {
         const finalParts = []
         if (maskedHead !== '') finalParts.push(maskedHead)
         if (rollingState.summary !== '') {
-          const summaryBody = masked.size === 0 ? rollingState.summary : maskWords(rollingState.summary, masked)
+          const summaryBody = masked.size === 0
+            ? rollingState.summary
+            : truncateToLimits(maskWords(rollingState.summary, masked), ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES)
           finalParts.push(wrapTag('earlier_conversation_summary', summaryBody))
         }
         if (preservedCurrent !== '') {
@@ -2612,14 +2701,6 @@ export class GeminiWebAdapter {
       || error?.code === CODES.RATE_LIMIT
       || error?.code === CODES.TIMEOUT
 
-    /** Abort-aware short sleep for transient transport jitter before same-car retry. */
-    const sleepBrief = (ms) => new Promise((resolve, reject) => {
-      if (turnSignal.aborted) { reject(turnSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')); return }
-      const timer = setTimeout(() => { turnSignal.removeEventListener('abort', onAbort); resolve() }, ms)
-      const onAbort = () => { clearTimeout(timer); reject(turnSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')) }
-      turnSignal.addEventListener('abort', onAbort, { once: true })
-    })
-
     /** Advance into a threaded follow-up turn, resetting attachment replay and stream cursors. */
     const continueThreaded = (turn, prompt, nextImages = []) => {
       thread = { conv: turn.conv, resp: turn.resp }
@@ -2645,6 +2726,7 @@ export class GeminiWebAdapter {
       if (session?.carId !== undefined) avoidCarIds.add(session.carId)
       const dropped = this.options.sessions.invalidate(reason, session)
       if (dropped !== false && ttlMs > 0) this.options.sessions.discardCar?.(session.carId, ttlMs)
+      this.threads.delete(key)
       thread = undefined
       threaded = false
       pendingThreadedPrompt = undefined
@@ -2660,7 +2742,7 @@ export class GeminiWebAdapter {
         // When no alternative car is available, restore a healthy session (ttlMs === 0)
         // and let the caller surface the original error / fail-fast classification instead
         // of masking it with a retryable CODES.SERVER.
-        if (error?.message === 'every usable car was refused') {
+        if (error?.poolExhausted === true || error?.message === 'every usable car was refused') {
           if (ttlMs === 0 && dropped !== false) {
             this.options.sessions.restoreSession?.(prevSession)
           }
@@ -2726,7 +2808,7 @@ export class GeminiWebAdapter {
           // TIMEOUT already waited 45-120s, so skip same-car retry and switch directly.
           if (error?.code === CODES.TRANSPORT && !sameCarRetried) {
             sameCarRetried = true
-            await sleepBrief(Math.round(400 + Math.random() * 400))
+            await sleep(Math.round(400 + Math.random() * 400), turnSignal)
             continue
           }
           // 4. Session/auth-scoped: heal expired login/session once.
@@ -2845,15 +2927,24 @@ export class GeminiWebAdapter {
           && turn.resp
         ) {
           malformedRetried = true
+          const unknownNames = unknownToolNamesOf(turn.text, offeredTools)
           const raw = turn.text.trim()
           const preview = raw.length <= 240 ? raw : `${raw.slice(0, 120)} ... ${raw.slice(-120)}`
-          this.options.log?.(`retrying malformed tool_calls envelope once (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
-          continueThreaded(
-            turn,
-            wrapTag('current_turn', turn.text.includes(INVALID_URL_TOKEN) || turn.text.includes('/search?q=')
-              ? INVALID_URL_RETRY_PROMPT
-              : MALFORMED_ENVELOPE_RETRY_PROMPT),
-          )
+          if (unknownNames.length > 0) {
+            this.options.log?.(`retrying unknown tool name(s) once (${unknownNames.join(', ')})`)
+            continueThreaded(
+              turn,
+              wrapTag('current_turn', `Your previous tool_calls referenced unknown tool name(s): ${unknownNames.join(', ')}. Reply with ONLY a valid {"tool_calls":[...]} JSON object using tool names declared in <available_tools>, or answer directly in prose if no tool is needed.`),
+            )
+          } else {
+            this.options.log?.(`retrying malformed tool_calls envelope once (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
+            continueThreaded(
+              turn,
+              wrapTag('current_turn', turn.text.includes(INVALID_URL_TOKEN) || turn.text.includes('/search?q=')
+                ? INVALID_URL_RETRY_PROMPT
+                : MALFORMED_ENVELOPE_RETRY_PROMPT),
+            )
+          }
           continue
         }
         const corruptedNames = roundStreamedText.length === 0
@@ -2904,7 +2995,9 @@ export class GeminiWebAdapter {
             mixedExternalCalls = externalCalls
             return turn
           }
-          if (internalLimitWarned) return turn
+          if (internalLimitWarned) {
+            throw new GeminiWebError('internal tool call limit exceeded for this turn', CODES.UNKNOWN, { retryable: false })
+          }
           internalLimitWarned = true
           const limitExchanges = internalCalls.map((call) => ({
             call,
@@ -2987,6 +3080,7 @@ export class GeminiWebAdapter {
                   })
                 } else {
                   switched = true
+                  this.threads.delete(key)
                   thread = undefined
                   threaded = false
                   pendingThreadedPrompt = undefined
@@ -3119,10 +3213,7 @@ export class GeminiWebAdapter {
       await new Promise((resolve) => { notify = resolve })
     }
     if (failure !== undefined) {
-      if (!isAuxiliary && queuedAttachments.length > 0 && !signal?.aborted) {
-        const existing = this.pendingAttachments.get(key) ?? []
-        this.pendingAttachments.set(key, mergeAttachments(queuedAttachments, existing))
-      }
+      requeuePendingAttachments()
       if (signal?.aborted) {
         throw new GeminiWebError(failure?.message ?? 'The operation was aborted.', CODES.ABORTED, { cause: failure })
       }
@@ -3148,9 +3239,14 @@ export class GeminiWebAdapter {
     const calls = mixedExternalCalls ?? (finalParsedCalls !== null ? finalParsedCalls : toolCallsOf(result.text, callerTools, { allowTail: roundStreamedText.length <= 200, linkOpts: finalLinkOpts }))
     const hasMedia = Array.isArray(result.media) && result.media.length > 0
     if (calls === undefined && roundStreamedText.length === 0 && !hasMedia && hasTools && looksLikeBrokenEnvelope(result.text)) {
-      if (!isAuxiliary && queuedAttachments.length > 0 && !signal?.aborted) {
-        const existing = this.pendingAttachments.get(key) ?? []
-        this.pendingAttachments.set(key, mergeAttachments(queuedAttachments, existing))
+      requeuePendingAttachments()
+      const unknownNames = unknownToolNamesOf(result.text, offeredTools)
+      if (unknownNames.length > 0) {
+        throw new GeminiWebError(
+          `Gemini-Web called unknown tool(s): ${unknownNames.join(', ')}`,
+          CODES.UNKNOWN,
+          { retryable: false },
+        )
       }
       const raw = result.text.trim()
       const preview = raw.length <= 240 ? raw : `${raw.slice(0, 120)} ... ${raw.slice(-120)}`
@@ -3209,10 +3305,7 @@ export class GeminiWebAdapter {
       if (textStarted) {
         yield { type: 'block-end', index: textIndex, block: { type: 'text', text: emittedText } }
       } else {
-        if (!isAuxiliary && queuedAttachments.length > 0 && !signal?.aborted) {
-          const existing = this.pendingAttachments.get(key) ?? []
-          this.pendingAttachments.set(key, mergeAttachments(queuedAttachments, existing))
-        }
+        requeuePendingAttachments()
         // No answer text, no tool call, and no media (even if thinking steps arrived).
         throw new GeminiWebError('Gemini-Web returned no content', CODES.EMPTY, { retryable: true })
       }

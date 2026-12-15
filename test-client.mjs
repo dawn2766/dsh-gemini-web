@@ -719,6 +719,26 @@ await check('plan expiry renders tier, remaining days, expired, and unsubscribed
   assert.ok(expiredText.includes('已过期'))
 })
 
+await check('validation failure clears stale success notice', async () => {
+  const mounted = mount((body) => {
+    if (body.op === 'read' || body.op === 'save') return { body: configured }
+    return { body: { ...configured, cars: [] } }
+  })
+  let tree = await mounted.mount()
+  // Trigger save to show success notice.
+  const form = elements(tree).find((e) => e.type === 'form')
+  form.props.onSubmit({ preventDefault() {} })
+  tree = await mounted.settle()
+  assert.ok(texts(tree).join(' ').includes('连接正常'))
+  // Clear base and submit again: stale green notice must disappear.
+  inputOf(tree, 'gmw-base').props.onChange({ target: { value: '' } })
+  tree = await mounted.settle()
+  elements(tree).find((e) => e.type === 'form').props.onSubmit({ preventDefault() {} })
+  tree = await mounted.settle()
+  assert.ok(!texts(tree).join(' ').includes('连接正常'), 'stale notice cleared on validation error')
+  assert.ok(texts(tree).join(' ').includes('请填写网站地址'))
+})
+
 console.log('locales')
 
 await check('both dictionaries carry the same keys', async () => {

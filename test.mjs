@@ -6188,6 +6188,143 @@ await check('v2.5 hardening: enterCar 429/5xx, rolling current_turn, in-turn too
   assert.equal(malAdapter.pendingAttachments.get(malKey)?.length, 1, 'MALFORMED_RESPONSE restores queued pendingAttachments')
 })
 
+await check('v2.5.2 audit fixes: epoch invalidate after updateCookies, dispose/restore guards, non-tool JSON streaming, unknown tool fail-fast, attachment dedup & tool-output slimming', async () => {
+  // 1. updateCookies clones session, but invalidate(reason, oldSessionRef) must still succeed via epoch match.
+  const sm = new SessionManager({
+    readAccount: async () => ({ base: BASE, userToken: 'u', password: 'p', carType: 'gemini' }),
+    writeSnapshot: async () => {},
+    site: {
+      login: async () => ['sid=1'],
+      listCars: async () => [{ carID: 'car-a', status: 1, is_ultra: false, usage_5h: 0, limit_5h: 100 }],
+      enterCar: async () => ['car=a'],
+      pageTokens: async () => ({ at: 'a', fsid: 'f', bl: 'b' }),
+    },
+  })
+  const s1 = await sm.ensure()
+  sm.updateCookies('car-a', ['car=a', 'refresh=2'])
+  assert.notEqual(sm.current, s1, 'updateCookies replaces snapshot reference')
+  assert.equal(sm.invalidate('quota after cookie refresh', s1), true, 'invalidate matches by epoch after updateCookies')
+  assert.equal(sm.current, undefined)
+  // restoreSession rejects after dispose, and rebuild rejects after dispose.
+  sm.dispose()
+  assert.equal(sm.restoreSession(s1), false, 'restoreSession rejects after dispose')
+  await assert.rejects(() => sm.rebuild(), /disposed/i)
+
+  // 2. Non-tool JSON response streams immediately without holding until stream end.
+  const streamDeltas = []
+  const jsonAdapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }),
+      warm() {}, invalidate() {}, discardCar() {}, updateCookies() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      streamTurn: async (_s, _p, onGrow) => {
+        onGrow?.({ steps: [], text: '{"version": 1, "items": ["alpha", "beta", "gamma", "delta"]}', media: [] })
+        await new Promise((r) => setTimeout(r, 0))
+        assert.ok(streamDeltas.length > 0, 'normal JSON object streams before streamTurn finishes')
+        return { text: '{"version": 1, "items": ["alpha", "beta", "gamma", "delta"]}', steps: [], conv: 'c1', resp: 'r1', media: [] }
+      },
+    },
+  })
+  for await (const ev of jsonAdapter.generate({
+    provider: 'gemini-web', model: 'gemini-auto', sessionId: 's-json-stream',
+    tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'return json' }] }],
+  })) {
+    if (ev.type === 'text-delta') streamDeltas.push(ev.text)
+  }
+
+  // 3. Unknown tool name retries once with unknown-tool prompt and fails fast with non-retryable UNKNOWN (not MALFORMED).
+  const unknownPrompts = []
+  const unknownAdapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }),
+      warm() {}, invalidate() {}, discardCar() {}, updateCookies() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      streamTurn: async (_s, payload) => {
+        unknownPrompts.push(payload.inner[0][0])
+        return { text: '{"tool_calls":[{"name":"ghost_tool","arguments":{}}]}', steps: [], conv: 'cu1', resp: 'ru1', media: [] }
+      },
+    },
+  })
+  await assert.rejects(async () => {
+    for await (const _ of unknownAdapter.generate({
+      provider: 'gemini-web', model: 'gemini-auto', sessionId: 's-unk',
+      tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'do it' }] }],
+    })) {}
+  }, (err) => err.code === CODES.UNKNOWN && err.retryable === false && /ghost_tool/.test(err.message))
+  assert.equal(unknownPrompts.length, 2, 'retried once with unknown-tool guidance')
+  assert.ok(unknownPrompts[1].includes('unknown tool name'), 'corrective retry names unknown tool issue')
+
+  // 4. File block + projected DSH [File ... saved at "..."] text deduplicate via fileHostPath (single upload).
+  const uploadedFiles = []
+  const hostPdf = join(tmpdir(), 'dsh-dedup-test.pdf')
+  const dedupAdapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }),
+      warm() {}, invalidate() {}, discardCar() {}, updateCookies() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    readFile: async () => ({ data: new Uint8Array([37, 80, 68, 70]), mediaType: 'application/pdf', name: 'dsh-dedup-test.pdf' }),
+    fileHostPath: () => hostPdf,
+    readLocalFile: async (ref) => ({ data: new Uint8Array([37, 80, 68, 70]), mediaType: ref.mediaType, name: ref.name, path: ref.path }),
+    site: {
+      uploadImage: async (_b, _c, img) => { uploadedFiles.push(img.name); return '/contrib/pdf1' },
+      streamTurn: async () => ({ text: 'read pdf', steps: [], conv: 'cd1', resp: 'rd1', media: [] }),
+    },
+  })
+  for await (const _ of dedupAdapter.generate({
+    provider: 'gemini-web', model: 'gemini-auto', sessionId: 's-dedup',
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'file', attachment: { attachmentId: 'att-pdf-1', name: 'dsh-dedup-test.pdf', mediaType: 'application/pdf' } },
+        { type: 'text', text: `[File "dsh-dedup-test.pdf" (4 bytes, sha256:aaaa): verbatim read-only copy saved at ${JSON.stringify(hostPdf)}.]` },
+      ],
+    }],
+  })) {}
+  assert.equal(uploadedFiles.length, 1, 'same PDF referenced as both file block and DSH handle uploads once')
+
+  // 5. Oversized unthreaded replay slims old tool outputs (>16 KiB) to avoid rolling summary round-trips.
+  const slimCalls = []
+  const slimAdapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }),
+      warm() {}, invalidate() {}, discardCar() {}, updateCookies() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      streamTurn: async (_s, payload) => {
+        slimCalls.push(payload.inner[0][0])
+        return { text: 'answered without rolling summary', steps: [], conv: 'cs1', resp: 'rs1', media: [] }
+      },
+    },
+  })
+  const hugeToolOut = 'line of log output 1234567890\n'.repeat(25_000)
+  for await (const _ of slimAdapter.generate({
+    provider: 'gemini-web', model: 'gemini-auto', sessionId: 's-slim',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'inspect logs' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: hugeToolOut }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'analyzed' }] },
+      { role: 'user', content: [{ type: 'text', text: 'second question' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'second answer' }] },
+      { role: 'user', content: [{ type: 'text', text: 'final question' }] },
+    ],
+  })) {}
+  assert.equal(slimCalls.length, 1, 'old tool output slimming avoided rolling summary round-trips')
+  assert.ok(slimCalls[0].includes('tool output middle pruned'), 'pruned marker present in slimmed replay')
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

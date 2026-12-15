@@ -371,15 +371,17 @@ export function apply(ctx, config) {
   const updateAccount = async (mutate) => {
     const seam = credentialsOf(ctx)
     if (seam === undefined) throw Object.assign(new Error('no credential store'), { code: 'no-credentials' })
-    const version = ++cacheVersion
+    ++cacheVersion
     cached = undefined
+    let appliedVersion = -1
     const next = await seam.modifyRecord(recordKeyFor(seam, RECORD_ID), async (record) => {
+      appliedVersion = ++cacheVersion
       const document = mutate(readDocument(record, defaults))
       if (document === undefined) return undefined
       return { kind: 'grant', payload: document }
     })
     const resolved = next === undefined ? undefined : readDocument(next, defaults)
-    if (version === cacheVersion) cached = resolved
+    if (appliedVersion === cacheVersion) cached = resolved
     return resolved
   }
 
@@ -558,6 +560,16 @@ export function apply(ctx, config) {
     }
   }
 
+  /** Ensure an account document is loaded and has base/userToken/password configured. */
+  const requireConfigured = async () => {
+    const current = await readAccount()
+    if (current === undefined) return { error: { ok: false, error: 'no-credentials' } }
+    if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
+      return { error: { ok: false, error: 'not-configured' } }
+    }
+    return { current }
+  }
+
   /**
    * The page's operations. `read` is a mount read; `save` writes the account;
    * `forget` clears it; `test` proves the credentials work.
@@ -569,13 +581,10 @@ export function apply(ctx, config) {
       return { ok: true, ...publicState(document, sessions.status(), sessions.planStatus()) }
     },
     async plan(input) {
-      const current = await readAccount()
-      if (current === undefined) return { ok: false, error: 'no-credentials' }
-      if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
-        return { ok: false, error: 'not-configured' }
-      }
+      const { current, error: configError } = await requireConfigured()
+      if (configError !== undefined) return configError
       try {
-        await sessions.getPlanInfo(opSignal(), { force: input?.force === true })
+        await sessions.getPlanInfo(opSignal(), { force: input?.force === true || input?.force === 'true' })
         return { ok: true, ...publicState(current, sessions.status(), sessions.planStatus()) }
       } catch (error) {
         return { ok: false, error: 'plan-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }
@@ -635,11 +644,8 @@ export function apply(ctx, config) {
       return { ok: true, ...publicState(doc, sessions.status(), sessions.planStatus()) }
     },
     async test() {
-      const current = await readAccount()
-      if (current === undefined) return { ok: false, error: 'no-credentials' }
-      if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
-        return { ok: false, error: 'not-configured' }
-      }
+      const { current, error: configError } = await requireConfigured()
+      if (configError !== undefined) return configError
       sessions.clearRejectedCars()
       sessions.invalidate('connection test', undefined, { dropAuth: true })
       adapter?.clearThreads()
@@ -653,16 +659,13 @@ export function apply(ctx, config) {
       }
     },
     async listCars() {
-      const current = await readAccount()
-      if (current === undefined) return { ok: false, error: 'no-credentials' }
-      if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
-        return { ok: false, error: 'not-configured' }
-      }
+      const { current, error: configError } = await requireConfigured()
+      if (configError !== undefined) return configError
       const signal = opSignal()
       try {
         const [cars] = await Promise.all([
           sessions.listAvailableCars(signal),
-          refreshPlan(signal, true),
+          refreshPlan(signal, false),
         ])
         return { ok: true, cars, ...publicState(current, sessions.status(), sessions.planStatus()) }
       } catch (error) {
@@ -670,11 +673,8 @@ export function apply(ctx, config) {
       }
     },
     async selectCar(input) {
-      const current = await readAccount()
-      if (current === undefined) return { ok: false, error: 'no-credentials' }
-      if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
-        return { ok: false, error: 'not-configured' }
-      }
+      const { current, error: configError } = await requireConfigured()
+      if (configError !== undefined) return configError
       const carId = typeof input?.carId === 'string' ? input.carId.trim() : ''
       if (carId.length === 0) return { ok: false, error: 'car-required' }
       try {
@@ -770,13 +770,16 @@ export function apply(ctx, config) {
   void (async () => {
     try {
       const document = await readAccount()
+      if (lifecycle.signal.aborted) return
       if (document === undefined
         || document.base.length === 0
         || document.userToken.length === 0
         || document.password.length === 0) return
       await sessions.rebuild({ signal: lifecycle.signal })
+      if (lifecycle.signal.aborted) return
       log(`ready on car ${sessions.status().car ?? 'unknown'}`)
     } catch (error) {
+      if (lifecycle.signal.aborted) return
       log(`warm-up skipped: ${error?.message ?? 'unknown'}`)
     }
   })()

@@ -58,8 +58,8 @@ const VALID_CODES = new Set(Object.values(CODES))
 export class GeminiWebError extends Error {
   /**
    * @param {string} message - what failed, in words.
-   * @param {string} code - a {@link CODES} value, or a `HTTP_<status>` code.
-   * @param {{ cause?: unknown, retryable?: boolean, upstreamCode?: number, refusedWords?: string[], carScoped?: boolean }} [options] - failure detail.
+   * @param {string} code - a {@link CODES} value.
+   * @param {{ cause?: unknown, retryable?: boolean, upstreamCode?: number, refusedWords?: string[], carScoped?: boolean, poolExhausted?: boolean }} [options] - failure detail.
    */
   constructor(message, code, options = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause })
@@ -72,6 +72,7 @@ export class GeminiWebError extends Error {
     this.retryable = options.retryable === true
     if (options.upstreamCode !== undefined) this.upstreamCode = options.upstreamCode
     if (options.carScoped === true) this.carScoped = true
+    if (options.poolExhausted === true) this.poolExhausted = true
     // The content filter names what it objected to; the adapter needs them to
     // resend the same prompt with those words disguised rather than fail.
     if (options.refusedWords !== undefined) this.refusedWords = options.refusedWords
@@ -88,5 +89,12 @@ export function asFailure(error, fallback = CODES.UNKNOWN) {
   if (error instanceof GeminiWebError) return error
   const message = error?.message ?? 'Gemini-Web request failed'
   const code = typeof error?.code === 'string' && VALID_CODES.has(error.code) ? error.code : fallback
-  return new GeminiWebError(message, code, { cause: error, retryable: error?.retryable === true })
+  return new GeminiWebError(message, code, {
+    cause: error,
+    retryable: error?.retryable === true,
+    upstreamCode: error?.upstreamCode,
+    carScoped: error?.carScoped === true,
+    poolExhausted: error?.poolExhausted === true,
+    refusedWords: error?.refusedWords,
+  })
 }

@@ -426,6 +426,7 @@ window.__ModuleLoader__.load({
       try {
         parsed = await response.json()
       } catch {
+        if (outer?.aborted === true) return { ok: false, error: 'cancelled' }
         if (response.status === 503) return { ok: false, error: 'no-credentials' }
         if (response.status === 401 || response.status === 403) return { ok: false, error: 'forbidden' }
         return { ok: false, error: 'network' }
@@ -635,7 +636,7 @@ window.__ModuleLoader__.load({
         if (body?.ok !== true) return false
         const next = pickState(body)
         setState(next)
-        const mode = scope === true ? 'none' : scope === false ? 'all' : scope
+        const mode = scope
         if (mode === 'all' || mode === 'account') {
           setBase(next.base)
           setUserToken(next.userToken)
@@ -664,7 +665,7 @@ window.__ModuleLoader__.load({
             setCarsError(body)
             return
           }
-          adopt(body, true)
+          adopt(body, 'none')
           if (Array.isArray(body.cars)) {
             setCars(body.cars.filter((car) => car && typeof car.carId === 'string'))
             carsLoadedRef.current = true
@@ -681,9 +682,9 @@ window.__ModuleLoader__.load({
         planLoadRef.current = controller
         const body = await callHost({ op: 'plan' }, controller.signal)
         if (!aliveRef.current || body.error === 'cancelled') return
+        planLoadedRef.current = true
         if (body.ok === true) {
-          adopt(body, true)
-          planLoadedRef.current = true
+          adopt(body, 'none')
         }
       }, [adopt])
 
@@ -695,7 +696,7 @@ window.__ModuleLoader__.load({
         const body = await callHost({ op: 'read' }, controller.signal)
         if (!aliveRef.current || body.error === 'cancelled') return
         if (body.ok !== true) {
-          setLoadFailure(body.error ?? 'network')
+          if (!preserveDirty) setLoadFailure(body.error ?? 'network')
           return
         }
         setLoadFailure(undefined)
@@ -774,7 +775,7 @@ window.__ModuleLoader__.load({
             ;(onErr ?? setError)(body)
             return
           }
-          adopt(body, operation === 'saveLimits' ? 'limits' : 'account')
+          adopt(body, operation === 'saveLimits' ? 'limits' : operation === 'test' ? 'none' : 'account')
           onOk?.()
         } finally {
           busyRef.current = false
@@ -799,7 +800,7 @@ window.__ModuleLoader__.load({
             setCarsError(body)
             return
           }
-          adopt(body, true)
+          adopt(body, 'none')
           setCars((prev) => Array.isArray(prev)
             ? prev.map((car) => (car.carId === carId ? { ...car, cooldownUntil: null } : car))
             : prev)
@@ -814,10 +815,10 @@ window.__ModuleLoader__.load({
         event.preventDefault()
         // The Host validates too; this only saves a round trip on the obvious,
         // in the same order the Host reports them.
-        if (base.trim().length === 0) { setError({ error: 'base-required', field: 'base' }); return }
-        if (!/^https?:\/\//i.test(base.trim())) { setError({ error: 'base-invalid', field: 'base' }); return }
-        if (userToken.trim().length === 0) { setError({ error: 'user-token-required', field: 'userToken' }); return }
-        if (password.length === 0 && state?.hasPassword !== true) { setError({ error: 'password-required', field: 'password' }); return }
+        if (base.trim().length === 0) { setError({ error: 'base-required', field: 'base' }); setNotice(undefined); return }
+        if (!/^https?:\/\//i.test(base.trim())) { setError({ error: 'base-invalid', field: 'base' }); setNotice(undefined); return }
+        if (userToken.trim().length === 0) { setError({ error: 'user-token-required', field: 'userToken' }); setNotice(undefined); return }
+        if (password.length === 0 && state?.hasPassword !== true) { setError({ error: 'password-required', field: 'password' }); setNotice(undefined); return }
         void run('save', { base, userToken, password }, () => {
           setNotice('statusOk')
           setCarsNotice(undefined)

@@ -4,7 +4,7 @@
 # the Harness web server and registers the `gemini-web` LLM route in-process.
 # There is no gateway, no local port, and nothing to configure here — the site
 # address and account are per-machine state kept in the Harness credential
-# store, set in Settings → Gemini-Web.
+# store, set in Plugins → Gemini-Web.
 #
 # The `name` must stay equal to this package's own name, so a rename is one edit
 # in two places and a fork installs under its own name.

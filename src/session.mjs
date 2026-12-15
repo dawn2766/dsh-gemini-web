@@ -111,6 +111,11 @@ export function credHash(password) {
   return createHash('sha256').update(String(password ?? '')).digest('hex').slice(0, 16)
 }
 
+/** Stable non-secret identity key for an account or persisted snapshot. */
+function accountKeyOf(account, hash = credHash(account.password)) {
+  return [account.base, account.userToken, hash, account.carType].join('\u0000')
+}
+
 /**
  * Wait on a shared promise while letting an individual caller cancel without
  * aborting the underlying single-flight build for other waiters.
@@ -238,7 +243,12 @@ export class SessionManager {
    * @param {Snapshot} [expectedSession] - when supplied, only drop if this exact session is still active.
    */
   invalidate(reason, expectedSession, { dropAuth = false } = {}) {
-    if (expectedSession !== undefined && this.current !== expectedSession) return false
+    if (expectedSession !== undefined) {
+      const sameSession = expectedSession.epoch !== undefined && this.current?.epoch !== undefined
+        ? this.current.epoch === expectedSession.epoch
+        : this.current === expectedSession
+      if (!sameSession) return false
+    }
     if (this.current !== undefined) this.options.log?.(`session dropped: ${reason}`)
     // The persisted copy is the same dead session, so it must not be adopted
     // again by the rebuild this invalidation is asking for.
@@ -294,7 +304,11 @@ export class SessionManager {
    * @returns {boolean} whether the session was restored.
    */
   restoreSession(snapshot) {
-    if (snapshot === undefined || this.current !== undefined) return false
+    if (this.controller.signal.aborted || snapshot === undefined || this.current !== undefined) return false
+    if (this.accountKey !== undefined && typeof snapshot.credHash === 'string') {
+      const snapKey = [snapshot.base, snapshot.userToken, snapshot.credHash, snapshot.carType].join('\u0000')
+      if (snapKey !== this.accountKey) return false
+    }
     if (typeof snapshot.at === 'number' && Date.now() - snapshot.at >= SESSION_TTL_MS) return false
     this.current = snapshot
     this.carId = snapshot.carId
@@ -322,9 +336,15 @@ export class SessionManager {
       return await fn(cookies, fresh)
     } catch (error) {
       if (fresh || error?.code !== CODES.AUTH || signal?.aborted) throw error
-      this.authCookies = undefined
-      this.authAt = 0
-      cookies = await this._login(account, signal)
+      if (this.authCookies === cookies) {
+        this.authCookies = undefined
+        this.authAt = 0
+      }
+      if (this.authCookies !== undefined && Date.now() - this.authAt < SESSION_TTL_MS) {
+        cookies = this.authCookies
+      } else {
+        cookies = await this._login(account, signal)
+      }
       return fn(cookies, true)
     }
   }
@@ -333,7 +353,7 @@ export class SessionManager {
   _login(account, signal) {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
     if (this.controller.signal.aborted) return Promise.reject(this.controller.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
-    const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
+    const key = accountKeyOf(account)
     const gen = this.generation
     if (this.loginPending !== undefined && this.loginPendingKey === key && this.loginPendingGen === gen) {
       return raceSignal(this.loginPending, signal)
@@ -361,7 +381,7 @@ export class SessionManager {
   /** Reset cached state when the configured account changes and return its key + password hash. */
   _syncAccount(account) {
     const hash = credHash(account.password)
-    const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
+    const key = accountKeyOf(account, hash)
     if (this.accountKey !== undefined && this.accountKey !== key) {
       this.current = undefined
       this.carId = undefined
@@ -371,6 +391,7 @@ export class SessionManager {
       this.planAt = 0
       this.discardStored = true
       this.rejectedCars.clear()
+      this.generation++
     }
     this.accountKey = key
     return { hash, key }
@@ -421,7 +442,8 @@ export class SessionManager {
    */
   async listAvailableCars(signal) {
     const account = await this._requireAccount()
-    const allCars = await this._withAuthRetry(account, signal, (cookies) => this.site.listCars(account.base, cookies, signal))
+    const combinedSignal = signal === undefined ? this.controller.signal : AbortSignal.any([signal, this.controller.signal])
+    const allCars = await this._withAuthRetry(account, combinedSignal, (cookies) => this.site.listCars(account.base, cookies, combinedSignal))
     this.deadCars()
     const now = Date.now()
     const pct = (meter) => {
@@ -450,12 +472,14 @@ export class SessionManager {
   async getPlanInfo(signal, { force = false } = {}) {
     const account = await this._requireAccount()
     if (typeof this.site.getProfile !== 'function') return null
-    const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
+    const key = accountKeyOf(account)
     if (!force && this.accountKey === key && this.plan !== undefined && Date.now() - this.planAt < PLAN_TTL_MS) {
       return this.plan
     }
-    const plan = await this._withAuthRetry(account, signal, (cookies) => this.site.getProfile(account.base, cookies, signal, { tries: 2 }))
-    if (plan !== null) {
+    const gen = this.generation
+    const combinedSignal = signal === undefined ? this.controller.signal : AbortSignal.any([signal, this.controller.signal])
+    const plan = await this._withAuthRetry(account, combinedSignal, (cookies) => this.site.getProfile(account.base, cookies, combinedSignal, { tries: 2 }))
+    if (plan !== null && !this.controller.signal.aborted && this.generation === gen && this.accountKey === key) {
       this.plan = plan
       this.planAt = Date.now()
     }
@@ -481,7 +505,12 @@ export class SessionManager {
     const gen = ++this.generation
     const combinedSignal = signal === undefined ? this.controller.signal : AbortSignal.any([signal, this.controller.signal])
     const enterTarget = (jar, fresh) => this.enter(account, jar, target, combinedSignal, gen, { freshLogin: fresh })
-    return this._withAuthRetry(account, combinedSignal, enterTarget)
+    const task = this._withAuthRetry(account, combinedSignal, enterTarget).finally(() => {
+      if (this.pending === task) this.pending = undefined
+    })
+    this.pending = task
+    this.pendingGen = gen
+    return task
   }
 
   /**
@@ -509,6 +538,7 @@ export class SessionManager {
    */
   rebuild({ force = false, signal, avoidCarIds } = {}) {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+    if (this.controller.signal.aborted) return Promise.reject(this.controller.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
     // Join a build of the same generation only: after an invalidation the running
     // build is answering about a session that no longer exists.
     if (this.pending !== undefined && this.pendingGen === this.generation) return raceSignal(this.pending, signal)
@@ -622,7 +652,7 @@ export class SessionManager {
       candidates = usable
         .filter((car) => !rejected.has(car.carID) && !avoidCarIds?.has(car.carID))
         .sort((a, b) => (this.rejectedCars.get(a.carID) ?? 0) - (this.rejectedCars.get(b.carID) ?? 0))
-      if (candidates.length === 0) throw new GeminiWebError('every usable car was refused', CODES.SERVER)
+      if (candidates.length === 0) throw new GeminiWebError('every usable car was refused', CODES.SERVER, { poolExhausted: true })
       maxAttempts = MAX_COOLDOWN_PROBES
       this.options.log?.(`all ${usable.length} usable cars are in local cooldown; retrying the earliest-expiring ones`)
     }
@@ -639,7 +669,7 @@ export class SessionManager {
         this.options.log?.(`car ${car.carID} refused: ${error?.message ?? 'unknown'}`)
       }
     }
-    throw lastError ?? new GeminiWebError('every usable car was refused', CODES.SERVER)
+    throw lastError ?? new GeminiWebError('every usable car was refused', CODES.SERVER, { poolExhausted: true })
   }
 
   /**

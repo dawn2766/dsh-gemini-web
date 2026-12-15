@@ -459,8 +459,9 @@ DSH's global tool registry, two Gemini-Web-only virtual tools are injected into
 - **A replayed history re-uploads every image it covers**, so a very long
   image-heavy conversation pays that upload again after a restart. Full replay
   preserves the active conversation surface without silent truncation, relying on
-  the 400K window, harness compaction, the `10 MiB` encoded body cap, and the
-  `300 KiB` large-replay refusal guard.
+  the 400K window, harness compaction, the `660 KiB` / `750 KiB` single-turn
+  replay ceiling (with old tool-output slimming and rolling summary fallback),
+  the `10 MiB` encoded body cap, and the `300 KiB` large-replay refusal guard.
 - **Token counts are estimates.** The site reports none, so usage is derived from
   character counts to keep the meter populated without pretending to measure.
 - **Snapshots expire after 20 h**, comfortably inside the cookie's own day, so a

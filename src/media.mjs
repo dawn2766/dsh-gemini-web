@@ -159,6 +159,7 @@ export async function readLocalMediaFileDetailed(entry, signal) {
         data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
         mediaType: entry.mediaType,
         name: entry.name,
+        path: entry.path,
       },
     }
   } catch (error) {
