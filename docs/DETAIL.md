@@ -223,8 +223,8 @@ sentence.
    replays raise `CONTEXT_WINDOW_EXCEEDED` (triggering compaction), refusals
    raise `CONTENT_REFUSED`, and fallbacks raise non-retryable `UNKNOWN` (outside
    `providerRetryPolicy.retryableCodes`, avoiding 20× outer retries). Broken or
-   `[invalid URL]`-corrupted tool envelopes get a one-shot corrective retry in
-   the same thread.
+   `[invalid URL]`-corrupted tool envelopes—and unrepaired `[invalid URL]` prose
+   responses—get a one-shot corrective retry in the same thread.
 3. **First 40 characters held back.** Both the envelope and the refusal are
    recognizable from the first characters, so text streams only once it is
    plainly prose.
@@ -296,7 +296,8 @@ Before surfacing a failure to the harness, `run()` walks a 6-tier recovery ladde
 (only while no text has streamed yet):
 
 1. **Request-fixable**: `CONTENT_REFUSED` respells flagged words (≤3 rounds);
-   malformed or `[invalid URL]`-corrupted tool envelopes retry once in-thread.
+   malformed or `[invalid URL]`-corrupted tool envelopes and unrepaired
+   `[invalid URL]` prose responses retry once in-thread.
 2. **Thread-scoped**: `1097`, threaded `3`, or threaded empty/canned responses
    call `resetThread()` once on the same car without discarding it.
 3. **Transport blip**: `TRANSPORT` pauses briefly (400–800 ms jittered) and

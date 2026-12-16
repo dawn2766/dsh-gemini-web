@@ -519,6 +519,17 @@ const MALFORMED_ENVELOPE_RETRY_PROMPT = 'Your previous tool_calls JSON was malfo
 /** One-shot corrective prompt when upstream Gemini-Web corrupts tool_calls arguments with `[invalid URL]` or `/search?q=` rewrites. */
 const INVALID_URL_RETRY_PROMPT = 'Upstream Gemini-Web corrupted a URL, domain, IP, filename, dotted identifier, or angle-bracketed token in your previous tool_calls arguments (replacing it with "[invalid URL]" or a "/search?q=..." link). Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Inside JSON string values, escape "." as \\u002e, ":" as \\u003a, "<" as \\u003c, and ">" as \\u003e (for example: Date\\u002enow, target\\u002eis_file, file\\u002emd, \\u003cpath\\u003apath\\u003e, http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897) so JSON.parse restores the exact original text.'
 
+/** Escape rule shared by prose `[invalid URL]` retry prompts; client restores these escapes before display. */
+const PROSE_INVALID_URL_ESCAPE_RULE = 'In any filename, dotted identifier, domain, IP, URL, or angle-bracketed token that could trigger the filter, escape "." as \\u002e, ":" as \\u003a, "<" as \\u003c, and ">" as \\u003e (for example: file\\u002emd, Date\\u002enow, http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897); the client automatically restores these escapes before displaying your reply.'
+
+/** One-shot corrective prompt when upstream Gemini-Web corrupts prose output with `[invalid URL]`. */
+function proseInvalidUrlRetryPrompt(deliveredTail = '') {
+  if (deliveredTail.length === 0) {
+    return `Upstream Gemini-Web corrupted part of your previous response by replacing a URL, domain, IP, filename, dotted identifier, or angle-bracketed token with "[invalid URL]". Reply again with the complete answer directly (do not apologize or mention this retry). ${PROSE_INVALID_URL_ESCAPE_RULE}`
+  }
+  return `Upstream Gemini-Web corrupted part of your previous response with "[invalid URL]" after the already-delivered prefix ending with:\n${wrapTag('delivered_tail', deliveredTail)}\nContinue seamlessly from immediately after that exact ending without repeating already-delivered text, apologizing, or mentioning this retry. ${PROSE_INVALID_URL_ESCAPE_RULE}`
+}
+
 /**
  * Reasoning efforts the named models accept.
  *
@@ -1429,6 +1440,36 @@ function looksLikeLocalPath(raw, { cwd, existsCache, hasAngles = false, getLabel
 
 /** Literal placeholder Gemini-Web's server-side URL filter substitutes for ccTLD-like filenames (`.md`, `.py`, etc.). */
 const INVALID_URL_TOKEN = '[invalid URL]'
+const RE_PROSE_URL_ESCAPE = /\\u00(?:2[eE]|3[aAcCeE])/g
+const RE_TRAILING_PROSE_ESCAPE = /\\(?:u(?:0(?:0(?:[23])?)?)?)?$/
+const PROSE_URL_ESCAPE_MAP = { '2e': '.', '3a': ':', '3c': '<', '3e': '>' }
+
+/** Decode `\u002e`/`\u003a`/`\u003c`/`\u003e` escapes emitted on a prose `[invalid URL]` retry turn. */
+function decodeProseUrlEscapes(text) {
+  if (typeof text !== 'string' || !text.includes('\\u00')) return text
+  return text.replace(RE_PROSE_URL_ESCAPE, (m) => PROSE_URL_ESCAPE_MAP[m.slice(4).toLowerCase()])
+}
+
+/** Hold back a partial trailing `\u002e`/`\u003a`/`\u003c`/`\u003e` escape across stream chunk boundaries. */
+function trimIncompleteEscape(text) {
+  const start = Math.max(0, text.length - 5)
+  const bs = text.indexOf('\\', start)
+  if (bs === -1) return text
+  return RE_TRAILING_PROSE_ESCAPE.test(text.slice(bs)) ? text.slice(0, bs) : text
+}
+
+/** Strip an accidental repeated prefix when a mid-stream prose retry continues from `committed`. */
+function trimContinuationOverlap(committed, continuation) {
+  if (committed.length === 0 || continuation.length === 0) return continuation
+  if (continuation.startsWith(committed)) return continuation.slice(committed.length)
+  const maxOverlap = Math.min(committed.length, continuation.length, 160)
+  for (let len = maxOverlap; len >= 4; len--) {
+    if (continuation.startsWith(committed.slice(committed.length - len))) {
+      return continuation.slice(len)
+    }
+  }
+  return continuation
+}
 
 /**
  * Repair Markdown link labels corrupted by Gemini-Web's `[invalid URL]` filter
@@ -2373,6 +2414,11 @@ export class GeminiWebAdapter {
     let emittedRawLen = 0
     let emittedRawPrefix = ''
     let streamedText = ''
+    const allowInvalidUrlToken = latestDirectUserText(options.messages).includes(INVALID_URL_TOKEN)
+    let proseInvalidUrlRetried = false
+    let proseDecodeEscapes = false
+    let proseOverlapPending = false
+    let suppressRoundStream = false
     /** Per-turn cache of filesystem existence checks for link restoration. */
     const linkExistsCache = new Map()
     const linkOptsFor = (prefix = '') => ({
@@ -2381,6 +2427,24 @@ export class GeminiWebAdapter {
       existsCache: linkExistsCache,
       prefix,
     })
+    const formatProseSlice = (rawSlice, prefix = '') => restoreLocalLinks(
+      proseDecodeEscapes ? decodeProseUrlEscapes(rawSlice) : rawSlice,
+      linkOptsFor(prefix),
+    )
+    const restoreRoundText = (rawText) => {
+      if (rawText.startsWith(emittedRawPrefix)) {
+        let tail = formatProseSlice(rawText.slice(emittedRawLen), emittedRawPrefix.slice(-160))
+        if (roundStreamedText.length === 0 && proseOverlapPending) {
+          tail = trimContinuationOverlap(committedText, tail)
+        }
+        return roundStreamedText + tail
+      }
+      let full = formatProseSlice(rawText)
+      if (roundStreamedText.length === 0 && proseOverlapPending) {
+        full = trimContinuationOverlap(committedText, full)
+      }
+      return reconcileRewrittenTail(roundStreamedText, full)
+    }
     // The answer's first characters decide what it is, so nothing streams until
     // that is known — a retried apology must not leak, nor an envelope as prose.
     let holding = true
@@ -2422,13 +2486,27 @@ export class GeminiWebAdapter {
       if (holding) {
         if (update.text.trimStart().length < HOLD_BACK) return
         if ((hasTools && mayBeEnvelope(update.text)) || mayBeApology(update.text)) return
+        if (proseOverlapPending) {
+          const decodedHead = formatProseSlice(trimIncompleteEscape(update.text))
+          if (decodedHead.length > 0 && (committedText.startsWith(decodedHead) || (decodedHead.length < 160 && committedText.slice(-160).includes(decodedHead)))) return
+        }
         holding = false
       }
+      if (suppressRoundStream) return
       // Fast incremental path: only scan the newly arrived suffix when the raw prefix is unchanged.
       if (update.text.startsWith(emittedRawPrefix)) {
-        const safeRawTail = trimIncompleteLink(update.text.slice(emittedRawLen))
+        let safeRawTail = trimIncompleteLink(update.text.slice(emittedRawLen))
+        if (proseDecodeEscapes) safeRawTail = trimIncompleteEscape(safeRawTail)
         if (safeRawTail.length === 0) return
-        const delta = restoreLocalLinks(safeRawTail, linkOptsFor(emittedRawPrefix.slice(-160)))
+        let delta = formatProseSlice(safeRawTail, emittedRawPrefix.slice(-160))
+        if (!proseInvalidUrlRetried && !allowInvalidUrlToken && delta.includes(INVALID_URL_TOKEN)) {
+          suppressRoundStream = true
+          return
+        }
+        if (roundStreamedText.length === 0 && proseOverlapPending) {
+          proseOverlapPending = false
+          delta = trimContinuationOverlap(committedText, delta)
+        }
         emittedRawLen += safeRawTail.length
         emittedRawPrefix = update.text.slice(0, emittedRawLen)
         if (delta.length > 0) {
@@ -2445,20 +2523,30 @@ export class GeminiWebAdapter {
         return
       }
       // Fallback when upstream rewrote an earlier prefix mid-stream.
-      const restoredFull = restoreLocalLinks(update.text, linkOptsFor())
+      const rawForFull = proseDecodeEscapes ? trimIncompleteEscape(update.text) : update.text
+      const restoredFull = formatProseSlice(rawForFull)
       const trimmedFull = trimIncompleteLink(restoredFull)
-      const safeText = reconcileRewrittenTail(roundStreamedText, trimmedFull)
+      const candidate = roundStreamedText.length === 0 && proseOverlapPending
+        ? trimContinuationOverlap(committedText, trimmedFull)
+        : trimmedFull
+      const safeText = reconcileRewrittenTail(roundStreamedText, candidate)
       if (safeText.length > roundStreamedText.length && safeText.startsWith(roundStreamedText)) {
+        const newDelta = safeText.slice(roundStreamedText.length)
+        if (!proseInvalidUrlRetried && !allowInvalidUrlToken && newDelta.includes(INVALID_URL_TOKEN)) {
+          suppressRoundStream = true
+          return
+        }
+        if (roundStreamedText.length === 0 && proseOverlapPending) proseOverlapPending = false
         if (!textStarted) {
           textStarted = true
           textIndex = nextIndex++
           push({ type: 'block-start', index: textIndex, blockType: 'text' })
         }
-        push({ type: 'text-delta', index: textIndex, text: safeText.slice(roundStreamedText.length) })
+        push({ type: 'text-delta', index: textIndex, text: newDelta })
         roundStreamedText = safeText
         streamedText = committedText + roundStreamedText
         textSent = streamedText.length
-        if (trimmedFull.length === restoredFull.length) {
+        if (trimmedFull.length === restoredFull.length && rawForFull.length === update.text.length) {
           emittedRawPrefix = update.text
           emittedRawLen = update.text.length
         }
@@ -2496,6 +2584,7 @@ export class GeminiWebAdapter {
         holding = true
         emittedRawLen = 0
         emittedRawPrefix = ''
+        suppressRoundStream = false
       }
       let raw
       let replayHistoryEntries = []
@@ -2690,6 +2779,7 @@ export class GeminiWebAdapter {
       thread = undefined
       threaded = false
       pendingThreadedPrompt = undefined
+      proseDecodeEscapes = false
       uploadedFor = undefined
       if (!attachmentsFullReplay) images = undefined
     }
@@ -2732,6 +2822,7 @@ export class GeminiWebAdapter {
       thread = undefined
       threaded = false
       pendingThreadedPrompt = undefined
+      proseDecodeEscapes = false
       uploadedFor = undefined
       try {
         session = dropped === false
@@ -3003,6 +3094,31 @@ export class GeminiWebAdapter {
           continueThreaded(turn, wrapTag('current_turn', missingArgsRetryPrompt(missingArgsSummary)))
           continue
         }
+        if (
+          !hasMedia
+          && turnCalls === undefined
+          && !proseInvalidUrlRetried
+          && !allowInvalidUrlToken
+          && turn.conv
+          && turn.resp
+          && !(roundStreamedText.length === 0 && hasTools && looksLikeBrokenEnvelope(turn.text))
+          && turn.text.includes(INVALID_URL_TOKEN)
+        ) {
+          const restored = restoreRoundText(turn.text)
+          if (restored.includes(INVALID_URL_TOKEN)) {
+            proseInvalidUrlRetried = true
+            proseDecodeEscapes = true
+            suppressRoundStream = false
+            if (roundStreamedText.length > 0) {
+              committedText = streamedText
+              roundStreamedText = ''
+              proseOverlapPending = true
+            }
+            this.options.log?.(`retrying prose corrupted by upstream ${INVALID_URL_TOKEN} once${committedText.length > 0 ? ' (continuation)' : ''}`)
+            continueThreaded(turn, wrapTag('current_turn', proseInvalidUrlRetryPrompt(committedText.slice(-160))))
+            continue
+          }
+        }
         if (internalTools.length === 0 || turnCalls === undefined) {
           finalParsedCalls = turnCalls
           return turn
@@ -3206,6 +3322,9 @@ export class GeminiWebAdapter {
         emittedRawLen = 0
         emittedRawPrefix = ''
         holding = true
+        suppressRoundStream = false
+        proseDecodeEscapes = false
+        proseOverlapPending = false
         sameCarRetried = false
         platformCarSwitches = 0
         apologies = 0
@@ -3276,9 +3395,7 @@ export class GeminiWebAdapter {
       this.options.log?.(`malformed tool_calls envelope (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
       throw new GeminiWebError('malformed or truncated tool_calls envelope', CODES.MALFORMED, { retryable: true })
     }
-    const roundRestoredText = result.text.startsWith(emittedRawPrefix)
-      ? roundStreamedText + restoreLocalLinks(result.text.slice(emittedRawLen), linkOptsFor(emittedRawPrefix.slice(-160)))
-      : reconcileRewrittenTail(roundStreamedText, restoreLocalLinks(result.text, finalLinkOpts))
+    const roundRestoredText = restoreRoundText(result.text)
     const restoredText = committedText + roundRestoredText
     let answer = calls === undefined ? restoredText : ''
     let presentCall

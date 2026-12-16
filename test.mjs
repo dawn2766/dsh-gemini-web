@@ -6396,6 +6396,139 @@ await check('persistent single-car HTTP 500 cools down on proven failover and on
   assert.equal(mgr2.recordServerError('car-c'), 0)
 })
 
+await check('adapter intercepts and retries prose corrupted by upstream [invalid URL] at most once (full + mid-stream continuation)', async () => {
+  const makeSessions = () => ({
+    ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+    warm() {}, invalidate() {},
+    rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+    discardCar() {},
+  })
+  const collect = async (adapter, userText) => {
+    const deltas = []
+    let endText = ''
+    for await (const c of adapter.generate({
+      model: 'gemini-neon',
+      messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+    })) {
+      if (c.type === 'text-delta') deltas.push(c.text)
+      if (c.type === 'block-end' && c.block?.type === 'text') endText = c.block.text
+    }
+    return { deltas, joined: deltas.join(''), endText }
+  }
+
+  // 1. Early/unstreamed prose corruption: full retry with \u002e/\u003a/\u003c/\u003e decoding across split chunks.
+  const prompts1 = []
+  const logs1 = []
+  let calls1 = 0
+  const adapter1 = new GeminiWebAdapter({
+    sessions: makeSessions(),
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    log: (m) => logs1.push(m),
+    site: {
+      streamTurn: async (_s, payload, onGrow) => {
+        prompts1.push(payload.inner[0][0])
+        calls1++
+        if (calls1 === 1) {
+          const bad = 'Open [invalid URL] and inspect [invalid URL] for the endpoint.'
+          onGrow?.({ steps: [], text: bad, media: [] })
+          return { text: bad, steps: [], conv: 'c-p1', resp: 'r-p1-1', media: [] }
+        }
+        const p1 = 'Open config\\u002emd and inspect http\\u003a//127\\u00'
+        const p2 = `${p1}2e0\\u002e0\\u002e1\\u003a7897 \\u003cpath\\u003e for the endpoint.`
+        onGrow?.({ steps: [], text: p1, media: [] })
+        onGrow?.({ steps: [], text: p2, media: [] })
+        return { text: p2, steps: [], conv: 'c-p1', resp: 'r-p1-2', media: [] }
+      },
+    },
+  })
+  const r1 = await collect(adapter1, 'where is the config?')
+  assert.equal(prompts1.length, 2)
+  assert.ok(prompts1[1].includes('\\u002e'), 'prose retry prompt instructs \\u002e escaping')
+  assert.ok(!prompts1[1].includes('<delivered_tail>'), 'unstreamed retry requests complete answer')
+  assert.equal(r1.joined, 'Open config.md and inspect http://127.0.0.1:7897 <path> for the endpoint.')
+  assert.equal(r1.endText, r1.joined)
+  assert.ok(r1.deltas.every((d) => !d.includes('[invalid URL]') && !d.includes('\\u00')), 'no raw [invalid URL] or escape leaked')
+  assert.ok(logs1.some((l) => l.includes('retrying prose corrupted by upstream [invalid URL] once')))
+
+  // 2. Mid-stream prose corruption: suppresses [invalid URL], retries once as continuation, strips repeated tail.
+  const prompts2 = []
+  let calls2 = 0
+  const lead = 'First verify the local service configuration and then connect directly to '
+  const adapter2 = new GeminiWebAdapter({
+    sessions: makeSessions(),
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      streamTurn: async (_s, payload, onGrow) => {
+        prompts2.push(payload.inner[0][0])
+        calls2++
+        if (calls2 === 1) {
+          onGrow?.({ steps: [], text: lead, media: [] })
+          const bad = `${lead}[invalid URL] and check logs.`
+          onGrow?.({ steps: [], text: bad, media: [] })
+          return { text: bad, steps: [], conv: 'c-p2', resp: 'r-p2-1', media: [] }
+        }
+        // Model accidentally repeats the last phrase of `lead` before continuing.
+        const cont1 = 'connect directly to http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897'
+        const cont2 = `${cont1} and check logs.`
+        onGrow?.({ steps: [], text: cont1, media: [] })
+        onGrow?.({ steps: [], text: cont2, media: [] })
+        return { text: cont2, steps: [], conv: 'c-p2', resp: 'r-p2-2', media: [] }
+      },
+    },
+  })
+  const r2 = await collect(adapter2, 'how do I connect?')
+  assert.equal(prompts2.length, 2)
+  assert.ok(prompts2[1].includes('<delivered_tail>'), 'mid-stream retry provides delivered_tail for continuation')
+  assert.equal(r2.joined, `${lead}http://127.0.0.1:7897 and check logs.`)
+  assert.equal(r2.endText, r2.joined)
+  assert.ok(r2.deltas.every((d) => !d.includes('[invalid URL]')), 'no [invalid URL] leaked during mid-stream continuation')
+
+  // 3. Capped at 1 retry even if the retry turn still contains [invalid URL].
+  let calls3 = 0
+  const adapter3 = new GeminiWebAdapter({
+    sessions: makeSessions(),
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      streamTurn: async (_s, _p, onGrow) => {
+        calls3++
+        const bad = `Attempt ${calls3}: see [invalid URL] for the full reference documentation.`
+        onGrow?.({ steps: [], text: bad, media: [] })
+        return { text: bad, steps: [], conv: 'c-p3', resp: `r-p3-${calls3}`, media: [] }
+      },
+    },
+  })
+  const r3 = await collect(adapter3, 'show reference')
+  assert.equal(calls3, 2, 'prose [invalid URL] retries at most once per request')
+  assert.equal(r3.endText, 'Attempt 2: see [invalid URL] for the full reference documentation.')
+
+  // 4. No false retry when restoreLocalLinks already repairs the label, or user explicitly mentions [invalid URL].
+  let calls4 = 0
+  const adapter4 = new GeminiWebAdapter({
+    sessions: makeSessions(),
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      streamTurn: async (_s, _p, onGrow) => {
+        calls4++
+        const text = calls4 === 1
+          ? 'Read [guide.md](<docs/guide.md>) for the complete setup instructions.'
+          : 'Yes, Gemini-Web sometimes outputs [invalid URL] when a filename looks like a domain.'
+        onGrow?.({ steps: [], text, media: [] })
+        return { text, steps: [], conv: `c-p4-${calls4}`, resp: `r-p4-${calls4}`, media: [] }
+      },
+    },
+  })
+  const r4a = await collect(adapter4, 'where is the guide?')
+  assert.equal(calls4, 1, 'repaired local link label does not trigger retry')
+  assert.equal(r4a.endText, 'Read [guide.md](<docs/guide.md>) for the complete setup instructions.')
+  const r4b = await collect(adapter4, 'why does [invalid URL] appear?')
+  assert.equal(calls4, 2, 'user mention of [invalid URL] does not trigger retry')
+  assert.ok(r4b.endText.includes('[invalid URL]'))
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch
