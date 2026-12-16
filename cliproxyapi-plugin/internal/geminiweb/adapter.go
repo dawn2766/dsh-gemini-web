@@ -213,6 +213,7 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 		uploadedCarID    string
 		uploadedCount    int
 		avoidCarIDs      = make(map[string]struct{})
+		serverFailedCars = make(map[string]struct{})
 		rollingMaskedLen int
 		rollingFlagged   int
 		rollingChunks    int
@@ -503,12 +504,28 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 						forceReplay = true
 						continue
 					}
-					if ok && (gwErr.Code == CodeTimeout || (gwErr.Code == CodeServer && gwErr.Retryable)) && platformSwitches < 1 && carSwitches < MaxCarSwitches {
+					if ok && gwErr.Code == CodeTimeout && platformSwitches < 1 && carSwitches < MaxCarSwitches {
 						platformSwitches++
 						carSwitches++
-						switchCar(sess, CarCooldownForErr(gwErr))
+						switchCar(sess, 0)
 						forceReplay = true
 						continue
+					}
+					if ok && gwErr.Code == CodeServer && gwErr.Retryable {
+						serverTTL := a.Sessions.RecordServerError(sess.CarID)
+						if platformSwitches < 1 && carSwitches < MaxCarSwitches {
+							platformSwitches++
+							carSwitches++
+							if serverTTL == 0 && sess.CarID != "" {
+								serverFailedCars[sess.CarID] = struct{}{}
+							}
+							switchCar(sess, serverTTL)
+							forceReplay = true
+							continue
+						}
+						if serverTTL > 0 {
+							a.Sessions.DropCarIf(sess.CarID, sess.SessionEpoch, serverTTL)
+						}
 					}
 					cleanupBadCar(sess, uploadErr)
 					return nil, uploadErr
@@ -680,14 +697,25 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				}
 				if gwErr.Retryable {
 					isPlatform := gwErr.UpstreamCode != UpstreamCodeThreadDead
+					serverTTL := CarCooldownForErr(gwErr)
+					if isPlatform && serverTTL == 0 {
+						serverTTL = a.Sessions.RecordServerError(sess.CarID)
+					}
 					if (!isPlatform || platformSwitches < 1) && carSwitches < MaxCarSwitches {
 						if isPlatform {
 							platformSwitches++
+							if serverTTL == 0 && sess.CarID != "" {
+								serverFailedCars[sess.CarID] = struct{}{}
+							}
 						}
 						carSwitches++
-						switchCar(sess, CarCooldownForErr(gwErr))
+						switchCar(sess, serverTTL)
 						forceReplay = true
 						continue
+					}
+					if serverTTL > 0 {
+						a.Sessions.DropCarIf(sess.CarID, sess.SessionEpoch, serverTTL)
+						return nil, err
 					}
 				}
 				cleanupBadCar(sess, err)
@@ -869,6 +897,14 @@ func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallba
 				return nil, cannedErr()
 			}
 			continue
+		}
+
+		a.Sessions.ClearServerError(sess.CarID)
+		for badCarID := range serverFailedCars {
+			if badCarID != sess.CarID {
+				a.Sessions.DropCar(badCarID, TransientCarTTL)
+			}
+			delete(serverFailedCars, badCarID)
 		}
 
 		// Flush remaining reasoning & text if not a tool-call turn.

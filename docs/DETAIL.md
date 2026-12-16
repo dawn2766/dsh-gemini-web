@@ -166,7 +166,10 @@ The site's account pool offers many "cars". Three rules matter:
   `RATE_LIMIT` cools for **2 min** (`TRANSIENT_CAR_TTL_MS`), and `carScoped` entry
   failures cool for **10 min** (`DEAD_CAR_TTL_MS`). Platform/transient errors
   (`TIMEOUT`, `TRANSPORT`, non-`carScoped` `SERVER`, `EMPTY`, canned responses) return
-  `0` and only use request-scoped `avoidCarIds` so they never poison healthy cars.
+  `0` and only use request-scoped `avoidCarIds` so one-shot platform outages never
+  poison healthy cars; a car that hits 2 consecutive retryable `SERVER` (5xx) errors
+  within 2 min—or fails with 5xx while another car succeeds on the same turn—is
+  cooled for **2 min** (`TRANSIENT_CAR_TTL_MS`) so retries do not loop back to it.
   A cooldown only orders the pool, it never vetoes it: when every usable car is
   cooled, up to 2 earliest-expiring ones are probed and the site's own answer
   decides. Only the site reporting zero usable cars fails with non-retryable

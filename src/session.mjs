@@ -62,6 +62,9 @@ export const QUOTA_CAR_TTL_MS = 60 * 60 * 1000
  */
 export const TRANSIENT_CAR_TTL_MS = 2 * 60 * 1000
 
+/** Consecutive retryable 5xx hits on the same car within TRANSIENT_CAR_TTL_MS before cooling it. */
+const SERVER_ERROR_COOLDOWN_THRESHOLD = 2
+
 /**
  * Strict allowlist mapping a confirmed car-level failure to its local cooldown.
  * Platform/transient errors (TRANSPORT, TIMEOUT, non-carScoped SERVER, EMPTY,
@@ -194,6 +197,8 @@ export class SessionManager {
     this.controller = new AbortController()
     /** Cars recently found dead, with when, so a rebuild skips them. */
     this.rejectedCars = new Map()
+    /** Per-car consecutive retryable 5xx streaks: carId -> { count, at }. */
+    this.serverErrors = new Map()
     /** Cached Gemini subscription plan summary from `/frontend-api/getme`. */
     this.plan = undefined
     /** Timestamp when {@link plan} was fetched. */
@@ -281,6 +286,33 @@ export class SessionManager {
     if (carId === undefined || !(ttlMs > 0)) return
     if (this.carId === carId) this.carId = undefined
     this.rejectedCars.set(carId, Date.now() + ttlMs)
+    this.serverErrors.delete(carId)
+  }
+
+  /**
+   * Record a retryable 5xx/server failure on one car.
+   * Returns TRANSIENT_CAR_TTL_MS once the same car hits consecutive 5xx within
+   * the window; a single 5xx returns 0 so one-shot platform outages do not
+   * poison the pool.
+   * @param {string | undefined} carId - failing car id.
+   * @returns {number} cooldown in milliseconds (0 until threshold is reached).
+   */
+  recordServerError(carId) {
+    if (!carId) return 0
+    const now = Date.now()
+    const prev = this.serverErrors.get(carId)
+    const count = prev !== undefined && now - prev.at <= TRANSIENT_CAR_TTL_MS ? prev.count + 1 : 1
+    if (count >= SERVER_ERROR_COOLDOWN_THRESHOLD) {
+      this.serverErrors.delete(carId)
+      return TRANSIENT_CAR_TTL_MS
+    }
+    this.serverErrors.set(carId, { count, at: now })
+    return 0
+  }
+
+  /** Clear consecutive server-error tracking for a car after a successful turn. */
+  clearServerError(carId) {
+    if (carId) this.serverErrors.delete(carId)
   }
 
   /** Merge refreshed response cookies into the active session if carId still owns it. */
@@ -296,6 +328,7 @@ export class SessionManager {
    */
   clearRejectedCars() {
     this.rejectedCars.clear()
+    this.serverErrors.clear()
   }
 
   /**
@@ -528,6 +561,7 @@ export class SessionManager {
     this.plan = undefined
     this.planAt = 0
     this.rejectedCars.clear()
+    this.serverErrors.clear()
     this.loginPending = undefined
   }
 

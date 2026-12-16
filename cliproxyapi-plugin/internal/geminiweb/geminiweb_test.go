@@ -1936,4 +1936,102 @@ func TestAdapterEveryCarApologyClassification(t *testing.T) {
 			t.Fatalf("expected corrective retry wrapped in <current_turn>, got %q", prompts)
 		}
 	})
+
+	t.Run("Single-car HTTP 500 cools on proven failover and repeated 5xx reaches healthy third car", func(t *testing.T) {
+		var mu sync.Mutex
+		var seen []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/frontend-api/login":
+				w.Header().Add("Set-Cookie", "share-session=abc; Path=/")
+				_, _ = w.Write([]byte(`{"code":1}`))
+			case "/frontend-api/geminiCarpage":
+				_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","status":1,"usage":{"five_hour":{"remaining_percent":90}}},{"carID":"car-2","status":1,"usage":{"five_hour":{"remaining_percent":80}}},{"carID":"car-3","status":1,"usage":{"five_hour":{"remaining_percent":70}}}],"total":3}}`))
+			case "/auth/loginSession":
+				carID := r.URL.Query().Get("carid")
+				w.Header().Add("Set-Cookie", "car="+carID+"; Path=/")
+				_, _ = w.Write([]byte(`{"code":1,"data":"/app"}`))
+			case "/app/":
+				_, _ = w.Write([]byte(`<html>"SNlM0e":"at_tok","FdrFJe":"fsid_tok","cfb2h":"bl_tok"</html>`))
+			case rpcPath:
+				carCookie, _ := r.Cookie("car")
+				carID := ""
+				if carCookie != nil {
+					carID = carCookie.Value
+				}
+				mu.Lock()
+				seen = append(seen, carID)
+				mu.Unlock()
+				if carID != "car-3" {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte("internal server error"))
+					return
+				}
+				payload, _ := json.Marshal([]any{nil, []any{"c3", "r3"}, nil, nil, []any{[]any{"rc_3", []any{"ok from car-3"}}}})
+				wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(payload)}})
+				_, _ = fmt.Fprintf(w, ")]}'\n100\n%s\n", string(wrapper))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client, _ := NewSiteClient("")
+		sessions := NewSessionManager(client, AccountConfig{Base: srv.URL, UserToken: "u", Password: "p"}, filepath.Join(t.TempDir(), "s.json"))
+		adapter := NewAdapter(client, sessions, "zh-CN")
+		req := ChatRequest{Model: "gemini-auto", Messages: []ChatMessage{{Role: "user", Content: "hello"}}}
+
+		// Turn 1: car-1 -> car-2 both 500; 0 cooled (platform-outage safe).
+		if _, err := adapter.Complete(context.Background(), req, StreamCallbacks{}); err == nil {
+			t.Fatal("expected turn 1 to fail with 500")
+		}
+		sessions.mu.Lock()
+		c1 := len(sessions.cooldowns)
+		sessions.mu.Unlock()
+		if c1 != 0 {
+			t.Fatalf("expected 0 cooled cars after first 500 round, got %d", c1)
+		}
+
+		// Turn 2: car-2 and car-1 hit 2nd consecutive 500 -> both cooled.
+		if _, err := adapter.Complete(context.Background(), req, StreamCallbacks{}); err == nil {
+			t.Fatal("expected turn 2 to fail with 500")
+		}
+		sessions.mu.Lock()
+		_, cooled1 := sessions.cooldowns["car-1"]
+		_, cooled2 := sessions.cooldowns["car-2"]
+		sessions.mu.Unlock()
+		if !cooled1 || !cooled2 {
+			t.Fatalf("expected car-1 and car-2 cooled after 2nd 500, got car-1=%v car-2=%v", cooled1, cooled2)
+		}
+
+		// Turn 3: skips cooled car-1/car-2 and succeeds on car-3.
+		res, err := adapter.Complete(context.Background(), req, StreamCallbacks{})
+		if err != nil || res.Content != "ok from car-3" {
+			t.Fatalf("expected turn 3 to succeed on car-3, got res=%+v err=%v", res, err)
+		}
+
+		// Proven failover: reset cooldowns and make car-1 fail 500 while car-3 succeeds -> car-1 cooled.
+		sessions.mu.Lock()
+		delete(sessions.cooldowns, "car-1")
+		delete(sessions.serverErrors, "car-1")
+		sessions.session = nil
+		sessions.rememberedCar = "car-1"
+		sessions.mu.Unlock()
+		res2, err2 := adapter.Complete(context.Background(), req, StreamCallbacks{})
+		if err2 != nil || res2.Content != "ok from car-3" {
+			t.Fatalf("expected failover to car-3, got res=%+v err=%v", res2, err2)
+		}
+		sessions.mu.Lock()
+		_, provenCooled := sessions.cooldowns["car-1"]
+		sessions.mu.Unlock()
+		if !provenCooled {
+			t.Fatal("expected car-1 to be cooled after car-3 succeeded on the same turn")
+		}
+		mu.Lock()
+		gotSeen := strings.Join(seen, ",")
+		mu.Unlock()
+		if gotSeen != "car-1,car-2,car-2,car-1,car-3,car-1,car-3" {
+			t.Fatalf("unexpected car sequence: %s", gotSeen)
+		}
+	})
 }

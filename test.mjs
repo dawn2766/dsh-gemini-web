@@ -6325,6 +6325,77 @@ await check('v2.5.2 audit fixes: epoch invalidate after updateCookies, dispose/r
   assert.ok(slimCalls[0].includes('tool output middle pruned'), 'pruned marker present in slimmed replay')
 })
 
+await check('persistent single-car HTTP 500 cools down on proven failover and on repeated 5xx without poisoning one-shot platform outages', async () => {
+  // 1. Proven single-car 500: car-a hits 500, car-b succeeds -> car-a is cooled for TRANSIENT_CAR_TTL_MS.
+  const makeMgr = (cars) => new SessionManager({
+    readAccount: async () => ({ base: 'https://x', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+    site: {
+      login: async () => ['sid=1'],
+      listCars: async () => cars.map((carID, i) => ({ carID, status: 1, usage: { five_hour: { remaining_percent: 90 - i * 10 } } })),
+      enterCar: async (_b, _c, carId) => [`car=${carId}`],
+      pageTokens: async () => ({ tokens: { at: 'a', fsid: 'f', bl: 'b' }, cookies: ['c=1'] }),
+    },
+  })
+  const mgr1 = makeMgr(['car-a', 'car-b'])
+  const seen1 = []
+  const adapter1 = new GeminiWebAdapter({
+    sessions: mgr1,
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      streamTurn: async (s) => {
+        seen1.push(s.carId)
+        if (s.carId === 'car-a') throw new GeminiWebError('StreamGenerate HTTP 500', CODES.SERVER, { retryable: true })
+        return { text: 'ok from car-b', steps: [], conv: 'c2', resp: 'r2', media: [] }
+      },
+    },
+  })
+  let out1 = ''
+  for await (const chunk of adapter1.generate({ model: 'gemini-auto', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+    if (chunk.type === 'text-delta') out1 += chunk.text
+  }
+  assert.equal(out1, 'ok from car-b')
+  assert.deepEqual(seen1, ['car-a', 'car-b'])
+  assert.ok(mgr1.deadCars().has('car-a'), 'car-a cooled after car-b proved 500 was car-scoped')
+  assert.equal(mgr1.deadCars().has('car-b'), false)
+
+  // 2. Two bad cars (car-a, car-b) + healthy car-c: turn 1 writes 0 cooldowns (platform-outage safe),
+  //    turn 2 cools both after 2nd consecutive 500, turn 3 reaches car-c and succeeds.
+  const mgr2 = makeMgr(['car-a', 'car-b', 'car-c'])
+  const seen2 = []
+  const adapter2 = new GeminiWebAdapter({
+    sessions: mgr2,
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      streamTurn: async (s) => {
+        seen2.push(s.carId)
+        if (s.carId !== 'car-c') throw new GeminiWebError('StreamGenerate HTTP 500', CODES.SERVER, { retryable: true })
+        return { text: 'ok from car-c', steps: [], conv: 'c3', resp: 'r3', media: [] }
+      },
+    },
+  })
+  const runTurn = async () => {
+    let txt = ''
+    for await (const chunk of adapter2.generate({ model: 'gemini-auto', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+      if (chunk.type === 'text-delta') txt += chunk.text
+    }
+    return txt
+  }
+  await assert.rejects(runTurn, (e) => e.code === CODES.SERVER)
+  assert.equal(mgr2.deadCars().size, 0, 'one-shot 5xx across two cars does not cool either car')
+  await assert.rejects(runTurn, (e) => e.code === CODES.SERVER)
+  assert.ok(mgr2.deadCars().has('car-a') && mgr2.deadCars().has('car-b'), '2nd consecutive 500 cools both bad cars')
+  assert.equal(await runTurn(), 'ok from car-c')
+  assert.deepEqual(seen2, ['car-a', 'car-b', 'car-b', 'car-a', 'car-c'])
+
+  // 3. Success clears prior single-5xx streak so isolated 500s never accumulate into cooldown.
+  assert.equal(mgr2.recordServerError('car-c'), 0)
+  mgr2.clearServerError('car-c')
+  assert.equal(mgr2.recordServerError('car-c'), 0)
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

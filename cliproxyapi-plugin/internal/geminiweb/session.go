@@ -21,6 +21,9 @@ const (
 	TransientCarTTL   = 2 * time.Minute
 	MaxCarAttempts    = 5
 	MaxCooldownProbes = 2
+	// ServerErrorCooldownThreshold is the number of consecutive retryable 5xx hits
+	// on the same car within TransientCarTTL before it gets a 2-minute cooldown.
+	ServerErrorCooldownThreshold = 2
 )
 
 // CarCooldownFor maps a car-level failure code (and optional upstream code) to its local cooldown duration.
@@ -89,11 +92,17 @@ type SessionManager struct {
 	authCookies   []string
 	authAt        time.Time
 	cooldowns     map[string]time.Time
+	serverErrors  map[string]serverErrorStreak
 	generation    uint64
 	epoch         uint64
 	hasEntered    bool
 	inFlight      *inFlightBuild
 	OnRebuild     func()
+}
+
+type serverErrorStreak struct {
+	count int
+	at    time.Time
 }
 
 type inFlightBuild struct {
@@ -114,6 +123,7 @@ func NewSessionManager(client *SiteClient, cfg AccountConfig, snapshotPath strin
 		cfg:          cfg,
 		snapshotPath: snapshotPath,
 		cooldowns:    make(map[string]time.Time),
+		serverErrors: make(map[string]serverErrorStreak),
 	}
 	m.loadSnapshotLocked()
 	return m
@@ -259,6 +269,7 @@ func (m *SessionManager) DropCar(carID string, ttl time.Duration) {
 	defer m.mu.Unlock()
 	if ttl > 0 && carID != "" {
 		m.cooldowns[carID] = time.Now().Add(ttl)
+		delete(m.serverErrors, carID)
 	}
 	if m.rememberedCar == carID {
 		m.rememberedCar = ""
@@ -282,6 +293,7 @@ func (m *SessionManager) DropCarIf(expectedCarID string, expectedEpoch uint64, t
 	}
 	if ttl > 0 {
 		m.cooldowns[expectedCarID] = time.Now().Add(ttl)
+		delete(m.serverErrors, expectedCarID)
 	}
 	if m.rememberedCar == expectedCarID {
 		m.rememberedCar = ""
@@ -611,9 +623,45 @@ func (m *SessionManager) markCooldown(carID string, ttl time.Duration) {
 	}
 	m.mu.Lock()
 	m.cooldowns[carID] = time.Now().Add(ttl)
+	delete(m.serverErrors, carID)
 	if m.rememberedCar == carID {
 		m.rememberedCar = ""
 	}
+	m.mu.Unlock()
+}
+
+// RecordServerError records a retryable 5xx failure on carID and returns
+// TransientCarTTL once consecutive hits reach ServerErrorCooldownThreshold.
+func (m *SessionManager) RecordServerError(carID string) time.Duration {
+	if carID == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.serverErrors == nil {
+		m.serverErrors = make(map[string]serverErrorStreak)
+	}
+	now := time.Now()
+	prev := m.serverErrors[carID]
+	count := 1
+	if prev.count > 0 && now.Sub(prev.at) <= TransientCarTTL {
+		count = prev.count + 1
+	}
+	if count >= ServerErrorCooldownThreshold {
+		delete(m.serverErrors, carID)
+		return TransientCarTTL
+	}
+	m.serverErrors[carID] = serverErrorStreak{count: count, at: now}
+	return 0
+}
+
+// ClearServerError clears consecutive server-error tracking after a successful turn.
+func (m *SessionManager) ClearServerError(carID string) {
+	if carID == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.serverErrors, carID)
 	m.mu.Unlock()
 }
 

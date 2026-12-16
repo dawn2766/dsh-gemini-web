@@ -2480,6 +2480,8 @@ export class GeminiWebAdapter {
 
     /** Request-scoped car avoidance so transient switches never poison global cooldown. */
     const avoidCarIds = new Set()
+    /** Cars that hit a single uncooled 5xx in this turn; cooled if another car succeeds. */
+    const serverFailedCars = new Set()
     /** Words the content filter objected to, respelled for the next attempt. */
     const masked = new Set()
     /** Resumable rolling compaction state across transient retries / car switches. */
@@ -2823,7 +2825,8 @@ export class GeminiWebAdapter {
           }
           // 5. Car-scoped vs platform-level switching.
           // QUOTA/1061: up to 12 switches with 60m cooldown; RATE_LIMIT: up to 3 switches with 2m cooldown.
-          // Platform errors (TIMEOUT or non-1061 SERVER): at most 1 request-scoped switch (ttl=0) before outer backoff.
+          // Platform errors (TIMEOUT or non-1061 SERVER): at most 1 switch before outer backoff;
+          // repeated 5xx on the same car (or 5xx proven single-car when another car succeeds) cools for 2m.
           const fastSwitch = error?.code === CODES.QUOTA || error?.upstreamCode === CODE_ACCOUNT_UNAVAILABLE
           if (isCarLevelError(error)) {
             if (fastSwitch && fastCarSwitches < MAX_FAST_CAR_SWITCHES) {
@@ -2836,8 +2839,21 @@ export class GeminiWebAdapter {
               if (await switchCar(error?.message ?? 'car unavailable', TRANSIENT_CAR_TTL_MS)) continue
               throw error
             }
-            const isPlatformError = !fastSwitch && (error?.code === CODES.TIMEOUT || (error?.code === CODES.SERVER && error?.retryable !== false))
-            if (isPlatformError && platformCarSwitches < 1) {
+            const isServerError = !fastSwitch && error?.code === CODES.SERVER && error?.retryable !== false
+            if (isServerError) {
+              const serverTtl = this.options.sessions.recordServerError?.(session?.carId) ?? 0
+              if (platformCarSwitches < 1) {
+                platformCarSwitches++
+                if (serverTtl === 0 && session?.carId !== undefined) serverFailedCars.add(session.carId)
+                if (await switchCar(error?.message ?? 'car unavailable', serverTtl)) continue
+                throw error
+              }
+              if (serverTtl > 0) {
+                const dropped = this.options.sessions.invalidate(error?.message ?? 'car unavailable', session)
+                if (dropped !== false) this.options.sessions.discardCar?.(session?.carId, serverTtl)
+              }
+            }
+            if (!fastSwitch && error?.code === CODES.TIMEOUT && platformCarSwitches < 1) {
               platformCarSwitches++
               if (await switchCar(error?.message ?? 'car unavailable', 0)) continue
               throw error
@@ -2915,6 +2931,13 @@ export class GeminiWebAdapter {
             }
           }
           continue
+        }
+        this.options.sessions.clearServerError?.(session?.carId)
+        if (serverFailedCars.size > 0) {
+          for (const badCarId of serverFailedCars) {
+            if (badCarId !== session?.carId) this.options.sessions.discardCar?.(badCarId, TRANSIENT_CAR_TTL_MS)
+          }
+          serverFailedCars.clear()
         }
         if (
           roundStreamedText.length === 0
