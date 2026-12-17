@@ -6445,7 +6445,9 @@ await check('adapter intercepts and retries prose corrupted by upstream [invalid
   const r1 = await collect(adapter1, 'where is the config?')
   assert.equal(prompts1.length, 2)
   assert.ok(prompts1[1].includes('\\u002e'), 'prose retry prompt instructs \\u002e escaping')
-  assert.ok(prompts1[1].includes('Corrupted excerpt(s):'), 'prose retry prompt pinpoints corrupted excerpts')
+  assert.ok(prompts1[1].includes('Affected excerpt(s):'), 'prose retry prompt pinpoints affected excerpts')
+  assert.ok(prompts1[1].includes('keep it as-is'), 'prose retry prompt preserves intentional [invalid URL]')
+  assert.ok(!prompts1[1].includes('Gemini-Web'), 'prose retry prompt does not leak platform name')
   assert.ok(!prompts1[1].includes('<delivered_tail>'), 'unstreamed retry requests complete answer')
   assert.equal(r1.joined, 'Open config.md and inspect http://127.0.0.1:7897 <path> (literal \\u003c) for the endpoint.')
   assert.equal(r1.endText, r1.joined)
@@ -6558,7 +6560,7 @@ await check('adapter intercepts and retries prose corrupted by upstream [invalid
     assert.equal(r5.endText, r5.joined)
   }
 
-  // 6. Auxiliary calls (e.g. compaction/title) skip prose [invalid URL] retry.
+  // 6. Auxiliary calls (e.g. compaction/title) also get one-shot prose [invalid URL] retry without polluting threads.
   let auxCalls = 0
   const adapterAux = new GeminiWebAdapter({
     sessions: makeSessions(),
@@ -6567,7 +6569,10 @@ await check('adapter intercepts and retries prose corrupted by upstream [invalid
     site: {
       streamTurn: async () => {
         auxCalls++
-        return { text: 'Summary: check [invalid URL] in service config.', steps: [], conv: 'c-aux', resp: 'r-aux', media: [] }
+        if (auxCalls === 1) {
+          return { text: 'Summary: check [invalid URL] in service config.', steps: [], conv: 'c-aux', resp: 'r-aux-1', media: [] }
+        }
+        return { text: 'Summary: check http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897 in service config.', steps: [], conv: 'c-aux', resp: 'r-aux-2', media: [] }
       },
     },
   })
@@ -6579,8 +6584,9 @@ await check('adapter intercepts and retries prose corrupted by upstream [invalid
   })) {
     if (c.type === 'text-delta') auxOut += c.text
   }
-  assert.equal(auxCalls, 1, 'auxiliary call skips prose [invalid URL] retry')
-  assert.equal(auxOut, 'Summary: check [invalid URL] in service config.')
+  assert.equal(auxCalls, 2, 'auxiliary compaction call retries prose [invalid URL] once')
+  assert.equal(auxOut, 'Summary: check http://127.0.0.1:7897 in service config.')
+  assert.equal(adapterAux.threads.size, 0, 'auxiliary retry does not write to main threads map')
 })
 
 console.log(`\n${checks} checks passed`)

@@ -520,15 +520,15 @@ const MALFORMED_ENVELOPE_RETRY_PROMPT = 'Your previous tool_calls JSON was malfo
 const INVALID_URL_RETRY_PROMPT = 'Upstream Gemini-Web corrupted a URL, domain, IP, filename, dotted identifier, or angle-bracketed token in your previous tool_calls arguments (replacing it with "[invalid URL]" or a "/search?q=..." link). Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Inside JSON string values, escape "." as \\u002e, ":" as \\u003a, "<" as \\u003c, and ">" as \\u003e (for example: Date\\u002enow, target\\u002eis_file, file\\u002emd, \\u003cpath\\u003apath\\u003e, http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897) so JSON.parse restores the exact original text.'
 
 /** Escape rule shared by prose `[invalid URL]` retry prompts; client restores `\u002e` and `\u003a` before display. */
-const PROSE_INVALID_URL_ESCAPE_RULE = 'In any IP, URL, domain, filename, or dotted identifier that could trigger the filter, escape "." as \\u002e and ":" as \\u003a (for example: http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897, config\\u002emd); the client restores them automatically before display.'
+const PROSE_INVALID_URL_ESCAPE_RULE = 'Escape "." as \\u002e and ":" as \\u003a inside any IP, URL, domain, filename, or dotted identifier that could trigger the filter (e.g. http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897, config\\u002emd); the client restores them automatically. If "[invalid URL]" was intentional, keep it as-is.'
 
-/** One-shot corrective prompt when upstream Gemini-Web corrupts prose output with `[invalid URL]`. */
+/** One-shot corrective prompt when the upstream URL filter corrupts prose output with `[invalid URL]`. */
 function proseInvalidUrlRetryPrompt(deliveredTail = '', snippets = []) {
-  const where = snippets.length > 0 ? ` Corrupted excerpt(s): ${snippets.map((s) => `"${s}"`).join('; ')}.` : ''
+  const where = snippets.length > 0 ? ` Affected excerpt(s): ${snippets.map((s) => `"${s}"`).join('; ')}.` : ''
   if (deliveredTail.length === 0) {
-    return `Upstream Gemini-Web replaced a URL, IP, domain, filename, or dotted identifier in your previous response with "[invalid URL]".${where} Reply again with the complete answer directly (do not apologize or mention this retry). ${PROSE_INVALID_URL_ESCAPE_RULE}`
+    return `The upstream URL filter replaced a token in your previous response with "[invalid URL]".${where} Reply again with the complete answer directly without apologizing or mentioning this retry. ${PROSE_INVALID_URL_ESCAPE_RULE}`
   }
-  return `Upstream Gemini-Web replaced a URL, IP, domain, filename, or dotted identifier with "[invalid URL]" after the already-delivered prefix ending with:\n${wrapTag('delivered_tail', deliveredTail)}${where}\nContinue seamlessly from immediately after that exact ending without repeating already-delivered text, apologizing, or mentioning this retry. ${PROSE_INVALID_URL_ESCAPE_RULE}`
+  return `The upstream URL filter replaced a token with "[invalid URL]" after the already-delivered text ending with:\n${wrapTag('delivered_tail', deliveredTail)}${where}\nContinue seamlessly right after that ending without repeating delivered text, apologizing, or mentioning this retry. ${PROSE_INVALID_URL_ESCAPE_RULE}`
 }
 
 /**
@@ -2440,7 +2440,7 @@ export class GeminiWebAdapter {
     let emittedRawLen = 0
     let emittedRawPrefix = ''
     let streamedText = ''
-    const allowInvalidUrlToken = isAuxiliary || latestDirectUserText(options.messages).includes(INVALID_URL_TOKEN)
+    const allowInvalidUrlToken = latestDirectUserText(options.messages).includes(INVALID_URL_TOKEN)
     let proseInvalidUrlRetried = false
     let proseDecodeEscapes = false
     let proseOverlapPending = false
