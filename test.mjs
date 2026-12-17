@@ -6435,7 +6435,7 @@ await check('adapter intercepts and retries prose corrupted by upstream [invalid
           return { text: bad, steps: [], conv: 'c-p1', resp: 'r-p1-1', media: [] }
         }
         const p1 = 'Open config\\u002emd and inspect http\\u003a//127\\u00'
-        const p2 = `${p1}2e0\\u002e0\\u002e1\\u003a7897 \\u003cpath\\u003e for the endpoint.`
+        const p2 = `${p1}2e0\\u002e0\\u002e1\\u003a7897 <path> (literal \\u003c) for the endpoint.`
         onGrow?.({ steps: [], text: p1, media: [] })
         onGrow?.({ steps: [], text: p2, media: [] })
         return { text: p2, steps: [], conv: 'c-p1', resp: 'r-p1-2', media: [] }
@@ -6445,13 +6445,14 @@ await check('adapter intercepts and retries prose corrupted by upstream [invalid
   const r1 = await collect(adapter1, 'where is the config?')
   assert.equal(prompts1.length, 2)
   assert.ok(prompts1[1].includes('\\u002e'), 'prose retry prompt instructs \\u002e escaping')
+  assert.ok(prompts1[1].includes('Corrupted excerpt(s):'), 'prose retry prompt pinpoints corrupted excerpts')
   assert.ok(!prompts1[1].includes('<delivered_tail>'), 'unstreamed retry requests complete answer')
-  assert.equal(r1.joined, 'Open config.md and inspect http://127.0.0.1:7897 <path> for the endpoint.')
+  assert.equal(r1.joined, 'Open config.md and inspect http://127.0.0.1:7897 <path> (literal \\u003c) for the endpoint.')
   assert.equal(r1.endText, r1.joined)
-  assert.ok(r1.deltas.every((d) => !d.includes('[invalid URL]') && !d.includes('\\u00')), 'no raw [invalid URL] or escape leaked')
+  assert.ok(r1.deltas.every((d) => !d.includes('[invalid URL]') && !d.includes('\\u002e') && !d.includes('\\u003a')), 'no raw [invalid URL] or . / : escape leaked')
   assert.ok(logs1.some((l) => l.includes('retrying prose corrupted by upstream [invalid URL] once')))
 
-  // 2. Mid-stream prose corruption: suppresses [invalid URL], retries once as continuation, strips repeated tail.
+  // 2. Mid-stream prose corruption: suppresses [invalid URL], retries once as continuation, strips leading-newline repeated tail.
   const prompts2 = []
   let calls2 = 0
   const lead = 'First verify the local service configuration and then connect directly to '
@@ -6469,8 +6470,8 @@ await check('adapter intercepts and retries prose corrupted by upstream [invalid
           onGrow?.({ steps: [], text: bad, media: [] })
           return { text: bad, steps: [], conv: 'c-p2', resp: 'r-p2-1', media: [] }
         }
-        // Model accidentally repeats the last phrase of `lead` before continuing.
-        const cont1 = 'connect directly to http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897'
+        // Model emits a leading newline and repeats the last phrase of `lead` before continuing.
+        const cont1 = '\nconnect directly to http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897'
         const cont2 = `${cont1} and check logs.`
         onGrow?.({ steps: [], text: cont1, media: [] })
         onGrow?.({ steps: [], text: cont2, media: [] })
@@ -6527,6 +6528,59 @@ await check('adapter intercepts and retries prose corrupted by upstream [invalid
   const r4b = await collect(adapter4, 'why does [invalid URL] appear?')
   assert.equal(calls4, 2, 'user mention of [invalid URL] does not trigger retry')
   assert.ok(r4b.endText.includes('[invalid URL]'))
+
+  // 5. Fail-safe fallback: if the continuation retry errors, returns empty, or returns canned apology,
+  //    deliver the original turn's undelivered tail without duplicating or failing the request.
+  for (const mode of ['error', 'empty', 'canned']) {
+    let calls5 = 0
+    const adapter5 = new GeminiWebAdapter({
+      sessions: makeSessions(),
+      readAccount: async () => ({}),
+      readImage: async () => undefined,
+      site: {
+        streamTurn: async (_s, _p, onGrow) => {
+          calls5++
+          if (calls5 === 1) {
+            onGrow?.({ steps: [], text: lead, media: [] })
+            const bad = `${lead}[invalid URL] and check logs.`
+            onGrow?.({ steps: [], text: bad, media: [] })
+            return { text: bad, steps: [], conv: 'c-p5', resp: 'r-p5-1', media: [] }
+          }
+          if (mode === 'error') throw new GeminiWebError('StreamGenerate HTTP 500', CODES.SERVER, { retryable: true })
+          if (mode === 'empty') return { text: '', steps: [], conv: 'c-p5', resp: 'r-p5-2', media: [] }
+          return { text: 'Something went wrong. Please try again.', steps: [], conv: 'c-p5', resp: 'r-p5-2', media: [] }
+        },
+      },
+    })
+    const r5 = await collect(adapter5, 'how do I connect?')
+    assert.equal(calls5, 2, `fail-safe (${mode}) stops after failed retry without resetThread/switchCar`)
+    assert.equal(r5.joined, `${lead}[invalid URL] and check logs.`, `fail-safe (${mode}) restores original tail without duplication`)
+    assert.equal(r5.endText, r5.joined)
+  }
+
+  // 6. Auxiliary calls (e.g. compaction/title) skip prose [invalid URL] retry.
+  let auxCalls = 0
+  const adapterAux = new GeminiWebAdapter({
+    sessions: makeSessions(),
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      streamTurn: async () => {
+        auxCalls++
+        return { text: 'Summary: check [invalid URL] in service config.', steps: [], conv: 'c-aux', resp: 'r-aux', media: [] }
+      },
+    },
+  })
+  let auxOut = ''
+  for await (const c of adapterAux.generate({
+    model: 'gemini-neon',
+    purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'summarize' }] }],
+  })) {
+    if (c.type === 'text-delta') auxOut += c.text
+  }
+  assert.equal(auxCalls, 1, 'auxiliary call skips prose [invalid URL] retry')
+  assert.equal(auxOut, 'Summary: check [invalid URL] in service config.')
 })
 
 console.log(`\n${checks} checks passed`)
