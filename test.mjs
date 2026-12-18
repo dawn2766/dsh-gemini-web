@@ -6688,12 +6688,6 @@ await check('tier-aware car filtering excludes free cars for Pro/Ultra regardles
   const listedStale = await mgrStale.listAvailableCars()
   assert.deepEqual(listedStale.map((c) => c.carId), ['pro-1476'])
 
-  // invalidate({ dropAuth: true, dropCar: true }) clears a previously sticky free car and re-ranks into Pro.
-  failProfile = false
-  mgrStale.carId = 'ultra-u54'
-  mgrStale.invalidate('connection test', undefined, { dropAuth: true, dropCar: true })
-  const reranked = await mgrStale.rebuild({ force: true })
-  assert.equal(reranked.carId, 'pro-1476')
 })
 
 console.log(`\n${checks} checks passed`)

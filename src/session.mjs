@@ -253,7 +253,7 @@ export class SessionManager {
    * @param {string} reason - why, for the log.
    * @param {Snapshot} [expectedSession] - when supplied, only drop if this exact session is still active.
    */
-  invalidate(reason, expectedSession, { dropAuth = false, dropCar = false } = {}) {
+  invalidate(reason, expectedSession, { dropAuth = false } = {}) {
     if (expectedSession !== undefined) {
       const sameSession = expectedSession.epoch !== undefined && this.current?.epoch !== undefined
         ? this.current.epoch === expectedSession.epoch
@@ -265,7 +265,6 @@ export class SessionManager {
     // again by the rebuild this invalidation is asking for.
     this.discardStored = true
     this.current = undefined
-    if (dropCar) this.carId = undefined
     if (dropAuth) {
       this.authCookies = undefined
       this.authAt = 0
