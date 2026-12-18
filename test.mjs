@@ -5803,6 +5803,7 @@ await check('unthreaded replay resolves historical tool names, model switch rese
   assert.ok(calls[1].prompt.includes('<conversation_history>'), 'full replay wraps prior turns in conversation_history')
   assert.ok(calls[1].prompt.includes('Tool result from read (c1):\ncontents'), 'historical tool result includes originating tool name')
   assert.ok(calls[1].prompt.includes('<current_turn>\nUser: now summarize\n</current_turn>'), 'follow-up user line sits inside current_turn')
+  assert.ok(calls[1].prompt.includes('treat prior history as completed'), 'unthreaded replay appends recency anchor')
 
   const packed = splitReplayEntriesTail(['User: oldest', 'Assistant: middle', 'User: latest'], 35, 64)
   assert.deepEqual(packed, { prefix: 'User: oldest', tail: 'Assistant: middle\n\nUser: latest' })
@@ -6082,6 +6083,7 @@ await check('v2.5 hardening: enterCar 429/5xx, rolling current_turn, in-turn too
   assert.ok(compPrompts[1].includes('<conversation_history>\n'))
   assert.ok(compPrompts[1].includes('<current_turn>\nUser: CURRENT_TURN_MARKER\n</current_turn>'))
   assert.ok(!compPrompts[1].includes('<recent_conversation>'))
+  assert.ok(compPrompts[1].includes('treat prior history as completed'), 'rolling compaction replay appends recency anchor')
 
   // 3. In-turn tool image fallback + pure file block anchor + omitted file/tool markers.
   const uploaded = []

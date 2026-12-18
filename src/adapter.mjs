@@ -455,7 +455,15 @@ function mayBeEnvelope(text) {
 }
 
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
-const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings) and the client will execute it and return the result; otherwise reply in prose.'
+const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings) and the client will execute it and return the result; if a tool step is needed, emit the JSON instead of describing it in prose, otherwise reply in prose.'
+
+/** Recency anchor appended after replayed/compacted history so long contexts stay on the latest step and emit tool calls instead of stopping in prose. */
+function replayAnchor(hasHistory, hasTools) {
+  if (!hasHistory) return ''
+  const scope = 'Continue from <current_turn> for the latest user request; treat prior history as completed.'
+  if (!hasTools) return scope
+  return scope + ' If a tool is needed, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]}—do not narrate or simulate the action in prose.'
+}
 
 function requiredParamsOf(tool) {
   const req = tool?.parameters?.required
@@ -2619,6 +2627,7 @@ export class GeminiWebAdapter {
       let replayHistoryEntries = []
       let replayCurrentEntries = []
       let replayEntries = []
+      let anchor = ''
       if (threaded && pendingThreadedPrompt !== undefined) {
         raw = pendingThreadedPrompt
       } else if (threaded) {
@@ -2633,7 +2642,9 @@ export class GeminiWebAdapter {
         replayHistoryEntries = replay.historyEntries
         replayCurrentEntries = replay.currentEntries
         replayEntries = replay.entries
-        raw = head === '' ? replay.body : (replay.body === '' ? head : head + '\n\n' + replay.body)
+        anchor = !isAuxiliary ? replayAnchor(replayHistoryEntries.length > 0, hasTools) : ''
+        const replayBody = anchor === '' ? replay.body : (replay.body === '' ? anchor : replay.body + '\n\n' + anchor)
+        raw = head === '' ? replayBody : (replayBody === '' ? head : head + '\n\n' + replayBody)
       }
       const prompt = masked.size === 0 ? raw : maskWords(raw, masked)
       lastPromptBytes = Buffer.byteLength(prompt, 'utf8')
@@ -2666,6 +2677,7 @@ export class GeminiWebAdapter {
             const slimParts = []
             if (slimHistory.length > 0) slimParts.push(wrapTag('conversation_history', slimHistory.join('\n\n')))
             if (replayCurrentEntries.length > 0) slimParts.push(wrapTag('current_turn', replayCurrentEntries.join('\n\n')))
+            if (anchor !== '') slimParts.push(anchor)
             const slimBody = slimParts.join('\n\n')
             const slimRaw = head === '' ? slimBody : (slimBody === '' ? head : head + '\n\n' + slimBody)
             const slimPrompt = masked.size === 0 ? slimRaw : maskWords(slimRaw, masked)
@@ -2784,6 +2796,7 @@ export class GeminiWebAdapter {
         } else if (tail !== '') {
           finalParts.push(wrapTag('recent_conversation', tail))
         }
+        if (anchor !== '') finalParts.push(anchor)
         finalPrompt = finalParts.join('\n\n')
         lastCompacted = prefixChunks.length > 0
       }
