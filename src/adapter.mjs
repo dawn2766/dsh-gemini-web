@@ -455,14 +455,14 @@ function mayBeEnvelope(text) {
 }
 
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
-const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings) and the client will execute it and return the result; if a tool step is needed, emit the JSON instead of describing it in prose, otherwise reply in prose.'
+const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings) and the client will execute it and return the result; reply in prose only when no tool call is needed.'
 
-/** Recency anchor appended after replayed/compacted history so long contexts stay on the latest step and emit tool calls instead of stopping in prose. */
+/** Recency anchor appended after replayed or compacted history to keep long contexts on the latest step. */
 function replayAnchor(hasHistory, hasTools) {
   if (!hasHistory) return ''
-  const scope = 'Continue from <current_turn> for the latest user request; treat prior history as completed.'
+  const scope = 'Prior history is complete—continue from <current_turn> to address the latest user request.'
   if (!hasTools) return scope
-  return scope + ' If a tool is needed, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]}—do not narrate or simulate the action in prose.'
+  return scope + ' To run a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]}; reply in prose only when done.'
 }
 
 function requiredParamsOf(tool) {
