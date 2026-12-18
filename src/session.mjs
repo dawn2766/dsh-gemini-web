@@ -17,7 +17,7 @@
 
 import { createHash } from 'node:crypto'
 import { CODES, GeminiWebError } from './failure.mjs'
-import { CODE_ACCOUNT_UNAVAILABLE, defaultSiteClient, usableCars } from './site.mjs'
+import { carTier, CODE_ACCOUNT_UNAVAILABLE, defaultSiteClient, usableCars } from './site.mjs'
 
 /**
  * How long a stored session is trusted, in milliseconds.
@@ -90,19 +90,23 @@ const PLAN_TTL_MS = 5 * 60 * 1000
  * @param {any[]} cars - raw car list returned by the site.
  * @returns {string} human-readable error message with filter counts.
  */
-function noUsableCarMessage(cars) {
+function noUsableCarMessage(cars, tier) {
   let ultra = 0
+  let free = 0
   let stopped = 0
   let clearing = 0
   let outOfQuota = 0
   for (const car of cars) {
     if (!car?.carID) continue
-    if (car.isUltra === true) { ultra++; continue }
+    const ct = carTier(car)
+    if (ct === 'ultra' && tier !== 'Ultra') { ultra++; continue }
+    if (ct === 'free' && (tier === 'Pro' || tier === 'Ultra')) { free++; continue }
     if (Number(car.status) !== 1) { stopped++; continue }
     if (Number(car.clears_in_usage) > 0) { clearing++; continue }
     outOfQuota++
   }
-  return `the account has no usable car (total=${cars.length}, ultra=${ultra}, stopped=${stopped}, clearing=${clearing}, outOfQuota=${outOfQuota})`
+  const freePart = free > 0 ? `, free=${free}` : ''
+  return `the account has no usable car (total=${cars.length}, ultra=${ultra}${freePart}, stopped=${stopped}, clearing=${clearing}, outOfQuota=${outOfQuota})`
 }
 
 /**
@@ -473,10 +477,36 @@ export class SessionManager {
    * @param {AbortSignal} [signal] - optional cancellation signal.
    * @returns {Promise<Array<{ carId: string, fiveHourRemaining: number | null, weeklyRemaining: number | null, cooldownUntil: number | null }>>}
    */
+  /**
+   * Best-effort subscription tier lookup using an existing cookie jar.
+   * Returns cached `this.plan.tier` immediately when fresh; otherwise fetches
+   * `/frontend-api/getme` without blocking car selection on profile errors.
+   */
+  async _tierFor(account, cookies, signal, gen = this.generation) {
+    const key = accountKeyOf(account)
+    if (this.accountKey === key && this.plan !== undefined && Date.now() - this.planAt < PLAN_TTL_MS) {
+      return this.plan.tier ?? null
+    }
+    if (typeof this.site.getProfile !== 'function') return this.plan?.tier ?? null
+    try {
+      const plan = await this.site.getProfile(account.base, cookies, signal, { tries: 2 })
+      if (plan !== null && !this.controller.signal.aborted && this.generation === gen && this.accountKey === key) {
+        this.plan = plan
+        this.planAt = Date.now()
+      }
+      return plan?.tier ?? this.plan?.tier ?? null
+    } catch {
+      return this.plan?.tier ?? null
+    }
+  }
+
   async listAvailableCars(signal) {
     const account = await this._requireAccount()
     const combinedSignal = signal === undefined ? this.controller.signal : AbortSignal.any([signal, this.controller.signal])
-    const allCars = await this._withAuthRetry(account, combinedSignal, (cookies) => this.site.listCars(account.base, cookies, combinedSignal))
+    const [allCars, tier] = await this._withAuthRetry(account, combinedSignal, (cookies) => Promise.all([
+      this.site.listCars(account.base, cookies, combinedSignal),
+      this._tierFor(account, cookies, combinedSignal),
+    ]))
     this.deadCars()
     const now = Date.now()
     const pct = (meter) => {
@@ -484,7 +514,7 @@ export class SessionManager {
       const n = Number(meter.remaining_percent)
       return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : null
     }
-    return usableCars(allCars).map((car) => {
+    return usableCars(allCars, tier).map((car) => {
       const carId = String(car.carID)
       const until = this.rejectedCars.get(carId)
       return {
@@ -673,10 +703,13 @@ export class SessionManager {
     }
     // Ranking the pool costs a round trip, so it happens only when no
     // remembered car is left — not on every session build.
-    const allCars = await this.site.listCars(account.base, cookies, signal)
-    const usable = usableCars(allCars)
+    const [allCars, tier] = await Promise.all([
+      this.site.listCars(account.base, cookies, signal),
+      this._tierFor(account, cookies, signal, gen),
+    ])
+    const usable = usableCars(allCars, tier)
     if (usable.length === 0) {
-      throw new GeminiWebError(noUsableCarMessage(allCars), CODES.QUOTA)
+      throw new GeminiWebError(noUsableCarMessage(allCars, tier), CODES.QUOTA)
     }
     let candidates = usable.filter((car) => !dead.has(car.carID))
     let maxAttempts = MAX_CAR_ATTEMPTS

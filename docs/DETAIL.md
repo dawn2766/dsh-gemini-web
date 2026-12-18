@@ -153,10 +153,12 @@ never happen.
 
 The site's account pool offers many "cars". Three rules matter:
 
-- **Ultra cars are excluded up front.** A non-Ultra account gets
-  `{"code":0,"msg":"您不是Ultra用户..."}` and no cookie, so trying one only costs a
-  round trip. (This was a real bug: quota ranking put Ultra cars first and wasted
-  ~1.6 s per session build.)
+- **Tier-aware car filtering up front.** Cars are classified by structured fields
+  (`isUltra`, `isPro`, `accountType` — never by `carID` name) and matched against
+  the account tier from `/frontend-api/getme` (fetched in parallel with `listCars`
+  when uncached): Pro accounts exclude both Ultra and Free cars (so `gemini-neon`
+  never routes to a Free car); Ultra accounts exclude Free cars and prefer Ultra
+  before Pro; unknown/free accounts exclude Ultra.
 - **The chosen car is sticky.** A working car is remembered and reused; ranking
   the pool costs a round trip and only happens when no remembered car is left.
 - **Typed car cooldowns and cookie reuse.** A car that fails a turn is put into

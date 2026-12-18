@@ -25,6 +25,7 @@ import {
 import { carCooldownFor, credHash, QUOTA_CAR_TTL_MS, SessionManager, TRANSIENT_CAR_TTL_MS } from './src/session.mjs'
 import {
   buildInner,
+  carTier,
   CODE_BAD_REQUEST,
   createSiteClient,
   defaultSiteClient,
@@ -6587,6 +6588,83 @@ await check('adapter intercepts and retries prose corrupted by upstream [invalid
   assert.equal(auxCalls, 2, 'auxiliary compaction call retries prose [invalid URL] once')
   assert.equal(auxOut, 'Summary: check http://127.0.0.1:7897 in service config.')
   assert.equal(adapterAux.threads.size, 0, 'auxiliary retry does not write to main threads map')
+})
+
+await check('tier-aware car filtering excludes free cars for Pro/Ultra regardless of carID name', async () => {
+  const pool = [
+    { carID: 'ultra-u54', status: 1, clears_in_usage: 0, isPro: false, isUltra: false, accountType: 'free', usage: { five_hour: { remaining_percent: 100 }, weekly: { remaining_percent: 99 } } },
+    { carID: 'pro-1479', status: 1, clears_in_usage: 0, isPro: false, isUltra: false, accountType: 'free', usage: { five_hour: { remaining_percent: 98 }, weekly: { remaining_percent: 98 } } },
+    { carID: 'pro-1476', status: 1, clears_in_usage: 0, isPro: true, isUltra: false, accountType: 'pro', usage: { five_hour: { remaining_percent: 80 }, weekly: { remaining_percent: 90 } } },
+    { carID: 'ultra-u89', status: 1, clears_in_usage: 0, isPro: true, isUltra: true, accountType: 'ultra', usage: { five_hour: { remaining_percent: 50 }, weekly: { remaining_percent: 60 } } },
+  ]
+  assert.equal(carTier(pool[0]), 'free')
+  assert.equal(carTier(pool[1]), 'free')
+  assert.equal(carTier(pool[2]), 'pro')
+  assert.equal(carTier(pool[3]), 'ultra')
+  assert.equal(carTier({ carID: 'legacy-1', status: 1, isUltra: false }), null)
+
+  // Pro account: excludes both Ultra and Free cars even when Free carID starts with ultra- and has 100% quota.
+  assert.deepEqual(usableCars(pool, 'Pro').map((c) => c.carID), ['pro-1476'])
+  // Ultra account: excludes Free cars and ranks Ultra ahead of Pro even with lower remaining quota.
+  assert.deepEqual(usableCars(pool, 'Ultra').map((c) => c.carID), ['ultra-u89', 'pro-1476'])
+  // Free / unknown tier: excludes Ultra only (backwards-compatible).
+  assert.deepEqual(usableCars(pool, null).map((c) => c.carID), ['ultra-u54', 'pro-1479', 'pro-1476'])
+
+  // SessionManager fetches plan in parallel with listCars, filters both ensure() and listAvailableCars(), and caches plan.
+  let profileCalls = 0
+  const entered = []
+  const account = { base: 'https://x.test', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }
+  const mgr = new SessionManager({
+    readAccount: async () => account,
+    writeSnapshot: async () => {},
+    site: {
+      login: async () => ['SID=ok'],
+      getProfile: async () => { profileCalls++; return { expireTime: '2027-12-05 23:54:03', active: true, isLongTerm: false, tier: 'Pro' } },
+      listCars: async () => pool,
+      enterCar: async (_b, cookies, carId) => { entered.push(carId); return [...cookies, `CAR=${carId}`] },
+      pageTokens: async (_b, cookies) => ({ tokens: { at: 'a', fsid: 'f', bl: 'b' }, cookies }),
+    },
+  })
+  const snap = await mgr.ensure()
+  assert.equal(snap.carId, 'pro-1476')
+  assert.deepEqual(entered, ['pro-1476'])
+  assert.equal(profileCalls, 1)
+
+  const listed = await mgr.listAvailableCars()
+  assert.deepEqual(listed.map((c) => c.carId), ['pro-1476'])
+  assert.equal(profileCalls, 1, 'cached plan reused without extra getProfile call')
+
+  // When only free cars remain for a Pro account, fail with QUOTA and include free count.
+  const mgrFreeOnly = new SessionManager({
+    readAccount: async () => account,
+    writeSnapshot: async () => {},
+    site: {
+      login: async () => ['SID=ok'],
+      getProfile: async () => ({ expireTime: '2027-12-05 23:54:03', active: true, isLongTerm: false, tier: 'Pro' }),
+      listCars: async () => [pool[0], pool[1], pool[3]],
+      enterCar: async () => { throw new Error('should not enter') },
+      pageTokens: async () => { throw new Error('should not scrape') },
+    },
+  })
+  await assert.rejects(
+    () => mgrFreeOnly.ensure(),
+    (err) => err?.code === CODES.QUOTA && /ultra=1, free=2/.test(err.message),
+  )
+
+  // Profile lookup failure fails soft without breaking car selection.
+  const mgrProfileFail = new SessionManager({
+    readAccount: async () => account,
+    writeSnapshot: async () => {},
+    site: {
+      login: async () => ['SID=ok'],
+      getProfile: async () => { throw new GeminiWebError('not found', CODES.SERVER) },
+      listCars: async () => [pool[2]],
+      enterCar: async (_b, cookies, carId) => [...cookies, `CAR=${carId}`],
+      pageTokens: async (_b, cookies) => ({ tokens: { at: 'a', fsid: 'f', bl: 'b' }, cookies }),
+    },
+  })
+  const softSnap = await mgrProfileFail.ensure()
+  assert.equal(softSnap.carId, 'pro-1476')
 })
 
 console.log(`\n${checks} checks passed`)

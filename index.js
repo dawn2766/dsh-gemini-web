@@ -609,7 +609,7 @@ export function apply(ctx, config) {
       try {
         const signal = opSignal()
         await reconnect(signal)
-        await refreshPlan(signal, true)
+        await refreshPlan(signal, false)
         return { ok: true, ...publicState(doc, sessions.status(), sessions.planStatus()) }
       } catch (error) {
         return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(doc, sessions.status(), sessions.planStatus()) }
@@ -652,7 +652,7 @@ export function apply(ctx, config) {
       try {
         const signal = opSignal()
         await reconnect(signal)
-        await refreshPlan(signal, true)
+        await refreshPlan(signal, false)
         return { ok: true, ...publicState(current, sessions.status(), sessions.planStatus()) }
       } catch (error) {
         return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }
@@ -663,10 +663,7 @@ export function apply(ctx, config) {
       if (configError !== undefined) return configError
       const signal = opSignal()
       try {
-        const [cars] = await Promise.all([
-          sessions.listAvailableCars(signal),
-          refreshPlan(signal, false),
-        ])
+        const cars = await sessions.listAvailableCars(signal)
         return { ok: true, cars, ...publicState(current, sessions.status(), sessions.planStatus()) }
       } catch (error) {
         return { ok: false, error: 'cars-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }

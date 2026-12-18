@@ -494,16 +494,32 @@ export async function listCars(base, cookies, signal, options) {
 }
 
 /**
+ * Classify one car entry into its upstream group using structured flags
+ * (`isUltra`, `isPro`, `accountType`) rather than `carID` naming.
+ * @param {any} car - entry from {@link listCars}.
+ * @returns {'ultra' | 'pro' | 'free' | null}
+ */
+export function carTier(car) {
+  const type = typeof car?.accountType === 'string' ? car.accountType.trim().toLowerCase() : ''
+  if (car?.isUltra === true || type === 'ultra') return 'ultra'
+  if (car?.isPro === true || type === 'pro') return 'pro'
+  if (car?.isPro === false || type === 'free') return 'free'
+  return null
+}
+
+/**
  * The cars this account can actually use, best first.
  *
- * Ultra cars are excluded before any attempt: they answer `您不是Ultra用户` for a
- * non-Ultra account, and every refusal costs a round trip. Cars reporting a
- * pending quota reset are skipped for the same reason — the site will refuse
- * the turn.
+ * Filters by the account's subscription tier: Pro accounts exclude both Ultra
+ * (refused with `您不是Ultra用户`) and Free cars (which cannot run Neon); Ultra
+ * accounts exclude Free cars and prefer Ultra before Pro; unknown/free accounts
+ * exclude Ultra cars. Cars reporting a pending quota reset or zero quota are
+ * skipped.
  * @param {any[]} cars - entries from {@link listCars}.
+ * @param {'Ultra' | 'Pro' | null} [tier] - account tier from {@link getProfile}.
  * @returns {any[]} usable cars, most remaining quota first.
  */
-export function usableCars(cars) {
+export function usableCars(cars, tier) {
   const remaining = (car) => {
     const five = car?.usage?.five_hour
     const weekly = car?.usage?.weekly
@@ -512,13 +528,25 @@ export function usableCars(cars) {
       weekly == null ? 100 : Number(weekly.remaining_percent ?? 100),
     )
   }
+  const allowed = (car) => {
+    const ct = carTier(car)
+    if (tier === 'Ultra') return ct !== 'free'
+    if (tier === 'Pro') return ct !== 'ultra' && ct !== 'free'
+    return ct !== 'ultra'
+  }
   return cars
     .filter((car) => car?.carID
       && Number(car.status) === 1
       && !(Number(car.clears_in_usage) > 0)
-      && car.isUltra !== true
+      && allowed(car)
       && remaining(car) > 0)
-    .sort((a, b) => remaining(b) - remaining(a))
+    .sort((a, b) => {
+      if (tier === 'Ultra') {
+        const diff = (carTier(b) === 'ultra' ? 1 : 0) - (carTier(a) === 'ultra' ? 1 : 0)
+        if (diff !== 0) return diff
+      }
+      return remaining(b) - remaining(a)
+    })
 }
 
 /**

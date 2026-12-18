@@ -105,8 +105,7 @@ git clone https://github.com/dawn2766/dsh-gemini-web
 4. **对话** —— RPC `BardFrontendService/StreamGenerate`，响应是 `)]}'` + 分块，
    长度不可靠，所以用平衡括号扫描解帧。
 
-**车道（car）选择与分层恢复**：Ultra 车道对非 Ultra 账号一律拒绝（且不发 cookie），所以先按
-`status`、剩余额度、非 Ultra 过滤再排序；选中的车道记住，能用就一直用。单轮故障按「请求自修 →
+**车道（car）选择与分层恢复**：按 `/frontend-api/getme` 账号等级与车池结构化字段（`isUltra`/`isPro`/`accountType`，不看车名）过滤车道——Pro 账号同时排除 Ultra 与免费车道（避免 Neon 落到免费车），Ultra 账号排除免费车道并优先 Ultra；再按 `status` 与剩余额度排序，选中的车道记住，能用就一直用。单轮故障按「请求自修 →
 同车清线程 → `TRANSPORT` 退避同车重试（持续断连交由外层默认 20 次指数退避重试，不误杀健康车）/ `TIMEOUT` 直接切车 → `AUTH` 重登 → 换车道（普通故障最多 3 次、`QUOTA`/`1061` 快速失败独立预算最多 12 次，切车复用登录态）」分层恢复，故障车按严格白名单冷却（限流 `RATE_LIMIT` 2 分钟、确认为车道级故障 `carScoped` 10 分钟、额度耗尽 `QUOTA`/账号不可用 `1061` 60 分钟；平台级 `TIMEOUT`/`TRANSPORT`/`EMPTY` 不写全局冷却，仅单轮避让）；冷却只给候选车排序、不否决车池，全池冷却时按最早到期兜底重试并以站点自己的答复为准，只有站点报告无可用车时才以 `QUOTA` 快速失败。换车道等于换对话空间，此时早先的上游线程失效，历史会以文本回灌兜底。
 
 **为什么不反复登录**：cookie 本身能活约一天，插件把 cookie + 车道 + 页面令牌整份
