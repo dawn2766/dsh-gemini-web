@@ -17,7 +17,7 @@
 
 import { createHash } from 'node:crypto'
 import { CODES, GeminiWebError } from './failure.mjs'
-import { carTier, CODE_ACCOUNT_UNAVAILABLE, defaultSiteClient, usableCars } from './site.mjs'
+import { carAllowedForTier, carTier, CODE_ACCOUNT_UNAVAILABLE, defaultSiteClient, usableCars } from './site.mjs'
 
 /**
  * How long a stored session is trusted, in milliseconds.
@@ -98,9 +98,11 @@ function noUsableCarMessage(cars, tier) {
   let outOfQuota = 0
   for (const car of cars) {
     if (!car?.carID) continue
-    const ct = carTier(car)
-    if (ct === 'ultra' && tier !== 'Ultra') { ultra++; continue }
-    if (ct === 'free' && (tier === 'Pro' || tier === 'Ultra')) { free++; continue }
+    if (!carAllowedForTier(car, tier)) {
+      if (carTier(car) === 'free') free++
+      else ultra++
+      continue
+    }
     if (Number(car.status) !== 1) { stopped++; continue }
     if (Number(car.clears_in_usage) > 0) { clearing++; continue }
     outOfQuota++
@@ -251,7 +253,7 @@ export class SessionManager {
    * @param {string} reason - why, for the log.
    * @param {Snapshot} [expectedSession] - when supplied, only drop if this exact session is still active.
    */
-  invalidate(reason, expectedSession, { dropAuth = false } = {}) {
+  invalidate(reason, expectedSession, { dropAuth = false, dropCar = false } = {}) {
     if (expectedSession !== undefined) {
       const sameSession = expectedSession.epoch !== undefined && this.current?.epoch !== undefined
         ? this.current.epoch === expectedSession.epoch
@@ -263,6 +265,7 @@ export class SessionManager {
     // again by the rebuild this invalidation is asking for.
     this.discardStored = true
     this.current = undefined
+    if (dropCar) this.carId = undefined
     if (dropAuth) {
       this.authCookies = undefined
       this.authAt = 0
@@ -471,35 +474,42 @@ export class SessionManager {
     return { cookies, fresh: true }
   }
 
+  /** Return cached plan when fresh for this account. */
+  _cachedPlan(account) {
+    return this.accountKey === accountKeyOf(account) && this.plan !== undefined && Date.now() - this.planAt < PLAN_TTL_MS
+      ? this.plan
+      : undefined
+  }
+
+  /** Fetch profile with an existing cookie jar and cache it under the generation fence. */
+  async _loadPlan(account, cookies, signal, gen = this.generation) {
+    if (typeof this.site.getProfile !== 'function') return null
+    const key = accountKeyOf(account)
+    const plan = await this.site.getProfile(account.base, cookies, signal, { tries: 2 })
+    if (plan !== null && !this.controller.signal.aborted && this.generation === gen && this.accountKey === key) {
+      this.plan = plan
+      this.planAt = Date.now()
+    }
+    return plan
+  }
+
+  /** Best-effort tier lookup; falls back to last known tier on transient profile errors. */
+  async _tierFor(account, cookies, signal, gen = this.generation) {
+    const cached = this._cachedPlan(account)
+    if (cached !== undefined) return cached.tier ?? null
+    try {
+      return (await this._loadPlan(account, cookies, signal, gen))?.tier ?? this.plan?.tier ?? null
+    } catch {
+      return this.plan?.tier ?? null
+    }
+  }
+
   /**
    * List currently usable cars for the configured account without disturbing
    * the active session or auto-switch state.
    * @param {AbortSignal} [signal] - optional cancellation signal.
    * @returns {Promise<Array<{ carId: string, fiveHourRemaining: number | null, weeklyRemaining: number | null, cooldownUntil: number | null }>>}
    */
-  /**
-   * Best-effort subscription tier lookup using an existing cookie jar.
-   * Returns cached `this.plan.tier` immediately when fresh; otherwise fetches
-   * `/frontend-api/getme` without blocking car selection on profile errors.
-   */
-  async _tierFor(account, cookies, signal, gen = this.generation) {
-    const key = accountKeyOf(account)
-    if (this.accountKey === key && this.plan !== undefined && Date.now() - this.planAt < PLAN_TTL_MS) {
-      return this.plan.tier ?? null
-    }
-    if (typeof this.site.getProfile !== 'function') return this.plan?.tier ?? null
-    try {
-      const plan = await this.site.getProfile(account.base, cookies, signal, { tries: 2 })
-      if (plan !== null && !this.controller.signal.aborted && this.generation === gen && this.accountKey === key) {
-        this.plan = plan
-        this.planAt = Date.now()
-      }
-      return plan?.tier ?? this.plan?.tier ?? null
-    } catch {
-      return this.plan?.tier ?? null
-    }
-  }
-
   async listAvailableCars(signal) {
     const account = await this._requireAccount()
     const combinedSignal = signal === undefined ? this.controller.signal : AbortSignal.any([signal, this.controller.signal])
@@ -535,18 +545,13 @@ export class SessionManager {
   async getPlanInfo(signal, { force = false } = {}) {
     const account = await this._requireAccount()
     if (typeof this.site.getProfile !== 'function') return null
-    const key = accountKeyOf(account)
-    if (!force && this.accountKey === key && this.plan !== undefined && Date.now() - this.planAt < PLAN_TTL_MS) {
-      return this.plan
+    if (!force) {
+      const cached = this._cachedPlan(account)
+      if (cached !== undefined) return cached
     }
     const gen = this.generation
     const combinedSignal = signal === undefined ? this.controller.signal : AbortSignal.any([signal, this.controller.signal])
-    const plan = await this._withAuthRetry(account, combinedSignal, (cookies) => this.site.getProfile(account.base, cookies, combinedSignal, { tries: 2 }))
-    if (plan !== null && !this.controller.signal.aborted && this.generation === gen && this.accountKey === key) {
-      this.plan = plan
-      this.planAt = Date.now()
-    }
-    return plan
+    return this._withAuthRetry(account, combinedSignal, (cookies) => this._loadPlan(account, cookies, combinedSignal, gen))
   }
 
   /**

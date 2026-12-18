@@ -508,6 +508,20 @@ export function carTier(car) {
 }
 
 /**
+ * Whether a car entry is eligible for an account of `tier`.
+ * Pro excludes Ultra and Free; Ultra excludes Free; unknown/free excludes Ultra.
+ * @param {any} car - entry from {@link listCars}.
+ * @param {'Ultra' | 'Pro' | null | undefined} tier - account tier.
+ * @returns {boolean}
+ */
+export function carAllowedForTier(car, tier) {
+  const ct = carTier(car)
+  if (tier === 'Ultra') return ct !== 'free'
+  if (tier === 'Pro') return ct !== 'ultra' && ct !== 'free'
+  return ct !== 'ultra'
+}
+
+/**
  * The cars this account can actually use, best first.
  *
  * Filters by the account's subscription tier: Pro accounts exclude both Ultra
@@ -528,17 +542,11 @@ export function usableCars(cars, tier) {
       weekly == null ? 100 : Number(weekly.remaining_percent ?? 100),
     )
   }
-  const allowed = (car) => {
-    const ct = carTier(car)
-    if (tier === 'Ultra') return ct !== 'free'
-    if (tier === 'Pro') return ct !== 'ultra' && ct !== 'free'
-    return ct !== 'ultra'
-  }
   return cars
     .filter((car) => car?.carID
       && Number(car.status) === 1
       && !(Number(car.clears_in_usage) > 0)
-      && allowed(car)
+      && carAllowedForTier(car, tier)
       && remaining(car) > 0)
     .sort((a, b) => {
       if (tier === 'Ultra') {

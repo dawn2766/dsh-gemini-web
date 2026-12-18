@@ -6665,6 +6665,35 @@ await check('tier-aware car filtering excludes free cars for Pro/Ultra regardles
   })
   const softSnap = await mgrProfileFail.ensure()
   assert.equal(softSnap.carId, 'pro-1476')
+
+  // Stale cached plan still protects Pro accounts when getProfile transiently fails after TTL.
+  let failProfile = false
+  const mgrStale = new SessionManager({
+    readAccount: async () => account,
+    writeSnapshot: async () => {},
+    site: {
+      login: async () => ['SID=ok'],
+      getProfile: async () => {
+        if (failProfile) throw new GeminiWebError('transient 502', CODES.SERVER)
+        return { expireTime: '2027-12-05 23:54:03', active: true, isLongTerm: false, tier: 'Pro' }
+      },
+      listCars: async () => pool,
+      enterCar: async (_b, cookies, carId) => [...cookies, `CAR=${carId}`],
+      pageTokens: async (_b, cookies) => ({ tokens: { at: 'a', fsid: 'f', bl: 'b' }, cookies }),
+    },
+  })
+  await mgrStale.ensure()
+  mgrStale.planAt = 0
+  failProfile = true
+  const listedStale = await mgrStale.listAvailableCars()
+  assert.deepEqual(listedStale.map((c) => c.carId), ['pro-1476'])
+
+  // invalidate({ dropAuth: true, dropCar: true }) clears a previously sticky free car and re-ranks into Pro.
+  failProfile = false
+  mgrStale.carId = 'ultra-u54'
+  mgrStale.invalidate('connection test', undefined, { dropAuth: true, dropCar: true })
+  const reranked = await mgrStale.rebuild({ force: true })
+  assert.equal(reranked.carId, 'pro-1476')
 })
 
 console.log(`\n${checks} checks passed`)

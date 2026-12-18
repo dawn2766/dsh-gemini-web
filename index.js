@@ -604,7 +604,7 @@ export function apply(ctx, config) {
       // A saved account is proven by using it: the page learns immediately
       // whether the address or the password is wrong.
       sessions.clearRejectedCars()
-      sessions.invalidate('account saved', undefined, { dropAuth: true })
+      sessions.invalidate('account saved', undefined, { dropAuth: true, dropCar: true })
       adapter?.clearThreads()
       try {
         const signal = opSignal()
@@ -638,7 +638,7 @@ export function apply(ctx, config) {
       }))
       const doc = written ?? (await readAccount()) ?? readDocument(undefined, defaults)
       sessions.clearRejectedCars()
-      sessions.invalidate('account cleared', undefined, { dropAuth: true })
+      sessions.invalidate('account cleared', undefined, { dropAuth: true, dropCar: true })
       adapter?.clearThreads()
       ctx.emit?.('llm/models-updated', PROVIDER)
       return { ok: true, ...publicState(doc, sessions.status(), sessions.planStatus()) }
@@ -647,7 +647,7 @@ export function apply(ctx, config) {
       const { current, error: configError } = await requireConfigured()
       if (configError !== undefined) return configError
       sessions.clearRejectedCars()
-      sessions.invalidate('connection test', undefined, { dropAuth: true })
+      sessions.invalidate('connection test', undefined, { dropAuth: true, dropCar: true })
       adapter?.clearThreads()
       try {
         const signal = opSignal()
