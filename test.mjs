@@ -4614,7 +4614,7 @@ await check('host environment and markdown link notes inject on non-auxiliary he
   )
   assert.ok(prompts[0].includes('Any tools declared in <available_tools>'), 'host environment note references available_tools tag')
   assert.ok(prompts[0].includes('<current_turn>\nfirst\n</current_turn>'), 'opening turn is wrapped in current_turn')
-  assert.ok(prompts[1].endsWith('reply in prose only when no tool call is needed.') && prompts[1].includes('Client tool bridge is active: to run a declared tool locally, reply with ONLY'), 'turn 2 appends compact client-bridge reminder after current_turn for recency')
+  assert.ok(prompts[1].startsWith('Client tool bridge is active: to run a declared tool locally, reply with ONLY') && prompts[1].includes('escape backslashes/quotes/newlines in JSON strings'), 'turn 2 keeps compact client-bridge and protocol reminder before current_turn')
   assert.ok(prompts[1].includes('<current_turn>\nsecond\n</current_turn>'), 'threaded turn wraps fresh content in current_turn')
   assert.ok(!prompts[1].includes('cannot see Gemini\'s web UI or Canvas'), 'turn 2 omits host environment note')
   assert.ok(!prompts[1].includes('forward slashes'), 'turn 2 omits forward-slash link rule')

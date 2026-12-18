@@ -454,7 +454,7 @@ function mayBeEnvelope(text) {
     || afterBrace.startsWith('"name"') || '"name"'.startsWith(afterBrace)
 }
 
-/** Compact reminder appended after threaded turns instead of repeating the full head. */
+/** Compact reminder sent on threaded turns instead of repeating the full head. */
 const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape backslashes/quotes/newlines in JSON strings) and the client will execute it and return the result; reply in prose only when no tool call is needed.'
 
 /** Recency anchor appended after replayed or compacted history to keep long contexts on the latest step. */
@@ -762,7 +762,7 @@ function buildHead(tools, systemText, isAuxiliary) {
 function formatThreadedPrompt(body, hasTools) {
   const wrapped = wrapTag('current_turn', body)
   if (!hasTools) return wrapped
-  return wrapped === '' ? THREADED_TOOLS_REMINDER : wrapped + '\n\n' + THREADED_TOOLS_REMINDER
+  return wrapped === '' ? THREADED_TOOLS_REMINDER : THREADED_TOOLS_REMINDER + '\n\n' + wrapped
 }
 
 /** Build a toolCallId -> tool name lookup across all assistant messages in history. */
