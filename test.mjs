@@ -4614,7 +4614,7 @@ await check('host environment and markdown link notes inject on non-auxiliary he
   )
   assert.ok(prompts[0].includes('Any tools declared in <available_tools>'), 'host environment note references available_tools tag')
   assert.ok(prompts[0].includes('<current_turn>\nfirst\n</current_turn>'), 'opening turn is wrapped in current_turn')
-  assert.ok(prompts[1].startsWith('Client tool bridge is active: to run a declared tool locally, reply with ONLY'), 'turn 2 keeps compact client-bridge and protocol reminder')
+  assert.ok(prompts[1].endsWith('reply in prose only when no tool call is needed.') && prompts[1].includes('Client tool bridge is active: to run a declared tool locally, reply with ONLY'), 'turn 2 appends compact client-bridge reminder after current_turn for recency')
   assert.ok(prompts[1].includes('<current_turn>\nsecond\n</current_turn>'), 'threaded turn wraps fresh content in current_turn')
   assert.ok(!prompts[1].includes('cannot see Gemini\'s web UI or Canvas'), 'turn 2 omits host environment note')
   assert.ok(!prompts[1].includes('forward slashes'), 'turn 2 omits forward-slash link rule')
@@ -5803,7 +5803,7 @@ await check('unthreaded replay resolves historical tool names, model switch rese
   assert.ok(calls[1].prompt.includes('<conversation_history>'), 'full replay wraps prior turns in conversation_history')
   assert.ok(calls[1].prompt.includes('Tool result from read (c1):\ncontents'), 'historical tool result includes originating tool name')
   assert.ok(calls[1].prompt.includes('<current_turn>\nUser: now summarize\n</current_turn>'), 'follow-up user line sits inside current_turn')
-  assert.ok(calls[1].prompt.includes('Prior history is complete'), 'unthreaded replay appends recency anchor')
+  assert.ok(calls[1].prompt.includes('Earlier steps above are already executed. Continue from <current_turn>'), 'unthreaded replay appends recency anchor')
 
   const packed = splitReplayEntriesTail(['User: oldest', 'Assistant: middle', 'User: latest'], 35, 64)
   assert.deepEqual(packed, { prefix: 'User: oldest', tail: 'Assistant: middle\n\nUser: latest' })
@@ -6083,7 +6083,33 @@ await check('v2.5 hardening: enterCar 429/5xx, rolling current_turn, in-turn too
   assert.ok(compPrompts[1].includes('<conversation_history>\n'))
   assert.ok(compPrompts[1].includes('<current_turn>\nUser: CURRENT_TURN_MARKER\n</current_turn>'))
   assert.ok(!compPrompts[1].includes('<recent_conversation>'))
-  assert.ok(compPrompts[1].includes('Prior history is complete'), 'rolling compaction replay appends recency anchor')
+  assert.ok(compPrompts[1].includes('Earlier steps above are already executed. Continue from <current_turn>'), 'rolling compaction replay appends recency anchor')
+  const bigCurPrompts = []
+  const bigCurAdapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, epoch: 1 }),
+      warm() {}, invalidate() {}, discardCar() {}, updateCookies() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    site: {
+      streamTurn: async (_s, payload) => {
+        bigCurPrompts.push(payload.inner[0][0])
+        return { text: bigCurPrompts.length === 1 ? 'SUM_OLD' : 'ok', steps: [], conv: 'c', resp: 'r', media: [] }
+      },
+    },
+  })
+  for await (const _ of bigCurAdapter.generate({
+    model: 'gemini-auto', sessionId: 's-big-cur', tools: [{ name: 'read' }],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'x'.repeat(200 * 1024) }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+      { role: 'user', content: [{ type: 'text', text: 'y'.repeat(650 * 1024) }] },
+    ],
+  })) {}
+  assert.ok(bigCurPrompts[1].includes('<recent_conversation>'), 'oversized current turn falls back to recent_conversation')
+  assert.ok(bigCurPrompts[1].includes('Earlier steps above are already executed. Continue from <recent_conversation>'), 'fallback anchor references recent_conversation tag')
+  assert.ok(!bigCurPrompts[1].includes('Continue from <current_turn>'), 'fallback anchor does not reference absent current_turn tag')
 
   // 3. In-turn tool image fallback + pure file block anchor + omitted file/tool markers.
   const uploaded = []

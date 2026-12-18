@@ -454,15 +454,15 @@ function mayBeEnvelope(text) {
     || afterBrace.startsWith('"name"') || '"name"'.startsWith(afterBrace)
 }
 
-/** Compact reminder sent on threaded turns instead of repeating the full head. */
-const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings) and the client will execute it and return the result; reply in prose only when no tool call is needed.'
+/** Compact reminder appended after threaded turns instead of repeating the full head. */
+const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape backslashes/quotes/newlines in JSON strings) and the client will execute it and return the result; reply in prose only when no tool call is needed.'
 
 /** Recency anchor appended after replayed or compacted history to keep long contexts on the latest step. */
-function replayAnchor(hasHistory, hasTools) {
-  if (!hasHistory) return ''
-  const scope = 'Prior history is complete. Continue from <current_turn> to address the latest user request.'
+function replayAnchor(hasHistory, hasTools, sectionTag = 'current_turn') {
+  if (!hasHistory || !sectionTag) return ''
+  const scope = 'Earlier steps above are already executed. Continue from <' + sectionTag + '> to address the latest user request.'
   if (!hasTools) return scope
-  return scope + ' To run a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]}; reply in prose only when done.'
+  return scope + ' To run a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]}; reply in prose only when no tool call is needed.'
 }
 
 function requiredParamsOf(tool) {
@@ -762,7 +762,7 @@ function buildHead(tools, systemText, isAuxiliary) {
 function formatThreadedPrompt(body, hasTools) {
   const wrapped = wrapTag('current_turn', body)
   if (!hasTools) return wrapped
-  return wrapped === '' ? THREADED_TOOLS_REMINDER : THREADED_TOOLS_REMINDER + '\n\n' + wrapped
+  return wrapped === '' ? THREADED_TOOLS_REMINDER : wrapped + '\n\n' + THREADED_TOOLS_REMINDER
 }
 
 /** Build a toolCallId -> tool name lookup across all assistant messages in history. */
@@ -2642,7 +2642,7 @@ export class GeminiWebAdapter {
         replayHistoryEntries = replay.historyEntries
         replayCurrentEntries = replay.currentEntries
         replayEntries = replay.entries
-        anchor = !isAuxiliary ? replayAnchor(replayHistoryEntries.length > 0, hasTools) : ''
+        anchor = !isAuxiliary ? replayAnchor(replayHistoryEntries.length > 0, hasTools, replayCurrentEntries.length > 0 ? 'current_turn' : '') : ''
         const replayBody = anchor === '' ? replay.body : (replay.body === '' ? anchor : replay.body + '\n\n' + anchor)
         raw = head === '' ? replayBody : (replayBody === '' ? head : head + '\n\n' + replayBody)
       }
@@ -2704,8 +2704,9 @@ export class GeminiWebAdapter {
         const maskedHistoryEntries = masked.size === 0 ? replayHistoryEntries : replayHistoryEntries.map((entry) => maskWords(entry, masked))
         const maskedCurrentEntries = masked.size === 0 ? replayCurrentEntries : replayCurrentEntries.map((entry) => maskWords(entry, masked))
         const maskedEntries = masked.size === 0 ? replayEntries : replayEntries.map((entry) => maskWords(entry, masked))
-        const tailMaxBytes = MAX_REPLAY_PROMPT_BYTES - Buffer.byteLength(maskedHead, 'utf8') - ROLLING_SUMMARY_MAX_BYTES - 512
-        const tailMaxEscaped = MAX_REPLAY_ESCAPED_BYTES - doubleEscapedBytes(maskedHead) - ROLLING_SUMMARY_MAX_ESCAPED_BYTES - 1024
+        const maxAnchor = !isAuxiliary ? replayAnchor(replayHistoryEntries.length > 0, hasTools, 'recent_conversation') : ''
+        const tailMaxBytes = MAX_REPLAY_PROMPT_BYTES - Buffer.byteLength(maskedHead, 'utf8') - ROLLING_SUMMARY_MAX_BYTES - Buffer.byteLength(maxAnchor, 'utf8') - 512
+        const tailMaxEscaped = MAX_REPLAY_ESCAPED_BYTES - doubleEscapedBytes(maskedHead) - ROLLING_SUMMARY_MAX_ESCAPED_BYTES - doubleEscapedBytes(maxAnchor) - 1024
         if (tailMaxBytes <= 0 || tailMaxEscaped <= 0) {
           throw new GeminiWebError(
             `Prompt head (${Buffer.byteLength(maskedHead, 'utf8')} bytes) exceeds Gemini Web's safe single-turn limit; ${retryHint}`,
@@ -2796,7 +2797,9 @@ export class GeminiWebAdapter {
         } else if (tail !== '') {
           finalParts.push(wrapTag('recent_conversation', tail))
         }
-        if (anchor !== '') finalParts.push(anchor)
+        const finalTag = preservedCurrent !== '' ? 'current_turn' : (tail !== '' ? 'recent_conversation' : '')
+        const finalAnchor = !isAuxiliary ? replayAnchor(replayHistoryEntries.length > 0, hasTools, finalTag) : ''
+        if (finalAnchor !== '') finalParts.push(masked.size === 0 ? finalAnchor : maskWords(finalAnchor, masked))
         finalPrompt = finalParts.join('\n\n')
         lastCompacted = prefixChunks.length > 0
       }
