@@ -440,10 +440,10 @@ function mayBeEnvelope(text) {
     const nl = trimmed.indexOf('\n')
     if (nl < 0) {
       const lang = trimmed.slice(3).trim().toLowerCase()
-      return lang === '' || 'json'.startsWith(lang)
+      return lang === '' || 'json'.startsWith(lang) || 'tool_calls'.startsWith(lang)
     }
     const lang = trimmed.slice(3, nl).trim().toLowerCase()
-    if (lang !== '' && lang !== 'json') return false
+    if (lang !== '' && lang !== 'json' && lang !== 'tool_calls') return false
     body = trimmed.slice(nl + 1).trimStart()
     if (body.length === 0) return true
   }
@@ -455,14 +455,14 @@ function mayBeEnvelope(text) {
 }
 
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
-const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape backslashes/quotes/newlines in JSON strings) and the client will execute it and return the result; otherwise reply in prose.'
+const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} — or brief user-facing prose followed by a trailing ```tool_calls fenced JSON block (nothing after closing ```) — (escape backslashes/quotes/newlines in JSON strings) and the client will execute it and return the result; otherwise reply in prose.'
 
 /** Recency anchor appended after replayed or compacted history to keep long contexts on the latest step. */
 function replayAnchor(hasHistory, hasTools, sectionTag = 'current_turn') {
   if (!hasHistory || !sectionTag) return ''
   const scope = 'Earlier steps above are already executed. Continue from <' + sectionTag + '> to address the latest user request.'
   if (!hasTools) return scope
-  return scope + ' To run a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]}; otherwise reply in prose.'
+  return scope + ' To run a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} or brief prose followed by a trailing ```tool_calls fenced JSON block; otherwise reply in prose.'
 }
 
 function requiredParamsOf(tool) {
@@ -516,7 +516,7 @@ function missingArgsRetryPrompt(summary) {
 const HOST_ENVIRONMENT_NOTE = 'This session runs through a local client bridge on the user\'s machine. The user cannot see Gemini\'s web UI or Canvas, so do not refer to them. Attachments and deliverables pass through the client, which automatically saves and displays your native generated images, video, and audio locally.'
 
 /** Client tool-bridge note, appended only when tools are actually declared in `<available_tools>`. */
-const HOST_TOOL_BRIDGE_NOTE = 'Any tools declared in <available_tools> are executed by that client (not your built-in runtime), so they are intentionally absent from your native tool list. When you reply with ONLY a {"tool_calls":[...]} JSON object, the client intercepts it, runs those calls locally under session permissions, and returns the real results; use them directly for local files, shell commands, and host actions.'
+const HOST_TOOL_BRIDGE_NOTE = 'Any tools declared in <available_tools> are executed by that client (not your built-in runtime), so they are intentionally absent from your native tool list. When you reply with ONLY a {"tool_calls":[...]} JSON object — or brief user-facing prose followed by a trailing ```tool_calls fenced JSON block — the client intercepts it, runs those calls locally under session permissions, and returns the real results; use them directly for local files, shell commands, and host actions.'
 
 /** Independent Markdown link formatting rule for Gemini-Web's backslash stripping, aligned with DSH `<...>` link syntax. */
 const MARKDOWN_LINK_NOTE = 'In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., [file](<C:/Users/name/.dir/file>)) so backslashes before punctuation like \\. are not stripped.'
@@ -677,10 +677,14 @@ function toolsPreamble(tools) {
     'You can call these tools:',
     ...specs,
     '',
-    'When you need a tool, reply with ONLY a JSON object in this exact shape and nothing else:',
+    'When you need a tool, either reply with ONLY a JSON object in this exact shape:',
     '{"tool_calls":[{"name":"<tool name>","arguments":{...}}]}',
+    'or write a brief user-facing progress note first and put the JSON object in a trailing ```tool_calls fenced block at the very end (nothing after the closing ```):',
+    '```tool_calls',
+    '{"tool_calls":[{"name":"<tool name>","arguments":{...}}]}',
+    '```',
     'You may batch multiple independent calls in one tool_calls array. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n inside JSON string values.',
-    'If no tool is needed, answer normally in prose. Never mix prose with the JSON envelope.',
+    'If no tool is needed, answer normally in prose.',
   ].join('\n')
 }
 
@@ -1045,10 +1049,81 @@ function objectSlices(text) {
   return slices
 }
 
+const TOOL_CALLS_FENCE = '```tool_calls'
+
+/** Trim trailing horizontal/vertical whitespace before `end`. */
+function trimTrailingWsBefore(text, end) {
+  let i = end
+  while (i > 0 && (text[i - 1] === ' ' || text[i - 1] === '\t' || text[i - 1] === '\r' || text[i - 1] === '\n')) i--
+  return i
+}
+
+/**
+ * Scan top-level lines (ignoring content inside other fenced code blocks) for a
+ * dedicated ```tool_calls fence.
+ *
+ * Returns `{ safeEnd, trailing }` where `safeEnd` bounds streamable prose (holding
+ * back trailing blank lines and any partial/complete ```tool_calls fence) and
+ * `trailing` is `{ fenceStart, proseEnd }` when the text ends with one.
+ */
+function scanToolFences(text) {
+  let otherChar = ''
+  let otherLen = 0
+  let openToolStart = -1
+  let lastClosedTool
+  let pos = 0
+  while (pos < text.length) {
+    const nl = text.indexOf('\n', pos)
+    const lineEnd = nl < 0 ? text.length : nl
+    const rawLine = text.slice(pos, lineEnd)
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    const trimmed = line.trim()
+    if (openToolStart >= 0) {
+      if (/^`{3,}$/.test(trimmed)) {
+        lastClosedTool = { fenceStart: openToolStart, proseEnd: trimTrailingWsBefore(text, openToolStart) }
+        openToolStart = -1
+      }
+    } else if (otherChar !== '') {
+      if (trimmed.length >= otherLen && [...trimmed].every((c) => c === otherChar)) {
+        otherChar = ''
+        otherLen = 0
+      }
+    } else if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      const ch = trimmed[0]
+      let len = 0
+      while (len < trimmed.length && trimmed[len] === ch) len++
+      const info = trimmed.slice(len).trim().toLowerCase()
+      if (ch === '`' && len === 3 && info === 'tool_calls') {
+        openToolStart = pos
+        lastClosedTool = undefined
+      } else if (nl < 0 && ch === '`' && len <= 3 && trimmed.length < TOOL_CALLS_FENCE.length && TOOL_CALLS_FENCE.startsWith(trimmed.toLowerCase())) {
+        return { safeEnd: trimTrailingWsBefore(text, pos), trailing: undefined }
+      } else {
+        otherChar = ch
+        otherLen = len
+        lastClosedTool = undefined
+      }
+    } else if (nl < 0 && (trimmed === '`' || trimmed === '``')) {
+      return { safeEnd: trimTrailingWsBefore(text, pos), trailing: undefined }
+    } else if (trimmed.length > 0) {
+      lastClosedTool = undefined
+    }
+    pos = nl < 0 ? text.length : nl + 1
+  }
+  if (openToolStart >= 0) {
+    const proseEnd = trimTrailingWsBefore(text, openToolStart)
+    return { safeEnd: proseEnd, trailing: { fenceStart: openToolStart, proseEnd } }
+  }
+  if (lastClosedTool !== undefined) {
+    return { safeEnd: lastClosedTool.proseEnd, trailing: lastClosedTool }
+  }
+  return { safeEnd: trimTrailingWsBefore(text, text.length), trailing: undefined }
+}
+
 /** Extract fenced markdown code blocks that may carry a JSON envelope. */
 function fencedSlices(text) {
   const slices = []
-  const pattern = /```(?:json)?\s*([\s\S]*?)```/gi
+  const pattern = /```(?:json|tool_calls)?\s*([\s\S]*?)```/gi
   let match
   while ((match = pattern.exec(text)) !== null) {
     const inner = match[1].trim()
@@ -1185,7 +1260,13 @@ function parseLooseJson(candidate) {
 
 /** Whether an unparseable answer clearly attempted a tool_calls JSON envelope. */
 function looksLikeBrokenEnvelope(text) {
-  return /^\s*(?:```(?:json)?\s*)?\{\s*(?:"tool_calls"\s*:|"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:)/i.test(text)
+  const m = /^\s*(?:```(?:json|tool_calls)?\s*)?\{\s*(?:"tool_calls"\s*:|"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:)/i.exec(text)
+  if (!m) return false
+  if (/^\s*```/.test(text)) {
+    const closeIdx = text.indexOf('```', m[0].length)
+    if (closeIdx >= 0 && nextNonWs(text, closeIdx + 3) < text.length) return false
+  }
+  return true
 }
 
 /**
@@ -1203,7 +1284,7 @@ function looksLikeBrokenEnvelope(text) {
 function toolCallsOf(text, tools, { allowTail = true, linkOpts } = {}) {
   if (!Array.isArray(tools) || tools.length === 0) return undefined
   const offered = new Set(tools.map((tool) => tool.name).filter(Boolean))
-  const trimmed = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/, '').trim()
+  const trimmed = text.trim().replace(/^```(?:json|tool_calls)?\s*/i, '').replace(/```$/, '').trim()
   const seen = new Set()
   const tryCandidate = (candidate) => {
     if (seen.has(candidate.slice)) return undefined
@@ -1251,7 +1332,7 @@ function toolCallsOf(text, tools, { allowTail = true, linkOpts } = {}) {
 function unknownToolNamesOf(text, tools) {
   if (!Array.isArray(tools) || tools.length === 0) return []
   const offered = new Set(tools.map((tool) => tool.name).filter(Boolean))
-  const trimmed = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/, '').trim()
+  const trimmed = text.trim().replace(/^```(?:json|tool_calls)?\s*/i, '').replace(/```$/, '').trim()
   if (!trimmed.startsWith('{')) return []
   const parsed = parseLooseJson(trimmed)
   if (parsed === undefined) return []
@@ -2530,9 +2611,11 @@ export class GeminiWebAdapter {
         holding = false
       }
       if (suppressRoundStream) return
+      const rawLimit = hasTools ? scanToolFences(update.text).safeEnd : update.text.length
+      const visibleRaw = rawLimit < update.text.length ? update.text.slice(0, rawLimit) : update.text
       // Fast incremental path: only scan the newly arrived suffix when the raw prefix is unchanged.
-      if (update.text.startsWith(emittedRawPrefix)) {
-        let safeRawTail = trimIncompleteLink(update.text.slice(emittedRawLen))
+      if (visibleRaw.startsWith(emittedRawPrefix)) {
+        let safeRawTail = trimIncompleteLink(visibleRaw.slice(emittedRawLen))
         if (proseDecodeEscapes) safeRawTail = trimIncompleteEscape(safeRawTail)
         if (safeRawTail.length === 0) return
         let delta = formatProseSlice(safeRawTail, emittedRawPrefix.slice(-160))
@@ -2545,7 +2628,7 @@ export class GeminiWebAdapter {
           delta = trimContinuationOverlap(committedText, delta)
         }
         emittedRawLen += safeRawTail.length
-        emittedRawPrefix = update.text.slice(0, emittedRawLen)
+        emittedRawPrefix = visibleRaw.slice(0, emittedRawLen)
         if (delta.length > 0) {
           if (!textStarted) {
             textStarted = true
@@ -2560,7 +2643,7 @@ export class GeminiWebAdapter {
         return
       }
       // Fallback when upstream rewrote an earlier prefix mid-stream.
-      const rawForFull = proseDecodeEscapes ? trimIncompleteEscape(update.text) : update.text
+      const rawForFull = proseDecodeEscapes ? trimIncompleteEscape(visibleRaw) : visibleRaw
       const restoredFull = formatProseSlice(rawForFull)
       const trimmedFull = trimIncompleteLink(restoredFull)
       const candidate = roundStreamedText.length === 0 && proseOverlapPending
@@ -2583,9 +2666,9 @@ export class GeminiWebAdapter {
         roundStreamedText = safeText
         streamedText = committedText + roundStreamedText
         textSent = streamedText.length
-        if (trimmedFull.length === restoredFull.length && rawForFull.length === update.text.length) {
-          emittedRawPrefix = update.text
-          emittedRawLen = update.text.length
+        if (trimmedFull.length === restoredFull.length && rawForFull.length === visibleRaw.length) {
+          emittedRawPrefix = visibleRaw
+          emittedRawLen = visibleRaw.length
         }
       }
     }
@@ -3045,8 +3128,10 @@ export class GeminiWebAdapter {
           }
           throw new GeminiWebError('Gemini-Web returned no content', CODES.EMPTY, { retryable: true })
         }
+        const trailingFence = hasTools && !hasMedia ? scanToolFences(turn.text).trailing : undefined
+        const toolSlice = trailingFence ? turn.text.slice(trailingFence.fenceStart) : turn.text
         const turnCalls = hasTools && !hasMedia
-          ? toolCallsOf(turn.text, offeredTools, { allowTail: roundStreamedText.length <= 200, linkOpts: linkOptsFor() })
+          ? toolCallsOf(toolSlice, offeredTools, { allowTail: trailingFence !== undefined || roundStreamedText.length <= 200, linkOpts: linkOptsFor() })
           : undefined
         const cannedKind = roundStreamedText.length === 0 && !hasMedia && turnCalls === undefined
           ? classifyCannedResponse(turn.text)
@@ -3101,19 +3186,30 @@ export class GeminiWebAdapter {
           }
           serverFailedCars.clear()
         }
+        const canRetryTool = roundStreamedText.length === 0 || trailingFence !== undefined
+        const commitFenceProse = () => {
+          if (trailingFence && trailingFence.proseEnd > 0) {
+            const prose = restoreRoundText(turn.text.slice(0, trailingFence.proseEnd))
+            if (prose.length > 0) {
+              committedText += prose
+              roundStreamedText = ''
+            }
+          }
+        }
         if (
-          roundStreamedText.length === 0
+          canRetryTool
           && !hasMedia
           && hasTools
           && turnCalls === undefined
-          && looksLikeBrokenEnvelope(turn.text)
+          && looksLikeBrokenEnvelope(toolSlice)
           && !malformedRetried
           && turn.conv
           && turn.resp
         ) {
           malformedRetried = true
-          const unknownNames = unknownToolNamesOf(turn.text, offeredTools)
-          const raw = turn.text.trim()
+          commitFenceProse()
+          const unknownNames = unknownToolNamesOf(toolSlice, offeredTools)
+          const raw = toolSlice.trim()
           const preview = raw.length <= 240 ? raw : `${raw.slice(0, 120)} ... ${raw.slice(-120)}`
           if (unknownNames.length > 0) {
             this.options.log?.(`retrying unknown tool name(s) once (${unknownNames.join(', ')})`)
@@ -3125,14 +3221,14 @@ export class GeminiWebAdapter {
             this.options.log?.(`retrying malformed tool_calls envelope once (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
             continueThreaded(
               turn,
-              wrapTag('current_turn', turn.text.includes(INVALID_URL_TOKEN) || turn.text.includes('/search?q=')
+              wrapTag('current_turn', toolSlice.includes(INVALID_URL_TOKEN) || toolSlice.includes('/search?q=')
                 ? INVALID_URL_RETRY_PROMPT
                 : MALFORMED_ENVELOPE_RETRY_PROMPT),
             )
           }
           continue
         }
-        const corruptedNames = roundStreamedText.length === 0
+        const corruptedNames = canRetryTool
           && !hasMedia
           && hasTools
           && turnCalls !== undefined
@@ -3143,6 +3239,7 @@ export class GeminiWebAdapter {
           : []
         if (corruptedNames.length > 0) {
           invalidUrlRetried = true
+          commitFenceProse()
           const reason = turnCalls.some((call) => typeof call?.arguments === 'string' && call.arguments.includes(INVALID_URL_TOKEN))
             ? INVALID_URL_TOKEN
             : '/search?q='
@@ -3150,7 +3247,7 @@ export class GeminiWebAdapter {
           continueThreaded(turn, wrapTag('current_turn', INVALID_URL_RETRY_PROMPT))
           continue
         }
-        const missingArgsSummary = roundStreamedText.length === 0
+        const missingArgsSummary = canRetryTool
           && !hasMedia
           && hasTools
           && turnCalls !== undefined
@@ -3161,6 +3258,7 @@ export class GeminiWebAdapter {
           : ''
         if (missingArgsSummary !== '') {
           missingArgsRetried = true
+          commitFenceProse()
           this.options.log?.(`retrying tool_calls with missing required args once (${missingArgsSummary})`)
           continueThreaded(turn, wrapTag('current_turn', missingArgsRetryPrompt(missingArgsSummary)))
           continue
@@ -3172,7 +3270,7 @@ export class GeminiWebAdapter {
           && !allowInvalidUrlToken
           && turn.conv
           && turn.resp
-          && !(roundStreamedText.length === 0 && hasTools && looksLikeBrokenEnvelope(turn.text))
+          && !(canRetryTool && hasTools && looksLikeBrokenEnvelope(toolSlice))
           && turn.text.includes(INVALID_URL_TOKEN)
         ) {
           const restored = restoreRoundText(turn.text)
@@ -3450,11 +3548,13 @@ export class GeminiWebAdapter {
     // A tool envelope is not prose, so it must be recognized before the held-back
     // tail is emitted — emitting first would stream the JSON as the answer.
     const finalLinkOpts = linkOptsFor()
-    const calls = mixedExternalCalls ?? (finalParsedCalls !== null ? finalParsedCalls : toolCallsOf(result.text, callerTools, { allowTail: roundStreamedText.length <= 200, linkOpts: finalLinkOpts }))
     const hasMedia = Array.isArray(result.media) && result.media.length > 0
-    if (calls === undefined && roundStreamedText.length === 0 && !hasMedia && hasTools && looksLikeBrokenEnvelope(result.text)) {
+    const finalFence = hasTools && !hasMedia ? scanToolFences(result.text).trailing : undefined
+    const finalToolSlice = finalFence ? result.text.slice(finalFence.fenceStart) : result.text
+    const calls = mixedExternalCalls ?? (finalParsedCalls !== null ? finalParsedCalls : toolCallsOf(finalToolSlice, callerTools, { allowTail: finalFence !== undefined || roundStreamedText.length <= 200, linkOpts: finalLinkOpts }))
+    if (calls === undefined && (roundStreamedText.length === 0 || finalFence !== undefined) && !hasMedia && hasTools && looksLikeBrokenEnvelope(finalToolSlice)) {
       requeuePendingAttachments()
-      const unknownNames = unknownToolNamesOf(result.text, offeredTools)
+      const unknownNames = unknownToolNamesOf(finalToolSlice, offeredTools)
       if (unknownNames.length > 0) {
         throw new GeminiWebError(
           `Gemini-Web called unknown tool(s): ${unknownNames.join(', ')}`,
@@ -3462,14 +3562,15 @@ export class GeminiWebAdapter {
           { retryable: false },
         )
       }
-      const raw = result.text.trim()
+      const raw = finalToolSlice.trim()
       const preview = raw.length <= 240 ? raw : `${raw.slice(0, 120)} ... ${raw.slice(-120)}`
       this.options.log?.(`malformed tool_calls envelope (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
       throw new GeminiWebError('malformed or truncated tool_calls envelope', CODES.MALFORMED, { retryable: true })
     }
     const roundRestoredText = restoreRoundText(result.text)
     const restoredText = committedText + roundRestoredText
-    let answer = calls === undefined ? restoredText : ''
+    const fenceProse = finalFence && finalFence.proseEnd > 0 ? restoreRoundText(result.text.slice(0, finalFence.proseEnd)) : ''
+    let answer = calls === undefined ? restoredText : (committedText + fenceProse)
     let presentCall
     if (calls === undefined && hasMedia) {
       const { saved, failed } = await saveGeneratedMedia({
@@ -3512,7 +3613,7 @@ export class GeminiWebAdapter {
 
     let reason = { kind: 'stop' }
     const emittedCalls = calls ?? (presentCall === undefined ? undefined : [presentCall])
-    const emittedText = textStarted ? (calls === undefined ? answer : restoredText.slice(0, textSent)) : ''
+    const emittedText = textStarted ? (answer.length >= textSent ? answer : restoredText.slice(0, textSent)) : ''
     if (emittedCalls === undefined) {
       if (textStarted) {
         yield { type: 'block-end', index: textIndex, block: { type: 'text', text: emittedText } }

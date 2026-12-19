@@ -6718,6 +6718,79 @@ await check('tier-aware car filtering excludes free cars for Pro/Ultra regardles
 
 })
 
+console.log('mid-turn prose with trailing tool_calls fence')
+
+await check('long prose (>200 chars) with trailing ```tool_calls streams prose only and emits both text and tool-call blocks', async () => {
+  const prose = 'A'.repeat(240)
+  const frame1 = frameWith(prose + '\n\n')
+  const frame2 = frameWith(prose + '\n\n```to')
+  const frame3 = frameWith(prose + '\n\n```tool_calls\n{"tool_calls":[{"name":"read","arguments":{"path":"a.txt"}}]}\n```')
+  const chunks = await framesOf([[frame1, frame2, frame3]], { tools: [{ name: 'read' }] })
+  const streamed = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.equal(streamed, prose)
+  assert.ok(!streamed.includes('```') && !streamed.includes('tool_calls'))
+  const textEnd = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'text')
+  const toolEnd = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')
+  assert.equal(textEnd?.block?.text, prose)
+  assert.equal(toolEnd?.block?.name, 'read')
+  assert.equal(toolEnd?.block?.arguments, '{"path":"a.txt"}')
+  assert.equal(chunks.find((c) => c.type === 'finish')?.reason?.kind, 'tool-calls')
+})
+
+await check('short prose (<40 chars) with trailing ```tool_calls preserves prose alongside tool-call', async () => {
+  const full = 'Checking config now.\n```tool_calls\n{"tool_calls":[{"name":"read","arguments":{"path":"b.txt"}}]}\n```'
+  const chunks = await framesOf([[frameWith(full)]], { tools: [{ name: 'read' }] })
+  const textEnd = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'text')
+  const toolEnd = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')
+  assert.equal(textEnd?.block?.text, 'Checking config now.')
+  assert.equal(toolEnd?.block?.name, 'read')
+  assert.equal(chunks.find((c) => c.type === 'finish')?.reason?.kind, 'tool-calls')
+})
+
+await check('pure ```tool_calls fence emits no text block', async () => {
+  const full = '```tool_calls\n{"tool_calls":[{"name":"read","arguments":{"path":"c.txt"}}]}\n```'
+  const chunks = await framesOf([[frameWith(full)]], { tools: [{ name: 'read' }] })
+  assert.equal(chunks.find((c) => c.type === 'block-end' && c.block?.type === 'text'), undefined)
+  assert.equal(chunks.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')?.block?.name, 'read')
+  assert.equal(chunks.find((c) => c.type === 'finish')?.reason?.kind, 'tool-calls')
+})
+
+await check('quoted ```tool_calls inside another fence or followed by prose is not hijacked', async () => {
+  const quoted = 'Example:\n````markdown\n```tool_calls\n{"tool_calls":[{"name":"read","arguments":{"path":"x"}}]}\n```\n````'
+  const c1 = await framesOf([[frameWith(quoted)]], { tools: [{ name: 'read' }] })
+  assert.equal(c1.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call'), undefined)
+  assert.equal(c1.find((c) => c.type === 'finish')?.reason?.kind, 'stop')
+
+  const withTail = '```tool_calls\n{"tool_calls":[{"name":"read","arguments":{"path":"x"}}]}\n```\nAnd then more explanation prose.'
+  const c2 = await framesOf([[frameWith(withTail)]], { tools: [{ name: 'read' }] })
+  assert.equal(c2.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call'), undefined)
+  assert.equal(c2.find((c) => c.type === 'finish')?.reason?.kind, 'stop')
+})
+
+await check('prose with malformed or missing-args ```tool_calls retries once without duplicating prose', async () => {
+  const prose = 'Looking up the file now, please wait a moment while I check.'
+  const tools = [{ name: 'read', parameters: { type: 'object', required: ['path'] } }]
+  const badChunks = await framesOf([
+    [frameWith(prose + '\n```tool_calls\n{"tool_calls":[{"name":"read","arguments":{}}]}')]
+    , [frameWith('{"tool_calls":[{"name":"read","arguments":{"path":"fixed.txt"}}]}')],
+  ], { tools })
+  const badText = badChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.equal(badText, prose)
+  const badTool = badChunks.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')
+  assert.equal(badTool?.block?.arguments, '{"path":"fixed.txt"}')
+  assert.equal(badChunks.find((c) => c.type === 'finish')?.reason?.kind, 'tool-calls')
+
+  const brokenChunks = await framesOf([
+    [frameWith(prose + '\n```tool_calls\n{"tool_calls":[{"name":"read","arguments":{')] ,
+    [frameWith('{"tool_calls":[{"name":"read","arguments":{"path":"ok.txt"}}]}')],
+  ], { tools })
+  const brokenText = brokenChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.equal(brokenText, prose)
+  const brokenTool = brokenChunks.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')
+  assert.equal(brokenTool?.block?.arguments, '{"path":"ok.txt"}')
+  assert.equal(brokenChunks.find((c) => c.type === 'finish')?.reason?.kind, 'tool-calls')
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch
