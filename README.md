@@ -49,7 +49,7 @@ git clone https://github.com/dawn2766/dsh-gemini-web
 | 模型 id | 站点模式 | 槽 14 | 思考等级 |
 |---|---|---|---|
 | `gemini-auto` | 自动 | `6` | —（站点自行决定，传了也被忽略） |
-| `gemini-hydrogen` | 日常帮助 | `1` | 低/中/高 |
+| `gemini-helium` | 日常帮助 | `1` | 低/中/高 |
 | `gemini-neon` | 更深入的分析 | `3` | 低/中/高 |
 
 思考等级写请求头第 15 槽并同步到 `inner[80]`：低 `1`、中 `4`、高 `2`。
@@ -64,7 +64,7 @@ git clone https://github.com/dawn2766/dsh-gemini-web
 | 流式输出 | ✅ | 站点边算边推，插件照收照转 |
 | 思考过程 | ✅ | 上游的折叠思考标题实时转为 reasoning 块 |
 | 模型选择 | ✅ | 三个模型对应站点三种模式 |
-| 思考等级 | ✅ | Hydrogen / Neon 支持低/中/高 |
+| 思考等级 | ✅ | Helium / Neon 支持低/中/高 |
 | 工具调用 | ⚠️ 提示词桥接 | 见下 |
 | 图片输入 | ✅ | 复用站点两步 resumable 上传 |
 | 媒体与 PDF 附件 | ✅ | 支持图片/PDF/音视频上传与内置 `attach_media` 按需挂载 |

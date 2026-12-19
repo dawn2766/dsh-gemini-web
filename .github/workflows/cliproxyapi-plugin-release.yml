@@ -200,7 +200,7 @@ jobs:
                   {
                       'id': 'gemini-web',
                       'name': 'Gemini-Web Provider',
-                      'description': 'Call Gemini-Web models (gemini-auto, gemini-hydrogen, gemini-neon) natively through CLIProxyAPI without Node.js or a local proxy port.',
+                      'description': 'Call Gemini-Web models (gemini-auto, gemini-helium, gemini-neon) natively through CLIProxyAPI without Node.js or a local proxy port.',
                       'author': 'dawn2766',
                       'version': version,
                       'repository': f'https://github.com/{repo}',

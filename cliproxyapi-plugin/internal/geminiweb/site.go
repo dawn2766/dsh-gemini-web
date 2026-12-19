@@ -54,7 +54,7 @@ var (
 func ModeOf(model string) int {
 	suffix := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "gemini-")
 	switch suffix {
-	case "hydrogen":
+	case "helium":
 		return 1
 	case "neon":
 		return 3

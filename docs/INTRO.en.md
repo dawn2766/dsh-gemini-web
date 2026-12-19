@@ -2,7 +2,7 @@ Connect a self-hosted or third-party Gemini Web site directly to DeepSeek Harnes
 
 ### Highlights
 
-- **Native models**: Provides `gemini-auto`, `gemini-hydrogen`, and `gemini-neon`, with Low / Medium / High thinking levels.
+- **Native models**: Provides `gemini-auto`, `gemini-helium`, and `gemini-neon`, with Low / Medium / High thinking levels.
 - **Rich sessions**: Streams responses and thinking steps, reuses multi-turn threads, supports image inputs and generated media display, and bridges tool calls.
 - **Local credentials**: Site URL, account credentials, and session cookies stay in this machine's credential store and are reused across restarts.
 - **Resilient recovery**: Heals expired sessions, switches cars with typed cooldowns, respells content-filter hits, and fails fast on persistent canned refusals.

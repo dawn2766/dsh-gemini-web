@@ -278,11 +278,11 @@ func Models() []pluginapi.ModelInfo {
 			SupportedOutputModalities:  []string{"text"},
 		},
 		{
-			ID:                         "gemini-hydrogen",
+			ID:                         "gemini-helium",
 			Object:                     "model",
 			OwnedBy:                    pluginID,
 			Type:                       "gemini",
-			DisplayName:                "Gemini Hydrogen",
+			DisplayName:                "Gemini Helium",
 			Description:                "Faster answers, lighter reasoning on Gemini-Web.",
 			InputTokenLimit:            geminiweb.DefaultContextWindow,
 			OutputTokenLimit:           geminiweb.DefaultMaxTokens,
@@ -345,7 +345,7 @@ func splitModelLevel(model string) (string, string) {
 func isGeminiWebModel(model string) bool {
 	name, _ := splitModelLevel(model)
 	switch strings.ToLower(name) {
-	case "gemini-auto", "gemini-hydrogen", "gemini-neon":
+	case "gemini-auto", "gemini-helium", "gemini-neon":
 		return true
 	default:
 		return false

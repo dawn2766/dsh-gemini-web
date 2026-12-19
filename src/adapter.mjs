@@ -43,7 +43,7 @@ const PREFIX = 'gemini-'
 /** The models this adapter offers, keyed by suffix. */
 const MODELS = {
   auto: { name: 'Gemini Auto', description: 'Automatic model choice.' },
-  hydrogen: { name: 'Gemini Hydrogen', description: 'Faster answers, lighter reasoning.' },
+  helium: { name: 'Gemini Helium', description: 'Faster answers, lighter reasoning.' },
   neon: { name: 'Gemini Neon', description: 'Deeper reasoning on harder questions.' },
 }
 

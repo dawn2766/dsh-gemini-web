@@ -153,7 +153,7 @@ func TestModelRouteClaimsGeminiWebModels(t *testing.T) {
 		_ = json.Unmarshal(env.Result, &resp)
 		return resp
 	}
-	for _, m := range []string{"gemini-neon", "gemini-hydrogen(high)", "Gemini-Auto"} {
+	for _, m := range []string{"gemini-neon", "gemini-helium(high)", "Gemini-Auto"} {
 		if resp := route(m); !resp.Handled || resp.TargetKind != pluginapi.ModelRouteTargetSelf {
 			t.Errorf("%s should route to self, got %+v", m, resp)
 		}
@@ -171,15 +171,15 @@ func TestModelRouteClaimsGeminiWebModels(t *testing.T) {
 func TestDecodeChatRequestSplitsModelLevelSuffix(t *testing.T) {
 	req, err := decodeChatRequest(rpcExecutorRequest{
 		ExecutorRequest: pluginapi.ExecutorRequest{
-			Model:   "gemini-hydrogen(high)",
-			Payload: []byte(`{"model":"gemini-hydrogen(high)","messages":[{"role":"user","content":"hi"}]}`),
+			Model:   "gemini-helium(high)",
+			Payload: []byte(`{"model":"gemini-helium(high)","messages":[{"role":"user","content":"hi"}]}`),
 		},
 	})
 	if err != nil {
 		t.Fatalf("decodeChatRequest error: %v", err)
 	}
-	if req.Model != "gemini-hydrogen" || req.ReasoningEffort != "high" {
-		t.Fatalf("got model=%q effort=%q, want gemini-hydrogen / high", req.Model, req.ReasoningEffort)
+	if req.Model != "gemini-helium" || req.ReasoningEffort != "high" {
+		t.Fatalf("got model=%q effort=%q, want gemini-helium / high", req.Model, req.ReasoningEffort)
 	}
 }
 

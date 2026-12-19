@@ -233,7 +233,7 @@ await check('the three models are advertised for the selector', async () => {
   const { ctx, registered } = fakeContext({ credentials })
   apply(ctx)
   const models = await registered[0].adapter.listModels('gemini-web')
-  assert.deepEqual(models.map((model) => model.id), ['gemini-auto', 'gemini-hydrogen', 'gemini-neon'])
+  assert.deepEqual(models.map((model) => model.id), ['gemini-auto', 'gemini-helium', 'gemini-neon'])
   // A non-empty list is what puts the models in the GUI at all.
   assert.ok(models.every((model) => typeof model.name === 'string' && model.name.length > 0))
 })

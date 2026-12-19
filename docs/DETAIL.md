@@ -236,7 +236,7 @@ sentence.
 | id | Site mode (header slot 14) | Efforts |
 |---|---|---|
 | `gemini-auto` | `6` 自动 | none — the site ignores a level here |
-| `gemini-hydrogen` | `1` 日常帮助 | low/medium/high |
+| `gemini-helium` | `1` 日常帮助 | low/medium/high |
 | `gemini-neon` | `3` 更深入的分析 | low/medium/high |
 
 Thinking level is header slot 15, mirrored into `inner[80]`: low `1`, medium `4`,

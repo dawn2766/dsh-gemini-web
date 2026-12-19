@@ -25,7 +25,7 @@ const RPC_PATH = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamG
 const BATCHEXECUTE_PATH = '/_/BardChatUi/data/batchexecute'
 
 /** Model id → the `x-goog-ext-525001261-jspb` slot-14 mode code. */
-const MODES = { auto: 6, hydrogen: 1, neon: 3 }
+const MODES = { auto: 6, helium: 1, neon: 3 }
 
 /** Thinking level → `inner[80]` and header slot 15. */
 const LEVELS = { low: 1, medium: 4, high: 2, max: 2 }
@@ -1609,7 +1609,7 @@ export async function downloadMedia(session, item, signal, options = {}) {
 
 /**
  * The wire mode code for a model suffix.
- * @param {string} model - the model suffix (`auto`, `hydrogen`, `neon`).
+ * @param {string} model - the model suffix (`auto`, `helium`, `neon`).
  * @returns {number} the slot-14 code.
  */
 export function modeOf(model) {

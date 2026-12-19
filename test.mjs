@@ -784,7 +784,7 @@ await check('an unthreaded turn omits the ids', () => {
   // null rather than absent.
   assert.equal(inner[80], null)
   assert.equal(modeOf('auto'), 6)
-  assert.equal(modeOf('hydrogen'), 1)
+  assert.equal(modeOf('helium'), 1)
   assert.equal(modeOf('neon'), 3)
 })
 
@@ -5797,7 +5797,7 @@ await check('unthreaded replay resolves historical tool names, model switch rese
     { role: 'assistant', content: [{ type: 'text', text: 'read it' }] },
     { role: 'user', content: [{ type: 'text', text: 'now summarize' }] },
   ]
-  for await (const _ of adapter.generate({ model: 'gemini-hydrogen', messages: m2, sessionId: 's-orch' })) {}
+  for await (const _ of adapter.generate({ model: 'gemini-helium', messages: m2, sessionId: 's-orch' })) {}
   assert.equal(calls.length, 2)
   assert.equal(calls[1].conv, null, 'model switch starts a fresh unthreaded replay')
   assert.ok(calls[1].prompt.includes('<conversation_history>'), 'full replay wraps prior turns in conversation_history')
@@ -5815,7 +5815,7 @@ await check('unthreaded replay resolves historical tool names, model switch rese
     ...m2.slice(0, 2),
     { role: 'tool', toolCallId: 'c1', content: [] },
   ]
-  for await (const _ of adapter.generate({ model: 'gemini-hydrogen', messages: m3, sessionId: 's-empty' })) {}
+  for await (const _ of adapter.generate({ model: 'gemini-helium', messages: m3, sessionId: 's-empty' })) {}
   assert.ok(calls[2].prompt.includes('Tool result from read (c1):\n(empty)'))
 })
 

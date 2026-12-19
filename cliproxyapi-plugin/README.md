@@ -1,6 +1,6 @@
 # Gemini-Web Plugin for CLIProxyAPI
 
-纯 Go 编写的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 原生动态库插件（C ABI v1 / Schema v12），将 Gemini-Web 站点模型（`gemini-auto`、`gemini-hydrogen`、`gemini-neon`）直接接入 CLIProxyAPI，供 Claude Code、Codex、OpenCode、DSH 等各类 harness 调用。
+纯 Go 编写的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 原生动态库插件（C ABI v1 / Schema v12），将 Gemini-Web 站点模型（`gemini-auto`、`gemini-helium`、`gemini-neon`）直接接入 CLIProxyAPI，供 Claude Code、Codex、OpenCode、DSH 等各类 harness 调用。
 
 - **零运行时依赖**：单文件动态库（`.so` / `.dylib` / `.dll`），无需安装 Node.js，兼容原生部署与官方 Docker 镜像。
 - **与 DSH 插件完全隔离**：独立 Go 模块，不修改也不影响根目录的 `@dawn2766/dsh-gemini-web` 插件包。
@@ -83,7 +83,7 @@ docker run --rm -p 8317:8317 \
 | 模型 ID | 站点模式 | 思考等级（`reasoning_effort`） |
 |---|---|---|
 | `gemini-auto` | 自动（槽 14 = `6`） | 自动 |
-| `gemini-hydrogen` | 日常帮助（槽 14 = `1`） | `low` / `medium` / `high` |
+| `gemini-helium` | 日常帮助（槽 14 = `1`） | `low` / `medium` / `high` |
 | `gemini-neon` | 更深入的分析（槽 14 = `3`） | `low` / `medium` / `high` |
 
 三个模型均默认向 CLIProxyAPI 上报 **400K 上下文窗口**（`400000`）与 **128K 最大输出**（`128000`）。插件以 `chat-completions` 协议注册为 CLIProxyAPI `Executor`，由 CLIProxyAPI 负责跨协议转换为 OpenAI Responses、Anthropic Messages、Gemini 等客户端格式。
