@@ -455,14 +455,14 @@ function mayBeEnvelope(text) {
 }
 
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
-const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape backslashes/quotes/newlines in JSON strings) and the client will execute it and return the result; reply in prose only when no tool call is needed.'
+const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape backslashes/quotes/newlines in JSON strings) and the client will execute it and return the result; otherwise reply in prose.'
 
 /** Recency anchor appended after replayed or compacted history to keep long contexts on the latest step. */
 function replayAnchor(hasHistory, hasTools, sectionTag = 'current_turn') {
   if (!hasHistory || !sectionTag) return ''
   const scope = 'Earlier steps above are already executed. Continue from <' + sectionTag + '> to address the latest user request.'
   if (!hasTools) return scope
-  return scope + ' To run a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]}; reply in prose only when no tool call is needed.'
+  return scope + ' To run a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]}; otherwise reply in prose.'
 }
 
 function requiredParamsOf(tool) {
