@@ -455,7 +455,7 @@ function mayBeEnvelope(text) {
 }
 
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
-const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} — or brief user-facing prose followed by a trailing ```tool_calls fenced JSON block (nothing after closing ```) — (escape backslashes/quotes/newlines in JSON strings) and the client will execute it and return the result; otherwise reply in prose.'
+const THREADED_TOOLS_REMINDER = 'Client tool bridge is active: to run a declared tool locally, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} or brief user-facing prose followed by a trailing ```tool_calls fenced JSON block (escape backslashes/quotes/newlines in JSON strings). Stop immediately after the JSON or closing fence. The client runs the calls and supplies the result. Otherwise reply in prose.'
 
 /** Recency anchor appended after replayed or compacted history to keep long contexts on the latest step. */
 function replayAnchor(hasHistory, hasTools, sectionTag = 'current_turn') {
@@ -523,6 +523,8 @@ const MARKDOWN_LINK_NOTE = 'In Markdown file links, always use forward slashes (
 
 /** One-shot corrective prompt when the model emits an unparseable or truncated tool_calls envelope. */
 const MALFORMED_ENVELOPE_RETRY_PROMPT = 'Your previous tool_calls JSON was malformed or truncated and could not be parsed. Reply again with ONLY a valid, complete {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n; if a command has complex nested quotes, simplify it or write a script file first.'
+
+const TOOL_FOOTER_RETRY_PROMPT = 'The client did not run any calls from your last reply because you added text after the tool block. If you intended to run these tools, resend ONLY the original {"tool_calls":[...]} JSON object with the same arguments. End your reply at the closing brace. The client supplies the result. If you were showing an example, explain it in prose without resending the block.'
 
 /** One-shot corrective prompt when upstream Gemini-Web corrupts tool_calls arguments with `[invalid URL]` or `/search?q=` rewrites. */
 const INVALID_URL_RETRY_PROMPT = 'Upstream Gemini-Web corrupted a URL, domain, IP, filename, dotted identifier, or angle-bracketed token in your previous tool_calls arguments (replacing it with "[invalid URL]" or a "/search?q=..." link). Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Inside JSON string values, escape "." as \\u002e, ":" as \\u003a, "<" as \\u003c, and ">" as \\u003e (for example: Date\\u002enow, target\\u002eis_file, file\\u002emd, \\u003cpath\\u003apath\\u003e, http\\u003a//127\\u002e0\\u002e0\\u002e1\\u003a7897) so JSON.parse restores the exact original text.'
@@ -683,6 +685,7 @@ function toolsPreamble(tools) {
     '```tool_calls',
     '{"tool_calls":[{"name":"<tool name>","arguments":{...}}]}',
     '```',
+    'End your reply immediately after the JSON or closing fence. The client supplies the result. Omit end markers, simulated results and waiting messages.',
     'You may batch multiple independent calls in one tool_calls array. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n inside JSON string values.',
     'If no tool is needed, answer normally in prose.',
   ].join('\n')
@@ -1051,6 +1054,26 @@ function objectSlices(text) {
 
 const TOOL_CALLS_FENCE = '```tool_calls'
 
+// Gemini sometimes continues past the closing fence and simulates the client's
+// next turn. Match only complete, known notices when deciding to request a retry.
+const TOOL_END_NOTICE = 'end of tool calls.'
+const TOOL_WAIT_NOTICE = TOOL_END_NOTICE + ' result: the tool result will be returned in the next turn.'
+const TOOL_FOOTERS = [TOOL_END_NOTICE, TOOL_WAIT_NOTICE, TOOL_WAIT_NOTICE + " let's wait for it."]
+
+/** Require a strict envelope naming only declared tools. Never run the quoted block itself. */
+function hasDeclaredToolEnvelope(text, fence, tools) {
+  const start = text.indexOf('\n', fence.fenceStart) + 1
+  let parsed
+  try {
+    parsed = JSON.parse(text.slice(start, fence.closeStart))
+  } catch {
+    return false
+  }
+  const calls = parsed?.tool_calls
+  return Array.isArray(calls) && calls.length > 0
+    && calls.every((call) => isSingleCall(call) && tools.some((tool) => tool.name === call.name))
+}
+
 /** Trim trailing horizontal/vertical whitespace before `end`. */
 function trimTrailingWsBefore(text, end) {
   let i = end
@@ -1064,7 +1087,8 @@ function trimTrailingWsBefore(text, end) {
  *
  * Returns `{ safeEnd, trailing }` where `safeEnd` bounds streamable prose (holding
  * back trailing blank lines and any partial/complete ```tool_calls fence) and
- * `trailing` is `{ fenceStart, proseEnd }` when the text ends with one.
+ * `trailing` is `{ fenceStart, proseEnd }` when the text ends with one. A known
+ * simulated result adds `closeStart` so the block can be retried, never executed.
  */
 function scanToolFences(text) {
   let otherChar = ''
@@ -1079,6 +1103,16 @@ function scanToolFences(text) {
     const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
     const trimmed = line.trim()
     if (openToolStart >= 0) {
+      if (trimmed.startsWith('```') && text.length - pos <= 256) {
+        // The notice may share the closing line or start on the next one.
+        // Hold even a split prefix so the JSON never streams before we decide.
+        const tail = text.slice(pos + line.indexOf('```') + 3).trim().toLowerCase().replace(/\s+/g, ' ').replaceAll('’', "'")
+        if (tail && TOOL_FOOTERS.some((footer) => footer.startsWith(tail))) {
+          const proseEnd = trimTrailingWsBefore(text, openToolStart)
+          const trailing = TOOL_FOOTERS.includes(tail) ? { fenceStart: openToolStart, proseEnd, closeStart: pos } : undefined
+          return { safeEnd: proseEnd, trailing }
+        }
+      }
       if (/^`{3,}$/.test(trimmed)) {
         lastClosedTool = { fenceStart: openToolStart, proseEnd: trimTrailingWsBefore(text, openToolStart) }
         openToolStart = -1
@@ -2529,7 +2563,9 @@ export class GeminiWebAdapter {
     let emittedRawLen = 0
     let emittedRawPrefix = ''
     let streamedText = ''
-    const allowInvalidUrlToken = latestDirectUserText(options.messages).includes(INVALID_URL_TOKEN)
+    const userText = latestDirectUserText(options.messages)
+    const allowInvalidUrlToken = userText.includes(INVALID_URL_TOKEN)
+    const quotingToolFooter = /end\s+of\s+tool\s+calls\./i.test(userText)
     let proseInvalidUrlRetried = false
     let proseDecodeEscapes = false
     let proseOverlapPending = false
@@ -3130,7 +3166,8 @@ export class GeminiWebAdapter {
         }
         const trailingFence = hasTools && !hasMedia ? scanToolFences(turn.text).trailing : undefined
         const toolSlice = trailingFence ? turn.text.slice(trailingFence.fenceStart) : turn.text
-        const turnCalls = hasTools && !hasMedia
+        const hasFooter = trailingFence?.closeStart !== undefined
+        const turnCalls = hasTools && !hasMedia && !hasFooter
           ? toolCallsOf(toolSlice, offeredTools, { allowTail: trailingFence !== undefined || roundStreamedText.length <= 200, linkOpts: linkOptsFor() })
           : undefined
         const cannedKind = roundStreamedText.length === 0 && !hasMedia && turnCalls === undefined
@@ -3193,8 +3230,21 @@ export class GeminiWebAdapter {
             if (prose.length > 0) {
               committedText += prose
               roundStreamedText = ''
+              proseOverlapPending = true
             }
           }
+        }
+        if (hasFooter && !quotingToolFooter && hasDeclaredToolEnvelope(turn.text, trailingFence, offeredTools)) {
+          // Share the malformed-envelope budget. UNKNOWN also keeps an identical
+          // simulated result out of the host's automatic MALFORMED_RESPONSE retries.
+          if (malformedRetried || !turn.conv || !turn.resp) {
+            throw new GeminiWebError('Gemini-Web appended a simulated tool result. The tool request was not executed.', CODES.UNKNOWN)
+          }
+          malformedRetried = true
+          commitFenceProse()
+          this.options.log?.('retrying tool_calls followed by a simulated tool result once')
+          continueThreaded(turn, wrapTag('current_turn', TOOL_FOOTER_RETRY_PROMPT))
+          continue
         }
         if (
           canRetryTool

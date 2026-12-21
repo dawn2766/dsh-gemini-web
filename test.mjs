@@ -67,6 +67,7 @@ const framesOf = async (turns, options = {}) => {
   const queue = turns.map((pieces) => [...pieces])
   globalThis.fetch = async () => upstreamResponse(queue.shift() ?? [])
   const adapter = new GeminiWebAdapter({
+    site: options.site,
     sessions: options.sessions ?? {
       ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
       warm() {},
@@ -6765,6 +6766,95 @@ await check('quoted ```tool_calls inside another fence or followed by prose is n
   const c2 = await framesOf([[frameWith(withTail)]], { tools: [{ name: 'read' }] })
   assert.equal(c2.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call'), undefined)
   assert.equal(c2.find((c) => c.type === 'finish')?.reason?.kind, 'stop')
+})
+
+const toolWaitNote = "End of tool calls.\n\nResult:\nThe tool result will be returned in the next turn. Let's wait for it."
+const readEnvelope = (path) => JSON.stringify({ tool_calls: [{ name: 'read', arguments: { path } }] })
+const readFence = '```tool_calls\n' + readEnvelope('original.txt') + '\n```'
+
+await check('a simulated tool result triggers one correction and only the corrected call reaches DSH', async () => {
+  const logs = []
+  const chunks = await framesOf([
+    [frameWith(readFence + ' ' + toolWaitNote + '\n')],
+    [frameWith(readEnvelope('corrected.txt'))],
+  ], { tools: [{ name: 'read' }], log: (line) => logs.push(line) })
+  assert.deepEqual(chunks.filter((c) => c.type === 'block-end').map((c) => c.block.type), ['tool-call'])
+  const call = chunks.find((c) => c.type === 'tool-call-delta')
+  assert.equal(call.name, 'read')
+  assert.deepEqual(JSON.parse(call.argumentsDelta), { path: 'corrected.txt' })
+  assert.equal(chunks.some((c) => c.type === 'text-delta'), false)
+  assert.equal(chunks.find((c) => c.type === 'finish').reason.kind, 'tool-calls')
+  assert.equal(logs.filter((line) => line.includes('simulated tool result')).length, 1)
+  assert.ok(!logs.some((line) => line.includes('original.txt')))
+})
+
+await check('streaming a split footer on a separate line preserves progress once and hides the envelope', async () => {
+  const prose = 'I will check the requested files. '.repeat(8).trim()
+  const full = prose + '\r\n\r\n' + readFence.replaceAll('\n', '\r\n') + '\r\n'
+  const footer = toolWaitNote.replaceAll('\n', '\r\n').replace("Let's", 'Let’s')
+  const parts = [frameWith(prose), ...Array.from({ length: footer.length + 1 }, (_, i) => frameWith(full + footer.slice(0, i)))]
+  const corrected = prose + '\n```tool_calls\n' + readEnvelope('corrected.txt') + '\n```'
+  const chunks = await framesOf([parts, [frameWith(corrected)]], { tools: [{ name: 'read' }] })
+  assert.equal(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), prose)
+  const blocks = chunks.filter((c) => c.type === 'block-end').map((c) => c.block)
+  assert.deepEqual(blocks.map((block) => block.type), ['text', 'tool-call'])
+  assert.equal(blocks[0].text, prose)
+  assert.deepEqual(JSON.parse(blocks[1].arguments), { path: 'corrected.txt' })
+})
+
+await check('footer correction stays in the same thread and lets the model clarify an example in prose', async () => {
+  const requests = []
+  const explanation = 'This is an example of a tool request.'
+  const site = {
+    async streamTurn(_session, { inner }) {
+      requests.push(inner)
+      const text = requests.length === 1 ? readFence + ' ' + toolWaitNote : explanation
+      return { text, conv: 'c-test', resp: 'r-test', steps: [], media: [] }
+    },
+  }
+  const chunks = await framesOf([], { site, tools: [{ name: 'read' }] })
+  assert.equal(requests.length, 2)
+  assert.deepEqual(requests[1][2], ['c-test', 'r-test'])
+  assert.match(requests[1][0][0], /resend ONLY the original/)
+  assert.ok(!requests[1][0][0].includes('original.txt'))
+  assert.equal(chunks.find((c) => c.type === 'block-end').block.text, explanation)
+  assert.equal(chunks.find((c) => c.type === 'finish').reason.kind, 'stop')
+
+  const missingThread = { streamTurn: async () => ({ text: readFence + ' ' + toolWaitNote, steps: [], media: [] }) }
+  await assert.rejects(() => framesOf([], { site: missingThread, tools: [{ name: 'read' }] }),
+    (err) => err.code === CODES.UNKNOWN && !err.retryable)
+})
+
+await check('a repeated tool footer fails explicitly without sending calls or entering outer retries', async () => {
+  const bad = frameWith(readFence + ' End of tool calls.')
+  const logs = []
+  await assert.rejects(
+    () => framesOf([[bad], [bad], [frameWith(readEnvelope('unexpected.txt'))]], {
+      tools: [{ name: 'read' }], log: (line) => logs.push(line),
+    }),
+    (err) => err.code === CODES.UNKNOWN && !err.retryable && /simulated tool result/.test(err.message),
+  )
+  assert.equal(logs.filter((line) => line.includes('simulated tool result')).length, 1)
+})
+
+await check('examples, real explanations, undeclared tools and disabled tools never trigger footer correction', async () => {
+  const example = readFence + '\n' + toolWaitNote
+  for (const [text, tools, user = 'hi'] of [
+    ['````markdown\n' + example + '\n````', [{ name: 'read' }]],
+    [example + '\nHere is why this output is wrong.', [{ name: 'read' }]],
+    [readFence + ' End of tool calls.\nResult: file not found', [{ name: 'read' }]],
+    [readFence + '\nEnd of tool calls. The above is an example.', [{ name: 'read' }]],
+    [example.replace('```tool_calls', '```json'), [{ name: 'read' }]],
+    [example, [{ name: 'read' }], 'Explain the following output:\n' + example],
+    [example.replace('original.txt', 'bad\\escape'), [{ name: 'read' }]],
+    [example, [{ name: 'write' }]],
+    [example, []],
+  ]) {
+    const messages = [{ role: 'user', content: [{ type: 'text', text: user }] }]
+    const chunks = await framesOf([[frameWith(text)], [frameWith('unexpected retry')]], { tools, messages })
+    assert.equal(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), text)
+    assert.equal(chunks.find((c) => c.type === 'finish').reason.kind, 'stop')
+  }
 })
 
 await check('prose with malformed or missing-args ```tool_calls retries once without duplicating prose', async () => {

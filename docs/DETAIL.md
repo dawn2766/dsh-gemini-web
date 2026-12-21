@@ -213,6 +213,15 @@ sentence.
    executed as a call and swallowing the whole answer. Every tool result of a step
    is sent, not only the last one, and an envelope recognized after a text block
    has already opened still closes that block before the calls are emitted.
+
+   A top-level `tool_calls` fence can follow a progress note. If Gemini appends
+   `End of tool calls.` alone or with a known simulated waiting message, the
+   adapter holds back the fence and requests a clean reply in the same thread.
+   This requires valid JSON naming only offered tools and skips user-quoted
+   notices. The original block never executes. The correction shares the
+   malformed-envelope retry budget. A repeated notice or missing thread raises
+   a non-retryable `UNKNOWN` error to avoid an outer retry loop. Ordinary
+   explanations after a fence remain visible as prose.
 2. **Canned fallback vs. refusal.** Short whole-message-anchored site templates
    (`<= 120` chars) are split into transient **fallback** errors (error phrase +
    retry prompt, e.g. "Something went wrong… Please try again", "出了点问题。请稍后重试。")
