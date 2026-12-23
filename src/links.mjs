@@ -1,7 +1,7 @@
 /** Restore proxy-rewritten links in model text and JSON arguments. */
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { isDirectUserMessage, textOf } from './context.mjs'
+import { isCheckpoint, isDirectUserMessage, textOf } from './context.mjs'
 
 /**
  * Unwrap Gemini-Web's server-side Markdown auto-linkification of bare URLs
@@ -599,7 +599,7 @@ export function reconcileRewrittenTail(emitted, candidate) {
 /** Latest direct human user message text (ignoring system/assistant/tool history, reminders, and subagent notices). */
 export function latestDirectUserText(messages) {
   for (let i = (messages?.length ?? 0) - 1; i >= 0; i--) {
-    if (messages[i].source?.kind === 'compact-checkpoint') break
+    if (isCheckpoint(messages[i])) break
     if (!isDirectUserMessage(messages[i])) continue
     const text = textOf(messages[i]).trimStart()
     if (text.length > 0) return text

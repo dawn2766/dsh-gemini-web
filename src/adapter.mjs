@@ -28,8 +28,8 @@
 import { createHash } from 'node:crypto'
 import { attachmentsOf, mergeAttachments, resolveAttachMediaCall, uploadAttachments } from './attachments.mjs'
 import {
-  IMAGE_TOKENS, assistantDigestOf, assistantMessageDigest, freshOf, historyDigest, imagePricing,
-  isDirectUserMessage, isEphemeralTimestamp, renderMessages, systemPromptOf, textOf,
+  IMAGE_TOKENS, assistantDigestOf, assistantMessageDigest, historyDigest, imagePricing,
+  isDirectUserMessage, isEphemeralTimestamp, renderMessages, stepBoundary, systemPromptOf, textOf,
 } from './context.mjs'
 import { CODES, GeminiWebError, asFailure, raceSignal } from './failure.mjs'
 import { INVALID_URL_TOKEN, extractInvalidUrlSnippets, latestDirectUserText } from './links.mjs'
@@ -481,7 +481,7 @@ export class GeminiWebAdapter {
       : systemText, isAuxiliary)
     const headHash = createHash('sha256').update(options.model).update('\0').update(head).digest('hex').slice(0, 32)
     const key = this.threadKey(options.messages, options.sessionId)
-    const fresh = freshOf(options.messages)
+    const fresh = options.messages.slice(stepBoundary(options.messages) + 1)
     const presentResults = fresh.filter(m => !isEphemeralTimestamp(m) && m.role !== 'developer' && m.role !== 'system')
     if (
       !isAuxiliary && presentResults.length > 0
@@ -1152,7 +1152,9 @@ export class GeminiWebAdapter {
       this.pendingMediaNotes.set(presentCall.id, presentNote)
       while (this.pendingMediaNotes.size > 32) this.pendingMediaNotes.delete(this.pendingMediaNotes.keys().next().value)
     }
-    if (queued && this.pendingAttachments.get(key) === queued) this.pendingAttachments.delete(key)
+    // DSH may resubmit this step after lowering the output cap. Keep only the
+    // deferred calls for the matching results, never the uploaded file bytes.
+    if (queued && reason.kind !== 'max-tokens' && this.pendingAttachments.get(key) === queued) this.pendingAttachments.delete(key)
     if (nextBatch) {
       this.pendingAttachments.set(key, nextBatch)
       while (this.pendingAttachments.size > 32) this.pendingAttachments.delete(this.pendingAttachments.keys().next().value)
@@ -1229,12 +1231,12 @@ export class GeminiWebAdapter {
     }
     if (Array.isArray(messages)) {
       if (thread.inputDigest !== undefined) {
-        const lastAssistantIdx = messages.findLastIndex((message) => message.role === 'assistant')
-        if (lastAssistantIdx < 0) {
+        const lastAssistantIdx = stepBoundary(messages)
+        const lastAssistant = messages[lastAssistantIdx]
+        if (lastAssistant?.role !== 'assistant') {
           this.threads.delete(key)
           return undefined
         }
-        const lastAssistant = messages[lastAssistantIdx]
         if ((provider && lastAssistant.source?.provider && lastAssistant.source.provider !== provider)
           || (model && lastAssistant.source?.model && lastAssistant.source.model !== model)) {
           this.threads.delete(key)

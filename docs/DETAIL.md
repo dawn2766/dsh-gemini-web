@@ -2,7 +2,7 @@
 
 `@dawn2766/dsh-gemini-web` registers `gemini-web` in DeepSeek Harness (DSH). The host process talks directly to the configured website. It opens no additional listener and uses no external runtime dependencies. The site receives login data, prompts, selected conversation history and uploads. It can also direct file transfers to other origins. Use a site you trust.
 
-This document describes the JavaScript provider in 2.9.0. See the [installation guide](../README.md) and [audit with offline measurements](AUDIT-2.9.0.md).
+This document describes the 2.9.1 JavaScript provider for DSH `^0.4.0-alpha.1`. DSH 0.3 is no longer supported. The provider ID, account key and model settings are unchanged. See the [quick start](INTRO.en.md) and [installation guide](../README.md).
 
 ## From installation to the first turn
 
@@ -67,7 +67,7 @@ The fallback pool probes up to five candidates after a remembered car. If only c
 
 ### When continuation is valid
 
-The active cursor is keyed by `sessionId` or, for older callers, a digest of the first direct user text and first attachment ID. A key match alone is insufficient. The adapter checks the model and effective head, current epoch and car, age, turn count, preceding history and the last assistant’s text and tool calls. It checks the last assistant’s provider and model when the source specifies them. Tool result IDs, error status, attachment identities and relative order of text and calls contribute to continuity. Ephemeral time samples and DSH tool-registry developer messages do not force a new cursor.
+The active cursor is keyed by `sessionId` or, for calls without a session ID, a digest of the first direct user text and first attachment ID. A key match alone is insufficient. The adapter checks the model and effective head, current epoch and car, age, turn count, preceding history and the last assistant’s text and tool calls. It checks the last assistant’s provider and model when the source specifies them. Tool result IDs, error status, attachment identities and relative order of text and calls contribute to continuity. Ephemeral time samples and DSH tool-registry developer messages do not force a new cursor.
 
 A match sends all inputs since the last assistant, including interleaved tool results and user steering. A miss sends a new conversation with the effective head, available history, current step and, where applicable, a reminder to continue from the latest task. An oversized incremental result also takes this route. Cursors expire after 20 hours of inactivity or 200 upstream turns. At most 200 are retained in memory. Auxiliary calls such as title generation and checkpoint compaction use independent conversations.
 
@@ -87,15 +87,19 @@ An oversized ordinary replay first tries removing only the necessary middle of o
 
 The planner prefers whole recent entries, then paragraphs or lines, then dense packing at Unicode code point boundaries. If a long tool result must be split, its surviving tail carries the result or error label and call ID when available. A short task that would otherwise appear only in a summary can be pinned verbatim. A very large user request can itself be partially summarized. The site receives each excerpt with the previous bounded summary on an independent conversation, with no files or tools. The final request carries the effective head, summary, retained text and selected uploads. Completed summaries can be reused within the same step only when the chunk count and completed excerpts still match. No summary cache is shared across users or turns.
 
-**DSH checkpoint compaction** requests `purpose: 'compaction'` and appends its own final user directive. This provider preserves that directive, omits tools, and keeps the main conversation cursor untouched. A media result or an accepted background job cannot supply a checkpoint. A rolling summary will not wait for a media job. Empty or recognized canned summaries cannot be accepted as a successful replacement. An over-budget checkpoint finishes with `max-tokens`, which DSH 0.3.0-rc.4 rejects. DSH owns the decision to replace prior messages. If a plan cannot fit, the adapter raises `CONTEXT_WINDOW_EXCEEDED`.
+**DSH checkpoint compaction** requests `purpose: 'compaction'` and appends its own final user directive. This provider preserves that directive, omits tools, and keeps the main conversation cursor untouched. A media result or an accepted background job cannot supply a checkpoint. A rolling summary will not wait for a media job. Empty or recognized canned summaries cannot be accepted as a successful replacement. DSH rejects a summary that finishes with `max-tokens`. If a plan cannot fit, the adapter raises `CONTEXT_WINDOW_EXCEEDED`.
+
+DSH 0.4 can replace the entire answered history with a user-role message whose `source.kind` is `compact-checkpoint`. The adapter uses that marker, not the visible tags, to separate prior work from a new request or tool result. It keeps the summary and quoted `<recent-messages>` together in their original order. Quoted file references do not trigger uploads. With no newer request or tool result, the checkpoint stays in the current turn so work can resume.
 
 ### Budget accounting
 
-The default combined window is 400,000 tokens with 128,000 reserved for completion. The output reservation must be smaller than the window. Older incomplete settings can fall back to the default ratio. The client warns if the default DSH compaction policy leaves too little room, while allowing a customized host to choose its own policy.
+The default combined window `W` is 400,000 tokens with `O` = 128,000 reserved for completion. The output reservation must be smaller than the window. DSH 0.4 defaults to `retainTail: false`: recent messages are quoted in the checkpoint, not reserved as a separate tail. The pressure threshold is `floor(min(0.8 × W, W − O − 65,536))`, or 206,464 tokens here. The settings page warns when `W − O ≤ 65,536` but allows a custom host policy.
 
 Text costs roughly one token per four UTF-8 bytes. Image pricing is synchronous and estimates 256 visual tokens for each inline occurrence. Offloaded images contribute placeholder text. The input estimate uses the final prompt and selected images. The cache-read estimate follows only the surviving site conversation, including prior private exchanges. The adapter omits `totalTokens` because DSH treats that field as authoritative. Independent summaries, uploads, video, PDF and hidden upstream work make these estimates unsuitable for billing.
 
 The local output guard caps the raw candidate at `4 × maxTokens` bytes less previously committed progress. Only a viable prefix of a stop string or a split surrogate pair waits across frames. A local cut releases the reader, preserves received cookie changes, suppresses incomplete tool calls and discards the shortened response’s cursor. Reasoning titles, local file receipts, retries and hidden protocol traffic are separate from the visible answer budget.
+
+For long inputs DSH may lower `maxTokens` for one call. The adapter reports `max-tokens` without adding a cap or retrying. The host annotates a cut at a lowered cap and can retry once after attempting compaction. Until the step succeeds, a matching external tool result can recover its deferred upload from the original call and working directory. An unrelated step discards it. No file bytes are cached for a retry.
 
 ## From site output to DSH events
 
@@ -153,4 +157,4 @@ Polling checks recent turns against the requested IDs. A timeout may return the 
 
 ## Verification
 
-Run `npm test` for the offline suite, `npm run test:package` for a clean temporary consumer, and `npm run bench` for local timing probes. The package smoke test checks the complete file set, DSH registration, the three models, request identification, two turns and disposal. The JS workflow covers Linux and Windows. The [audit](AUDIT-2.9.0.md) separates these repeatable tests from local DSH integration checks and calls out what still depends on the chosen site.
+Run `npm test` for the offline suite, `npm run test:package` for a clean temporary consumer, and `npm run bench` for local timing probes. The package smoke test checks the complete file set, DSH version requirement and registration, the three models, request identification, two turns and disposal. The JS workflow covers Linux and Windows. The [2.9.0 audit](AUDIT-2.9.0.md) records historical measurements, not validation of this release.

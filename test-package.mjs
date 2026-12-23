@@ -37,6 +37,7 @@ function installAndRun(cwd) {
   const manifest = JSON.parse(readFileSync(join(cwd, 'node_modules', pkg, 'package.json'), 'utf8'))
   assert.equal(manifest.name, pkg)
   assert.equal(manifest.version, pack.version)
+  assert.equal(manifest.engines.dsh, '^0.4.0-alpha.1')
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
 
   // A bare import in the checkout would resolve to the package's own source.

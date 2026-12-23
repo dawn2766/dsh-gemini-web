@@ -48,9 +48,13 @@ export function systemPromptOf({ system, messages }) {
   return [system, ...legacy, ...effective.map(section => section.text)].filter(Boolean).join('\n\n')
 }
 
-/** A step contains every input after the last assistant, including parallel results and steering. */
-export function freshOf(messages) {
-  return messages.slice(messages.findLastIndex(message => message.role === 'assistant') + 1)
+export function isCheckpoint(message) {
+  return message.source?.kind === 'compact-checkpoint'
+}
+
+/** DSH 0.4 can replace every assistant turn with a single user-role checkpoint. */
+export function stepBoundary(messages) {
+  return messages.findLastIndex(message => message.role === 'assistant' || isCheckpoint(message))
 }
 
 function hasAttachment(message) {
@@ -98,7 +102,7 @@ export function historyDigest(messages, end = messages.length) {
   for (let i = 0; i < end; i++) {
     const message = messages[i]
     if (!inHistory(message)) continue
-    hash.update(message.role).update('\0')
+    hash.update(isCheckpoint(message) ? 'compact-checkpoint' : message.role).update('\0')
     if (message.role === 'tool') hash.update(`${message.toolCallId ?? ''}\0${message.isError === true ? 1 : 0}\0`)
     hashContent(hash, message).update('\x01')
   }
@@ -163,7 +167,7 @@ function formatInput(message, toolNames, options, omitted, labelUser) {
     return `Tool ${message.isError === true ? 'error' : 'result'}${target}:\n${body}`
   }
   const body = [text, marker].filter(Boolean).join(' ')
-  return labelUser && body ? 'User: ' + body : body
+  return labelUser && body && !isCheckpoint(message) ? 'User: ' + body : body
 }
 
 /** Keep assistant text and calls in original block order. Names are scoped to preceding calls. */
@@ -186,7 +190,12 @@ function appendAssistant(message, history, names) {
 
 /** Render the current step in order. A replay also needs a transcript of earlier steps. */
 export function renderMessages(messages, threaded, options = {}) {
-  const last = messages.findLastIndex(message => message.role === 'assistant')
+  let last = stepBoundary(messages)
+  // A checkpoint can itself ask us to resume if there is no newer request or tool result.
+  if (!threaded && last >= 0 && isCheckpoint(messages[last])
+    && !messages.slice(last + 1).some(m => m.role === 'tool' || isDirectUserMessage(m))) {
+    last--
+  }
   const clock = messages.findLastIndex(message => message.source?.kind === 'time-context')
   const runtime = messages.findLastIndex(message => message.source?.kind === 'runtime-context' && message.source.form === 'snapshot')
   const historyEntries = [], currentEntries = []
@@ -255,17 +264,15 @@ function lastToolAttachments(messages, start, end, options) {
 
 /** Messages whose binary attachments will be uploaded for this turn. */
 export function selectAttachmentMessages(messages, threaded, options = {}) {
-  const step = freshOf(messages)
-  const boundary = step.findLastIndex(m => m.source?.kind === 'compact-checkpoint')
-  const fresh = boundary < 0 ? step : step.slice(boundary + 1)
+  const freshStart = stepBoundary(messages) + 1
+  const fresh = messages.slice(freshStart)
   if (threaded) return fresh
-  const freshStart = messages.length - fresh.length
   // A checkpoint may hide the user request while leaving later tool steps
   // visible. Never look back through it for an attachment from a prior task.
-  const checkpoint = messages.findLastIndex(m => m.source?.kind === 'compact-checkpoint')
+  const checkpoint = messages.findLastIndex(isCheckpoint)
   const lastUser = Math.max(checkpoint, messages.findLastIndex(isDirectUserMessage))
   if (lastUser < 0) return fresh
-  const users = messages.slice(lastUser, freshStart).filter(m => m.role === 'user')
+  const users = messages.slice(lastUser, freshStart).filter(m => m.role === 'user' && !isCheckpoint(m))
   const current = users.concat(fresh)
   // Without a new upload, both the reference supplied by the user and the
   // latest comparison shots can still be relevant in an unfinished step.

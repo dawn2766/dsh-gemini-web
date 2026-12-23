@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "Gemini-Web",
-    "description": "把 Gemini 网页版站点的 Gemini 模型作为原生模型提供方使用，没有网关，也不占用本地端口。",
-    "detail": "docs/INTRO.zh.md"
+    "description": "在「插件 → Gemini-Web」填写可信站点和账号，点击「保存并连接」，即可在聊天中选择 Gemini-Web 模型。站点会收到登录信息、提示词、所选历史和附件。摘要和重试可能增加请求。停用插件会移除模型，不会清除本机账号。"
   }
 }

@@ -723,19 +723,29 @@ await check('window limits render defaults, validate, and save via saveLimits', 
   assert.ok(!texts(await mounted.settle()).join(' ').includes('窗口设置已保存'))
 })
 
-await check('equal windows are invalid and compaction headroom is advisory for custom host policies', async () => {
-  const mounted = mount(body => ({ body: body.op === 'saveLimits' ? { ...configured, ...body } : configured }))
-  let tree = await mounted.mount()
-  const submit = () => elements(tree).filter(e => e.type === 'form')[1].props.onSubmit({ preventDefault() {} })
-  inputOf(tree, 'gmw-context-window').props.onChange({ target: { value: '100000' } })
-  for (const value of ['100000', '21980', '21981']) {
-    inputOf(tree, 'gmw-max-tokens').props.onChange({ target: { value } })
-    tree = await mounted.settle()
-    assert.equal(texts(tree).join(' ').includes('按 DSH 默认压缩策略'), value === '21981')
-    if (value === '21980') continue
+await check('DSH 0.4 default headroom is advisory only for valid window settings, in both locales', async () => {
+  for (const language of ['zh', 'en']) {
+    const mounted = mount(body => ({ body: body.op === 'saveLimits' ? { ...configured, ...body } : configured }), undefined, language)
+    let tree = await mounted.mount()
+    const submit = () => elements(tree).filter(e => e.type === 'form')[1].props.onSubmit({ preventDefault() {} })
+    const saves = () => mounted.calls.filter(c => c.op === 'saveLimits')
+    inputOf(tree, 'gmw-context-window').props.onChange({ target: { value: '100000' } })
+    for (const [value, warn] of [['', false], ['0', false], ['100000', false], ['21981', false],
+      ['34463', false], ['34465', true], ['34464', true]]) {
+      inputOf(tree, 'gmw-max-tokens').props.onChange({ target: { value } })
+      tree = await mounted.settle()
+      const hints = elements(tree).filter(e => e.props.role === 'status' && texts(e).join(' ').includes('65,536'))
+      assert.equal(hints.length, Number(warn), `${language}: ${value}`)
+      if (warn) assert.match(texts(hints[0]).join(' '), language === 'zh' ? /可以保存.*大于 65,536/ : /can save.*more than 65,536/)
+      if (value === '100000') {
+        submit()
+        tree = await mounted.settle()
+        assert.equal(saves().length, 0)
+      }
+    }
     submit()
-    tree = await mounted.settle()
-    assert.equal(mounted.calls.filter(c => c.op === 'saveLimits').length, value === '100000' ? 0 : 1)
+    await mounted.settle()
+    assert.deepEqual(saves(), [{ op: 'saveLimits', contextWindow: 100_000, maxTokens: 34_464 }])
   }
 })
 
@@ -903,8 +913,10 @@ await check('the locale bundle files parse and agree with the dictionaries', asy
   const enFile = JSON.parse(readFileSync(new URL('./locale/en.json', import.meta.url), 'utf8'))
   assert.equal(zhFile.meta.title, 'Gemini-Web')
   assert.equal(enFile.meta.title, 'Gemini-Web')
-  assert.ok(zhFile.meta.description.length > 0)
-  assert.ok(enFile.meta.description.length > 0)
-  assert.ok(readFileSync(new URL(`./${zhFile.meta.detail}`, import.meta.url), 'utf8').trim().length > 0)
-  assert.ok(readFileSync(new URL(`./${enFile.meta.detail}`, import.meta.url), 'utf8').trim().length > 0)
+  assert.match(zhFile.meta.description, /保存并连接/)
+  assert.match(enFile.meta.description, /Save and connect/)
+  for (const { meta } of [zhFile, enFile]) {
+    const detail = meta.detail ?? 'README.md'
+    assert.ok(readFileSync(new URL(`./${detail}`, import.meta.url), 'utf8').trim().length > 0)
+  }
 })

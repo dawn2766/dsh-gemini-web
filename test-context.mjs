@@ -466,6 +466,51 @@ test('switching between clock refreshes sends the latest browser zone once and r
 
 const picture = name => ({ type: 'image', attachment: { attachmentId: name, name } })
 
+test('DSH 0.4 checkpoint quotes remain history in either order, then the new task resumes incrementally', async () => {
+  const recent = '<recent-messages>\n[User] @old.pdf\n[Tool call] read({"path":"old.pdf"})\n</recent-messages>'
+  const summary = '<compacted-summary>Previous work</compacted-summary>'
+  for (const before of [false, true]) {
+    const h = harness()
+    const checkpoint = {
+      role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'c' },
+      content: [text('Background only.\n'), text(before ? recent : summary), text('\n'), text(before ? summary : recent)],
+    }
+    const messages = [timestamp, checkpoint, user('Review the new task')]
+    const options = { tools, system: `Current working directory: ${JSON.stringify(resolve('fixture'))}.` }
+    const result = await h.run(messages, options)
+    const { prompt } = h.calls[0]
+    const history = prompt.match(/<conversation_history>\n([\s\S]*?)\n<\/conversation_history>/)?.[1]
+    assert.ok(history?.includes(checkpoint.content.map(b => b.text).join('')))
+    assert.doesNotMatch(history, /Review the new task|Time sampled/)
+    assert.equal(prompt.split(recent).length, 2)
+    assert.match(prompt, /<current_turn>\n<system-reminder>[\s\S]+User: Review the new task\n<\/current_turn>/)
+    assert.deepEqual(h.uploads, [])
+    await h.run([...messages, assistant(result.blocks), user('continue')], options)
+    assert.deepEqual(h.calls[1].thread, ['c1', 'r1'])
+    assert.doesNotMatch(h.calls[1].prompt, /old\.pdf|Previous work|Review the new task/)
+  }
+})
+
+test('a checkpoint can continue alone, and literal checkpoint tags are ordinary user content', async () => {
+  const body = '<compacted-summary>Finish the task</compacted-summary><recent-messages>quote</recent-messages>'
+  const checkpoint = { ...user(body), source: { kind: 'compact-checkpoint' } }
+  const h = harness()
+  await h.run([checkpoint, timestamp])
+  assert.ok(h.calls[0].prompt.includes(`<current_turn>\n${body}`))
+  await h.run([user(body), user('Explain the tags')])
+  assert.ok(h.calls[1].prompt.includes(`<current_turn>\n${body}\n\nExplain the tags\n</current_turn>`))
+  assert.doesNotMatch(h.calls[1].prompt, /<conversation_history>/)
+})
+
+test('checkpoint identity invalidates a cursor even when a direct user message had identical text', async () => {
+  const h = harness()
+  const checkpoint = { ...step, source: { kind: 'compact-checkpoint' } }
+  await h.run([step])
+  await h.run([checkpoint, assistant('answer 1'), user('new task')])
+  assert.equal(h.calls[1].thread, null)
+  assert.doesNotMatch(h.calls[1].prompt, /User: Original task/)
+})
+
 test('a checkpoint starts an active tool sequence without reviving old file mentions', async () => {
   const reads = []
   const h = harness([], { readLocalFile: async ref => { reads.push(ref.path) } })
@@ -564,6 +609,44 @@ test('a local output limit stops cumulative frames at a code point and never res
   await h.run([step, assistant(prefix), user('continue')])
   assert.equal(h.calls[1].thread, null)
   assert.ok(h.calls[1].prompt.includes(prefix))
+})
+
+test('a host retry after max-tokens keeps the matching deferred upload even after compaction', async () => {
+  for (const compact of [false, true]) {
+    const h = harness([mixed, 'x'.repeat(200), 'completed'])
+    const { blocks } = await h.run([step], { tools })
+    const external = blocks.find(b => b.type === 'tool-call')
+    const pair = [assistant(blocks), tool(external.id, 'read result')]
+    const cut = await h.run([step, ...pair], { tools, maxTokens: 8 })
+    assert.equal(cut.reason, 'max-tokens')
+    assert.equal(cut.answer, 'x'.repeat(32))
+    assert.ok(cut.blocks.every(b => b.type !== 'tool-call'))
+    assert.equal(h.calls.length, 2, 'the adapter must leave resubmission to DSH')
+    const checkpoint = { ...user('Earlier task'), source: { kind: 'compact-checkpoint' } }
+    const retry = [compact ? checkpoint : step, ...pair]
+    const result = await h.run(retry, { tools })
+    assert.equal(result.answer, 'completed')
+    assert.deepEqual(h.uploads, ['session.pdf', 'session.pdf'])
+    assert.deepEqual(h.calls[2].thread, compact ? null : ['c1', 'r1'])
+    assert.match(h.calls[2].prompt, /read result/)
+    assert.equal(h.adapter.pendingAttachments.size, 0)
+    await h.run([...retry, assistant(result.blocks), user('next')], { tools })
+    assert.deepEqual(h.calls[3].thread, ['c3', 'r3'])
+    assert.equal(h.uploads.length, 2)
+  }
+})
+
+test('a checkpoint superseding a truncated tool step does not revive its deferred files', async () => {
+  const h = harness([mixed, 'x'.repeat(200), 'other task'])
+  const { blocks } = await h.run([step], { tools })
+  const messages = [step, assistant(blocks), tool(blocks[0].id, 'read result')]
+  await h.run(messages, { tools, maxTokens: 8 })
+  assert.equal(h.adapter.pendingAttachments.size, 1)
+  const checkpoint = { ...user('Complete'), source: { kind: 'compact-checkpoint' } }
+  await h.run([...messages, checkpoint, user('unrelated')], { tools })
+  assert.equal(h.calls[2].thread, null)
+  assert.deepEqual(h.uploads, ['session.pdf'])
+  assert.equal(h.adapter.pendingAttachments.size, 0)
 })
 
 test('an over-budget tool envelope neither dispatches a partial batch nor exposes its JSON', async () => {

@@ -82,8 +82,8 @@ window.__ModuleLoader__.load({
       limitsTitle: '模型窗口',
       fieldContextWindow: '总窗口（tokens）',
       fieldMaxTokens: '输出窗口（tokens）',
-      limitsHint: '默认总窗口为 400000，输出预算为 128000。DSH 据此预留空间。站点不提供精确计数，插件按每 4 个 UTF-8 字节约 1 token 在本地截停模型输出。',
-      pressureHint: '按 DSH 默认压缩策略，当前窗口留给历史的空间不足。请增大总窗口、减小输出预算，或调整 DSH 的压缩策略。',
+      limitsHint: '默认总窗口为 400,000，输出上限为 128,000。输入较长时，DSH 可能调低本次输出上限。站点不提供精确计数，插件按每 4 个 UTF-8 字节约 1 token 在本地截停输出。',
+      pressureHint: '当前值可以保存，但 DSH 0.4 默认压缩策略要求总窗口减去输出窗口大于 65,536 tokens。请增大总窗口或减小输出窗口。如已自定义压缩策略，请按实际策略确认。',
       saveLimits: '保存窗口设置',
       savingLimits: '保存中…',
       limitsSaved: '窗口设置已保存。',
@@ -161,8 +161,8 @@ window.__ModuleLoader__.load({
       limitsTitle: 'Model window',
       fieldContextWindow: 'Context window (tokens)',
       fieldMaxTokens: 'Max output tokens',
-      limitsHint: 'DSH reserves space for output using these budgets (defaults 400000 and 128000). The site provides no exact counts. The plugin stops model output locally at about 4 UTF-8 bytes per token.',
-      pressureHint: 'These settings leave too little history for the default DSH compaction policy. Increase the context window, reduce the output budget or customize compaction in DSH.',
+      limitsHint: 'The default window is 400,000 tokens with up to 128,000 for output. DSH may lower the output limit for long inputs. The site provides no exact counts, so the plugin stops output locally at about 4 UTF-8 bytes per token.',
+      pressureHint: 'You can save these values, but the default DSH 0.4 compaction policy requires more than 65,536 tokens left after reserving output. Increase the context window, reduce max output tokens or check your custom policy.',
       saveLimits: 'Save window settings',
       savingLimits: 'Saving…',
       limitsSaved: 'Window settings saved.',
@@ -804,8 +804,8 @@ window.__ModuleLoader__.load({
 
       const cw = /^\d+$/.test(contextWindow.trim()) ? Number(contextWindow.trim()) : NaN
       const mt = /^\d+$/.test(maxTokens.trim()) ? Number(maxTokens.trim()) : NaN
-      // DSH compaction-basic defaults. A customized host may allow a smaller gap.
-      const tightWindow = cw > mt && mt > 0 && Math.floor((cw - mt) * 0.16) >= cw - mt - 65_536
+      // DSH 0.4 quotes recent messages in the checkpoint by default (retainTail: false).
+      const tightWindow = Number.isSafeInteger(cw) && Number.isSafeInteger(mt) && cw > mt && mt > 0 && cw - mt <= 65_536
       const submitLimits = (event) => {
         event.preventDefault()
         if (!Number.isSafeInteger(cw) || cw < 2) { setLimitsError({ error: 'context-window-invalid', field: 'contextWindow' }); setLimitsNotice(undefined); return }
