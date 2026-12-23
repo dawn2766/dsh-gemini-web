@@ -1,6 +1,6 @@
 {
   "name": "@dawn2766/dsh-gemini-web",
-  "version": "2.8.1",
+  "version": "2.9.0",
   "description": "Gemini-Web as a native DeepSeek Harness provider: a Gemini-Web site's models over their own HTTP protocol, with no gateway and no local port.",
   "type": "module",
   "license": "MIT",
@@ -29,7 +29,9 @@
     "dsh": ">=0.3.0-rc.1"
   },
   "scripts": {
-    "test": "node test.mjs && node test-host.mjs && node test-client.mjs"
+    "test": "node --unhandled-rejections=strict --test test-client.mjs test-context.mjs test-host.mjs test-media-regression.mjs test-replay.mjs test-session-regression.mjs test-site-regression.mjs test-tool-regression.mjs test.mjs",
+    "test:package": "node --unhandled-rejections=strict test-package.mjs",
+    "bench": "node bench.mjs && node test-tool-regression.mjs --bench && node bench-recovery.mjs"
   },
   "dsh": {
     "bundle": {

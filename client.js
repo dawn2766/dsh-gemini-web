@@ -40,7 +40,8 @@ window.__ModuleLoader__.load({
       fieldUser: '用户名',
       fieldPassword: '密码',
       fieldPasswordHint: '只保存在本机凭据库，保存后不再显示。',
-      fieldPasswordKeep: '留空则保留当前密码',
+      fieldPasswordKeep: '留空则保留当前密码。',
+      fieldPasswordNewSite: '站点已更改，请重新输入密码。',
       save: '保存并连接',
       saving: '连接中…',
       test: '测试连接',
@@ -81,17 +82,18 @@ window.__ModuleLoader__.load({
       limitsTitle: '模型窗口',
       fieldContextWindow: '总窗口（tokens）',
       fieldMaxTokens: '输出窗口（tokens）',
-      limitsHint: '总窗口与输出上限用于控制上下文压缩与单次输出预算，默认 400000 / 128000。',
+      limitsHint: '默认总窗口为 400000，输出预算为 128000。DSH 据此预留空间。站点不提供精确计数，插件按每 4 个 UTF-8 字节约 1 token 在本地截停模型输出。',
+      pressureHint: '按 DSH 默认压缩策略，当前窗口留给历史的空间不足。请增大总窗口、减小输出预算，或调整 DSH 的压缩策略。',
       saveLimits: '保存窗口设置',
       savingLimits: '保存中…',
       limitsSaved: '窗口设置已保存。',
       errBaseRequired: '请填写网站地址',
-      errBaseInvalid: '网站地址不正确，需要以 http:// 或 https:// 开头',
+      errBaseInvalid: '网站地址不正确。请填写 http:// 或 https:// 根地址，去掉登录信息、查询参数和片段。',
       errUserRequired: '请填写用户名',
       errPasswordRequired: '请填写密码',
-      errContextWindowInvalid: '总窗口必须是正整数',
+      errContextWindowInvalid: '总窗口必须是大于 1 的整数',
       errMaxTokensInvalid: '输出窗口必须是正整数',
-      errMaxTokensExceedsWindow: '输出窗口不能大于总窗口',
+      errMaxTokensExceedsWindow: '输出窗口必须小于总窗口，以便为输入留出空间',
       errLoginFailed: '连接失败：{reason}',
       errLoginFailedBare: '连接失败',
       errCarsFailed: '获取车道失败：{reason}',
@@ -117,7 +119,8 @@ window.__ModuleLoader__.load({
       fieldUser: 'User name',
       fieldPassword: 'Password',
       fieldPasswordHint: 'Stored in this machine\'s credential store; never shown again after saving.',
-      fieldPasswordKeep: 'Leave blank to keep the current password',
+      fieldPasswordKeep: 'Leave blank to keep the current password.',
+      fieldPasswordNewSite: 'Enter the password again for the new site.',
       save: 'Save and connect',
       saving: 'Connecting…',
       test: 'Test connection',
@@ -158,17 +161,18 @@ window.__ModuleLoader__.load({
       limitsTitle: 'Model window',
       fieldContextWindow: 'Context window (tokens)',
       fieldMaxTokens: 'Max output tokens',
-      limitsHint: 'Context window and output limit control compaction and per-turn output budget (defaults: 400000 / 128000).',
+      limitsHint: 'DSH reserves space for output using these budgets (defaults 400000 and 128000). The site provides no exact counts. The plugin stops model output locally at about 4 UTF-8 bytes per token.',
+      pressureHint: 'These settings leave too little history for the default DSH compaction policy. Increase the context window, reduce the output budget or customize compaction in DSH.',
       saveLimits: 'Save window settings',
       savingLimits: 'Saving…',
       limitsSaved: 'Window settings saved.',
       errBaseRequired: 'Enter the site address',
-      errBaseInvalid: 'The site address must start with http:// or https://',
+      errBaseInvalid: 'Enter an HTTP or HTTPS site address without login details, a query, or a fragment.',
       errUserRequired: 'Enter the user name',
       errPasswordRequired: 'Enter the password',
-      errContextWindowInvalid: 'Context window must be a positive integer',
+      errContextWindowInvalid: 'Context window must be an integer greater than one',
       errMaxTokensInvalid: 'Max output tokens must be a positive integer',
-      errMaxTokensExceedsWindow: 'Max output tokens cannot exceed context window',
+      errMaxTokensExceedsWindow: 'Keep the output budget below the context window to leave room for input',
       errLoginFailed: 'Could not connect: {reason}',
       errLoginFailedBare: 'Could not connect',
       errCarsFailed: 'Could not load cars: {reason}',
@@ -398,41 +402,42 @@ window.__ModuleLoader__.load({
      * A non-2xx answer carries the Host's own verdict in its body, and that
      * outranks anything inferred from the status, so the body is read first.
      * @param {Record<string, unknown>} body - operation and its input.
-     * @param {AbortSignal} [outer] - cancellation from the page unmounting.
+     * @param {AbortController} controller - owned by the current page operation.
      * @returns {Promise<Record<string, any>>} the parsed answer.
      */
-    async function callHost(body, outer) {
-      const timeout = AbortSignal.timeout(CALL_TIMEOUT_MS)
-      const signal = outer === undefined
-        ? timeout
-        : typeof AbortSignal.any === 'function' ? AbortSignal.any([outer, timeout]) : outer
+    async function callHost(body, controller) {
+      const timer = setTimeout(() => controller.abort(), CALL_TIMEOUT_MS)
       let response
+      let parsed
       try {
         response = await fetch(ROUTE, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           credentials: 'same-origin',
           body: JSON.stringify(body),
-          signal,
+          signal: controller.signal,
         })
-      } catch (error) {
-        const name = error?.name
-        if (name === 'TimeoutError' || name === 'AbortError') {
-          return { ok: false, error: outer?.aborted === true ? 'cancelled' : 'timeout' }
-        }
-        return { ok: false, error: 'network' }
-      }
-      let parsed
-      try {
         parsed = await response.json()
-      } catch {
-        if (outer?.aborted === true) return { ok: false, error: 'cancelled' }
-        if (response.status === 503) return { ok: false, error: 'no-credentials' }
-        if (response.status === 401 || response.status === 403) return { ok: false, error: 'forbidden' }
-        return { ok: false, error: 'network' }
+      } catch (error) {
+        if (error?.name === 'TimeoutError' || error?.name === 'AbortError') return { ok: false, error: 'timeout' }
+      } finally {
+        clearTimeout(timer)
       }
-      if (parsed === null || typeof parsed !== 'object') return { ok: false, error: 'network' }
-      return parsed
+      if (controller.signal.aborted) return { ok: false, error: 'timeout' }
+      if (parsed?.ok === false || (response?.ok && parsed?.ok === true)) return parsed
+      if (response?.status === 503) return { ok: false, error: 'no-credentials' }
+      if (response?.status === 401 || response?.status === 403) return { ok: false, error: 'forbidden' }
+      return { ok: false, error: 'network' }
+    }
+
+    function siteOrigin(base) {
+      if (!/^https?:\/\//i.test(base)) return undefined
+      try {
+        const url = new URL(base)
+        if (!url.username && !url.password && !url.search && !url.hash) return url.origin
+      } catch {
+        return undefined
+      }
     }
 
     /** Only the fields the page renders are kept; a Host must not fill the page with state. */
@@ -492,12 +497,14 @@ window.__ModuleLoader__.load({
       return { text: t('planUnsubscribed'), badge: undefined, tone: 'error' }
     }
 
+    const isLive = (session) => session?.live === true && !(typeof session.expires === 'number' && session.expires <= Date.now())
+
     /** The session card: whether a login is held, until when, plan expiry, and available cars. */
     function SessionCard({ t, state, cars, carsLoading, switchingCar, carsErrorText, carsNotice, disabled, onLoadCars, onSelectCar }) {
       const session = state?.session
       // A held session that has already passed its expiry is not live, whatever
       // the Host said when the page last read it.
-      const live = session?.live === true && !(typeof session.expires === 'number' && session.expires <= Date.now())
+      const live = isLive(session)
       const configured = state?.configured === true
       const now = Date.now()
       const plan = state?.plan
@@ -552,7 +559,7 @@ window.__ModuleLoader__.load({
                 }, carsLoading ? t('carsLoading') : (Array.isArray(cars) ? t('carsRefresh') : t('carsLoad'))),
               ),
               carsErrorText === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'error', role: 'alert' }, carsErrorText),
-              carsNotice === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'ok', role: 'status' }, t('carsSwitched').replace('{car}', carsNotice)),
+              carsNotice === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'ok', role: 'status' }, t('carsSwitched').replace('{car}', () => carsNotice)),
               Array.isArray(cars)
                 ? (cars.length === 0
                     ? h('p', { className: 'gmw-hint' }, t('carsEmpty'))
@@ -618,222 +625,193 @@ window.__ModuleLoader__.load({
       const [switchingCar, setSwitchingCar] = React.useState(undefined)
       const [carsError, setCarsError] = React.useState(undefined)
       const [carsNotice, setCarsNotice] = React.useState(undefined)
-      // A ref, not the `busy` state: two clicks land in the same tick, before any
-      // re-render can disable the button, and each would start a full login.
-      const busyRef = React.useRef(false)
-      const switchingCarRef = React.useRef(false)
+      // Only the current request may update the page, even if an aborted fetch
+      // has already delivered its response. Actions also lock out same-tick clicks.
+      const loadRef = React.useRef(undefined)
+      const actionRef = React.useRef(undefined)
+      const stateRef = React.useRef(undefined)
       const carsLoadedRef = React.useRef(false)
       const planLoadedRef = React.useRef(false)
       const accountDirtyRef = React.useRef(false)
       const limitsDirtyRef = React.useRef(false)
-      const loadRef = React.useRef(undefined)
-      const carsLoadRef = React.useRef(undefined)
-      const planLoadRef = React.useRef(undefined)
-      const aliveRef = React.useRef(true)
 
-      /** Put the Host's answer on the page without clobbering unrelated unsaved form inputs. */
-      const adopt = React.useCallback((body, scope = 'all') => {
-        if (body?.ok !== true) return false
+      /** Keep drafts independent and only reuse car and plan data for the same account. */
+      const adopt = React.useCallback((body, operation) => {
         const next = pickState(body)
+        const prev = stateRef.current
+        const changed = prev !== undefined && (prev.base !== next.base || prev.userToken !== next.userToken || prev.configured !== next.configured)
+        // A failed login after saving still carries the newly persisted account.
+        const written = operation === 'save' || operation === 'forget'
+        if (changed || written) {
+          carsLoadedRef.current = false
+          planLoadedRef.current = false
+          setCars(undefined)
+          setCarsError(undefined)
+          setCarsNotice(undefined)
+          setNotice(undefined)
+          setError(undefined)
+        }
+        stateRef.current = next
         setState(next)
-        const mode = scope
-        if (mode === 'all' || mode === 'account') {
+        if (written || ((operation === 'read' || changed) && !accountDirtyRef.current)) {
           setBase(next.base)
           setUserToken(next.userToken)
           setPassword('')
           accountDirtyRef.current = false
         }
-        if (mode === 'all' || mode === 'limits') {
+        if ((operation === 'saveLimits' && body.ok) || (operation === 'read' && !limitsDirtyRef.current)) {
           setContextWindow(String(next.contextWindow))
           setMaxTokens(String(next.maxTokens))
           limitsDirtyRef.current = false
         }
-        return true
+        return next
       }, [])
 
-      /** Fetch currently available cars from the Host without blocking account edits. */
-      const loadCars = React.useCallback(async () => {
-        carsLoadRef.current?.abort()
+      /** A read and its optional car or plan lookup share one cancellation scope. */
+      const load = React.useCallback(async (operation = 'read') => {
+        if (actionRef.current) return
+        loadRef.current?.abort()
         const controller = new AbortController()
-        carsLoadRef.current = controller
-        setCarsLoading(true)
-        setCarsError(undefined)
+        loadRef.current = controller
+        setCarsLoading(false)
         try {
-          const body = await callHost({ op: 'listCars' }, controller.signal)
-          if (!aliveRef.current || body.error === 'cancelled') return
-          if (body.ok !== true) {
-            setCarsError(body)
+          if (operation === 'read') {
+            const body = await callHost({ op: 'read' }, controller)
+            if (loadRef.current !== controller) return
+            if (!body.ok) {
+              if (!stateRef.current) setLoadFailure(body.error ?? 'network')
+              return
+            }
+            setLoadFailure(undefined)
+            const next = adopt(body, 'read')
+            if (!next.configured) return
+            if (isLive(next.session) && !carsLoadedRef.current) operation = 'listCars'
+            else if (!next.plan && !planLoadedRef.current) operation = 'plan'
+            else return
+          }
+          if (operation === 'listCars') {
+            setCarsLoading(true)
+            setCarsError(undefined)
+            setCarsNotice(undefined)
+          }
+          const body = await callHost({ op: operation }, controller)
+          if (loadRef.current !== controller) return
+          if (!body.ok) {
+            if (operation === 'listCars') setCarsError(body)
             return
           }
-          adopt(body, 'none')
-          if (Array.isArray(body.cars)) {
+          if (operation === 'plan') {
+            adopt(body, operation)
+            planLoadedRef.current = true
+          } else if (Array.isArray(body.cars)) {
+            adopt(body, operation)
             setCars(body.cars.filter((car) => car && typeof car.carId === 'string'))
             carsLoadedRef.current = true
           }
         } finally {
-          if (aliveRef.current && carsLoadRef.current === controller) setCarsLoading(false)
+          if (loadRef.current === controller) {
+            loadRef.current = undefined
+            setCarsLoading(false)
+          }
         }
       }, [adopt])
-
-      /** Fetch Gemini subscription expiry silently when not already populated. */
-      const loadPlan = React.useCallback(async () => {
-        planLoadRef.current?.abort()
-        const controller = new AbortController()
-        planLoadRef.current = controller
-        const body = await callHost({ op: 'plan' }, controller.signal)
-        if (!aliveRef.current || body.error === 'cancelled') return
-        planLoadedRef.current = true
-        if (body.ok === true) {
-          adopt(body, 'none')
-        }
-      }, [adopt])
-
-      /** Re-read the Host's view of this machine. */
-      const load = React.useCallback(async (preserveDirty = false) => {
-        loadRef.current?.abort()
-        const controller = new AbortController()
-        loadRef.current = controller
-        const body = await callHost({ op: 'read' }, controller.signal)
-        if (!aliveRef.current || body.error === 'cancelled') return
-        if (body.ok !== true) {
-          if (!preserveDirty) setLoadFailure(body.error ?? 'network')
-          return
-        }
-        setLoadFailure(undefined)
-        const scope = !preserveDirty
-          ? 'all'
-          : (accountDirtyRef.current && limitsDirtyRef.current)
-              ? 'none'
-              : accountDirtyRef.current
-                ? 'limits'
-                : limitsDirtyRef.current
-                  ? 'account'
-                  : 'all'
-        adopt(body, scope)
-        const live = body.session?.live === true && !(typeof body.session?.expires === 'number' && body.session.expires <= Date.now())
-        if (body.configured === true && live && !carsLoadedRef.current) {
-          void loadCars()
-        } else if (body.configured === true && body.plan === undefined && !planLoadedRef.current) {
-          void loadPlan()
-        }
-      }, [adopt, loadCars, loadPlan])
 
       React.useEffect(() => {
-        aliveRef.current = true
-        void load(false)
-        // Coming back to the tab is when a background refresh or an expiry has
-        // most likely happened; re-reading is one cheap request.
+        void load()
         const onVisible = () => {
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-          if (busyRef.current || switchingCarRef.current) return
-          void load(true)
+          if (document.visibilityState !== 'hidden') void load()
         }
-        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+        document.addEventListener('visibilitychange', onVisible)
         return () => {
-          aliveRef.current = false
           loadRef.current?.abort()
-          carsLoadRef.current?.abort()
-          planLoadRef.current?.abort()
-          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+          loadRef.current = undefined
+          actionRef.current?.abort()
+          actionRef.current = undefined
+          document.removeEventListener('visibilitychange', onVisible)
         }
       }, [load])
 
-      /** Run one Host operation with the shared busy/error handling. */
-      const run = async (operation, payload, onOk, onErr) => {
-        if (busyRef.current || switchingCarRef.current) return
+      /** Serialize actions while keeping each form's errors and notices local. */
+      const run = async (operation, payload) => {
+        if (actionRef.current) return
         loadRef.current?.abort()
-        carsLoadRef.current?.abort()
-        planLoadRef.current?.abort()
-        busyRef.current = true
-        setBusy(operation)
-        if (onErr === undefined) {
-          setError(undefined)
-          setNotice(undefined)
+        loadRef.current = undefined
+        setCarsLoading(false)
+        const controller = new AbortController()
+        actionRef.current = controller
+        const switching = operation === 'selectCar'
+        const limits = operation === 'saveLimits'
+        const report = switching ? setCarsError : limits ? setLimitsError : setError
+        report(undefined)
+        if (switching) {
+          setSwitchingCar(payload.carId)
+          setCarsNotice(undefined)
         } else {
-          setLimitsError(undefined)
-          setLimitsNotice(undefined)
+          setBusy(operation)
+          if (limits) setLimitsNotice(undefined)
+          else setNotice(undefined)
         }
         try {
-          const body = await callHost({ op: operation, ...payload })
-          if (!aliveRef.current) return
-          if (body.ok !== true) {
-            // The Host persists the account and drops the session before it tries
-            // to log in, so a failed save still changes this machine's state. Its
-            // answer carries that state; dropping it left the page showing a green
-            // "connected" session and an unreachable "test" button.
-            if (typeof body.configured === 'boolean') {
-              setState(pickState(body))
-              setPassword('')
-              if (operation === 'save') {
-                setCars(undefined)
-                setCarsNotice(undefined)
-                setCarsError(undefined)
-                carsLoadedRef.current = false
-                planLoadedRef.current = false
-              }
-            }
-            ;(onErr ?? setError)(body)
+          const body = await callHost({ op: operation, ...payload }, controller)
+          if (actionRef.current !== controller) return
+          if (body.ok || typeof body.configured === 'boolean') adopt(body, operation)
+          if (!body.ok) {
+            report(body)
             return
           }
-          adopt(body, operation === 'saveLimits' ? 'limits' : operation === 'test' ? 'none' : 'account')
-          onOk?.()
-        } finally {
-          busyRef.current = false
-          if (aliveRef.current) setBusy(undefined)
-        }
-      }
-
-      const selectCar = async (carId) => {
-        if (switchingCarRef.current || busyRef.current) return
-        loadRef.current?.abort()
-        carsLoadRef.current?.abort()
-        planLoadRef.current?.abort()
-        switchingCarRef.current = true
-        setSwitchingCar(carId)
-        setCarsError(undefined)
-        setCarsNotice(undefined)
-        try {
-          const body = await callHost({ op: 'selectCar', carId })
-          if (!aliveRef.current) return
-          if (body.ok !== true) {
-            if (typeof body.configured === 'boolean') setState(pickState(body))
-            setCarsError(body)
-            return
+          if (switching) {
+            const { carId } = payload
+            setCars((prev) => prev?.map((car) => car.carId === carId ? { ...car, cooldownUntil: null } : car))
+            setCarsNotice(carId)
+          } else if (limits) {
+            setLimitsNotice('limitsSaved')
+          } else if (operation !== 'forget') {
+            setNotice('statusOk')
           }
-          adopt(body, 'none')
-          setCars((prev) => Array.isArray(prev)
-            ? prev.map((car) => (car.carId === carId ? { ...car, cooldownUntil: null } : car))
-            : prev)
-          setCarsNotice(carId)
         } finally {
-          switchingCarRef.current = false
-          if (aliveRef.current) setSwitchingCar(undefined)
+          if (actionRef.current === controller) {
+            actionRef.current = undefined
+            if (switching) setSwitchingCar(undefined)
+            else setBusy(undefined)
+          }
         }
+        if (operation === 'save' || operation === 'test') void load('listCars')
       }
 
+      const editAccount = (setValue) => (event) => {
+        accountDirtyRef.current = true
+        setNotice(undefined)
+        setValue(event.target.value)
+      }
+      const editLimits = (setValue) => (event) => {
+        limitsDirtyRef.current = true
+        setLimitsNotice(undefined)
+        setValue(event.target.value)
+      }
+
+      const origin = siteOrigin(base.trim())
+      const keepPassword = state?.hasPassword && origin === state.base
       const submit = (event) => {
         event.preventDefault()
         // The Host validates too; this only saves a round trip on the obvious,
         // in the same order the Host reports them.
         if (base.trim().length === 0) { setError({ error: 'base-required', field: 'base' }); setNotice(undefined); return }
-        if (!/^https?:\/\//i.test(base.trim())) { setError({ error: 'base-invalid', field: 'base' }); setNotice(undefined); return }
+        if (!origin) { setError({ error: 'base-invalid', field: 'base' }); setNotice(undefined); return }
         if (userToken.trim().length === 0) { setError({ error: 'user-token-required', field: 'userToken' }); setNotice(undefined); return }
-        if (password.length === 0 && state?.hasPassword !== true) { setError({ error: 'password-required', field: 'password' }); setNotice(undefined); return }
-        void run('save', { base, userToken, password }, () => {
-          setNotice('statusOk')
-          setCarsNotice(undefined)
-          void loadCars()
-        })
+        if (password.length === 0 && !keepPassword) { setError({ error: 'password-required', field: 'password' }); setNotice(undefined); return }
+        void run('save', { base, userToken, password })
       }
 
+      const cw = /^\d+$/.test(contextWindow.trim()) ? Number(contextWindow.trim()) : NaN
+      const mt = /^\d+$/.test(maxTokens.trim()) ? Number(maxTokens.trim()) : NaN
+      // DSH compaction-basic defaults. A customized host may allow a smaller gap.
+      const tightWindow = cw > mt && mt > 0 && Math.floor((cw - mt) * 0.16) >= cw - mt - 65_536
       const submitLimits = (event) => {
         event.preventDefault()
-        const cw = /^\d+$/.test(contextWindow.trim()) ? Number(contextWindow.trim()) : NaN
-        if (!Number.isSafeInteger(cw) || cw <= 0) { setLimitsError({ error: 'context-window-invalid', field: 'contextWindow' }); setLimitsNotice(undefined); return }
-        const mt = /^\d+$/.test(maxTokens.trim()) ? Number(maxTokens.trim()) : NaN
+        if (!Number.isSafeInteger(cw) || cw < 2) { setLimitsError({ error: 'context-window-invalid', field: 'contextWindow' }); setLimitsNotice(undefined); return }
         if (!Number.isSafeInteger(mt) || mt <= 0) { setLimitsError({ error: 'max-tokens-invalid', field: 'maxTokens' }); setLimitsNotice(undefined); return }
-        if (mt > cw) { setLimitsError({ error: 'max-tokens-exceeds-window', field: 'maxTokens' }); setLimitsNotice(undefined); return }
-        void run('saveLimits', { contextWindow: cw, maxTokens: mt }, () => setLimitsNotice('limitsSaved'), setLimitsError)
+        if (mt >= cw) { setLimitsError({ error: 'max-tokens-exceeds-window', field: 'maxTokens' }); setLimitsNotice(undefined); return }
+        void run('saveLimits', { contextWindow: cw, maxTokens: mt })
       }
 
       const errorText = (body) => {
@@ -850,7 +828,7 @@ window.__ModuleLoader__.load({
               : undefined
         if (reasonKey !== undefined && typeof body.message === 'string') {
           const reason = body.message.replace(/\s+/g, ' ').trim().slice(0, REASON_MAX_CHARS)
-          if (reason.length > 0) return t(reasonKey).replace('{reason}', reason)
+          if (reason.length > 0) return t(reasonKey).replace('{reason}', () => reason)
         }
         return key === undefined ? t('errGeneric') : t(key)
       }
@@ -894,8 +872,8 @@ window.__ModuleLoader__.load({
           carsErrorText: errorText(carsError),
           carsNotice,
           disabled: busy !== undefined,
-          onLoadCars: () => { setCarsNotice(undefined); void loadCars() },
-          onSelectCar: (carId) => void selectCar(carId),
+          onLoadCars: () => void load('listCars'),
+          onSelectCar: (carId) => void run('selectCar', { carId }),
         }),
         // Native URL validation would fire its own untranslated bubble before the
         // page's own messages could, so the form is validated here instead.
@@ -906,50 +884,38 @@ window.__ModuleLoader__.load({
             error: fieldError('base'), type: 'url', value: base, disabled: busy !== undefined,
             placeholder: t('fieldBasePlaceholder'),
             autoComplete: 'off', spellCheck: false,
-            onChange: (event) => { accountDirtyRef.current = true; setBase(event.target.value) },
+            onChange: editAccount(setBase),
           }),
           h('div', { className: 'gmw-grid2' },
             h(Field, {
               id: 'gmw-user', label: t('fieldUser'),
               error: fieldError('userToken'), type: 'text', value: userToken, disabled: busy !== undefined,
               autoComplete: 'username', spellCheck: false,
-              onChange: (event) => { accountDirtyRef.current = true; setUserToken(event.target.value) },
+              onChange: editAccount(setUserToken),
             }),
             h(Field, {
               id: 'gmw-password', label: t('fieldPassword'),
-              hint: state.hasPassword === true ? t('fieldPasswordKeep') : t('fieldPasswordHint'),
+              hint: t(keepPassword ? 'fieldPasswordKeep' : state.hasPassword && origin ? 'fieldPasswordNewSite' : 'fieldPasswordHint'),
               error: fieldError('password'), type: 'password', value: password, disabled: busy !== undefined,
               autoComplete: 'current-password',
-              placeholder: state.hasPassword === true ? '••••••••' : undefined,
-              onChange: (event) => { accountDirtyRef.current = true; setPassword(event.target.value) },
+              placeholder: keepPassword ? '••••••••' : undefined,
+              onChange: editAccount(setPassword),
             }),
           ),
           formError === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'error', role: 'alert' }, formError),
-          notice === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'ok', role: 'status' }, t(notice)),
+          notice === undefined || !isLive(state.session) ? null : h('p', { className: 'gmw-banner', 'data-tone': 'ok', role: 'status' }, t(notice)),
           h('div', { className: 'gmw-actions' },
             h('button', {
               type: 'submit', className: 'gmw-btn gmw-btnPrimary', disabled: busy !== undefined || switchingCar !== undefined,
             }, busy === 'save' ? t('saving') : t('save')),
             h('button', {
               type: 'button', className: 'gmw-btn', disabled: busy !== undefined || switchingCar !== undefined || !configured,
-              onClick: () => void run('test', {}, () => {
-                setNotice('statusOk')
-                setCarsNotice(undefined)
-                void loadCars()
-              }),
+              onClick: () => void run('test'),
             }, busy === 'test' ? t('testing') : t('test')),
             configured
               ? h('button', {
                   type: 'button', className: 'gmw-btn gmw-btnDanger', disabled: busy !== undefined || switchingCar !== undefined,
-                  onClick: () => void run('forget', {}, () => {
-                    carsLoadRef.current?.abort()
-                    planLoadRef.current?.abort()
-                    carsLoadedRef.current = false
-                    planLoadedRef.current = false
-                    setCars(undefined)
-                    setCarsError(undefined)
-                    setCarsNotice(undefined)
-                  }),
+                  onClick: () => void run('forget'),
                 }, busy === 'forget' ? t('forgetting') : t('forget'))
               : null,
           ),
@@ -959,18 +925,19 @@ window.__ModuleLoader__.load({
           h('div', { className: 'gmw-grid2' },
             h(Field, {
               id: 'gmw-context-window', label: t('fieldContextWindow'),
-              error: limitsFieldError('contextWindow'), type: 'number', min: 1, step: 1,
+              error: limitsFieldError('contextWindow'), type: 'number', min: 2, step: 1,
               value: contextWindow, disabled: busy !== undefined,
-              onChange: (event) => { limitsDirtyRef.current = true; setContextWindow(event.target.value) },
+              onChange: editLimits(setContextWindow),
             }),
             h(Field, {
               id: 'gmw-max-tokens', label: t('fieldMaxTokens'),
               error: limitsFieldError('maxTokens'), type: 'number', min: 1, step: 1,
               value: maxTokens, disabled: busy !== undefined,
-              onChange: (event) => { limitsDirtyRef.current = true; setMaxTokens(event.target.value) },
+              onChange: editLimits(setMaxTokens),
             }),
           ),
           h('p', { className: 'gmw-hint' }, t('limitsHint')),
+          tightWindow ? h('p', { className: 'gmw-hint', role: 'status' }, t('pressureHint')) : null,
           limitsFormError === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'error', role: 'alert' }, limitsFormError),
           limitsNotice === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'ok', role: 'status' }, t(limitsNotice)),
           h('div', { className: 'gmw-actions' },

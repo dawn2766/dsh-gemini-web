@@ -12,27 +12,38 @@
  */
 
 import assert from 'node:assert/strict'
+import { test as check } from 'node:test'
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
 
-import { apply } from './index.js'
+import { apply, inject, name } from './index.js'
 
-// A save also proves the account by logging in. Nothing here may touch the
-// network, so every fetch refuses immediately: the tests then assert what was
-// stored regardless of the login verdict.
+// A synthetic rejection exercises the normal login verdict without transport
+// retries or backoff. No request leaves this process.
 const realFetch = globalThis.fetch
-globalThis.fetch = async () => {
-  throw Object.assign(new Error('network disabled in tests'), { name: 'TypeError' })
+globalThis.fetch = async () => Response.json({ code: 0, msg: 'offline rejection' })
+
+function deferred() {
+  let resolve
+  const promise = new Promise((done) => { resolve = done })
+  return { promise, resolve }
 }
 
-let checks = 0
-const check = async (name, run) => {
-  await run()
-  checks++
-  console.log(`  ok  ${name}`)
+/** Successful settings operations run through the real session manager, entirely in memory. */
+function fakeSite() {
+  return {
+    login: async () => [],
+    getProfile: async () => ({ tier: 'Pro', active: true, isLongTerm: true, expireTime: null }),
+    listCars: async () => [{ carID: 'first', status: 1 }, { carID: 'second', status: 1 }],
+    enterCar: async () => [],
+    pageTokens: async () => ({ cookies: [], tokens: { at: '', bl: '', fsid: '' } }),
+  }
 }
 
 /** A credential store with the seam's own read/modify semantics. */
-function fakeCredentials() {
+function fakeCredentials(payload) {
   const records = new Map()
+  if (payload) records.set('dsh-gemini-web/account', { kind: 'grant', payload })
   return {
     readRecord: async (key) => records.get(key),
     modifyRecord: async (key, mutate) => {
@@ -57,6 +68,7 @@ function fakeContext(options = {}) {
     get(name) {
       if (name === 'credentials') return options.credentials
       if (name === 'attachments') return options.attachments
+      if (name === 'fs') return options.fs
       return undefined
     },
     effect(factory, label) {
@@ -70,6 +82,7 @@ function fakeContext(options = {}) {
     },
     llm: {
       registerAdapter(providers, adapter) {
+        if (options.site) adapter.options.sessions.site = options.site
         registered.push({ providers, adapter })
         return () => {
           const index = registered.findIndex((entry) => entry.adapter === adapter)
@@ -145,7 +158,7 @@ function fakeRequest(method, body) {
 
 /** A stand-in HTTP response that records what was written. */
 function fakeResponse() {
-  return {
+  return Object.assign(new EventEmitter(), {
     status: undefined,
     headers: undefined,
     payload: '',
@@ -159,7 +172,7 @@ function fakeResponse() {
       this.payload = payload
       this.writableEnded = true
     },
-  }
+  })
 }
 
 /** Admitted owner Peer passed by DSH webServer on `auth: 'required'` routes. */
@@ -179,6 +192,8 @@ async function callRoute(route, method, body, peer = OWNER_PEER) {
 console.log('registration')
 
 await check('the LLM route is published once, under its own id', async () => {
+  assert.equal(name, 'dsh-gemini-web')
+  assert.deepEqual(inject, ['llm', 'credentials', 'attachments'])
   const credentials = fakeCredentials()
   const { ctx, registered } = fakeContext({ credentials })
   apply(ctx)
@@ -228,6 +243,128 @@ await check('disposal stops the session and forgets upstream threads', async () 
   assert.equal(adapter.threads.size, 0)
 })
 
+await check('omitted attachment hints use the execution path, or a name when the host object is not mounted', async () => {
+  for (const mapped of [true, false]) {
+    const attachments = { imageHostPath: () => 'C:/host/store/object' }
+    const fs = mapped ? { processPathFromHostPath(path) {
+      assert.equal(path, 'C:/host/store/object')
+      return '/mounted/object'
+    } } : undefined
+    const { ctx, registered } = fakeContext({ credentials: fakeCredentials(), attachments, fs })
+    apply(ctx)
+    const adapter = registered[0].adapter
+    adapter.options.sessions = { ensure: async () => ({}), warm() {} }
+    let prompt
+    adapter.site = { async streamTurn(_, { inner }) { prompt = inner[0][0]; return { text: 'ok' } } }
+    const block = { type: 'image', offloaded: true, attachment: { name: 'example.png', attachmentId: 'demo' } }
+    for await (const _ of adapter.stream({ model: 'gemini-auto', messages: [{ role: 'user', content: [block] }] })) {}
+    assert.ok(prompt.includes(mapped ? '/mounted/object' : 'example.png'))
+    assert.doesNotMatch(prompt, /C:\/host/)
+  }
+})
+
+await check('projected handles, @mentions and private reads use DSH file targets and the same 100 MiB limit', async () => {
+  const paths = [], uploads = [], prompts = []
+  const fs = {
+    async resolve(path, { signal }) {
+      paths.push(path)
+      return { path, signal }
+    },
+    async readBytes(target, signal, limit) {
+      assert.equal(target.signal, signal)
+      assert.equal(signal.aborted, false)
+      assert.equal(limit, 100 * 1024 * 1024)
+      if (target.path.endsWith('/denied.pdf')) throw new Error('workspace denied access')
+      return Uint8Array.of(123, 45)
+    },
+  }
+  const { ctx, registered } = fakeContext({ credentials: fakeCredentials(), fs })
+  apply(ctx)
+  const adapter = registered[0].adapter
+  adapter.options.sessions = { ensure: async () => ({}), warm() {} }
+  adapter.site = {
+    async uploadImage(_base, _cookies, file) { uploads.push(file.name); return file.name },
+    async streamTurn(_session, { inner }) {
+      prompts.push(inner[0][0])
+      return { text: prompts.length > 1 ? 'done' : JSON.stringify({ tool_calls: [
+        { name: 'attach_media', arguments: { paths: ['/work/track.wav', '/work/denied.pdf'] } },
+      ] }), conv: 'c', resp: 'r' }
+    },
+  }
+  const content = '[File "report.pdf" (2 bytes, sha256:abcd): verbatim read-only copy saved at "/mounted/store/abc".] @/work/cover.png'
+  const messages = [{ role: 'user', content }]
+  for await (const _ of adapter.stream({ model: 'gemini-auto', tools: [{ name: 'read' }], messages })) {}
+  assert.deepEqual(paths, ['/mounted/store/abc', '/work/cover.png', '/work/track.wav', '/work/denied.pdf'])
+  assert.deepEqual(uploads, ['report.pdf', 'cover.png', 'track.wav'])
+  assert.match(prompts[1], /workspace denied access/)
+})
+
+await check('generated files use the execution filesystem, exclusive creation and its canonical present path', async () => {
+  const writes = []
+  const fs = {
+    async resolve(path, { cwd, signal }) {
+      assert.match(path, /^gemini-media\/gemini-image-.+\.png$/)
+      assert.equal(cwd, '/remote/session')
+      return { signal, path: `/canonical/${path}` }
+    },
+    processPath(target) { return target.path },
+    async writeBytes(target, data, expected, signal) {
+      assert.equal(target.signal, signal)
+      assert.deepEqual(expected, { kind: 'createIfAbsent' })
+      assert.equal(data.byteLength, 1)
+      writes.push(target.path)
+      if (data[0] === 2) throw new Error('workspace write refused')
+    },
+  }
+  const { ctx, registered } = fakeContext({ credentials: fakeCredentials(), fs })
+  apply(ctx)
+  const adapter = registered[0].adapter
+  adapter.options.sessions = { ensure: async () => ({}), warm() {} }
+  adapter.site = {
+    async streamTurn() { return { text: '', media: [{ kind: 'image', url: 'first' }, { kind: 'image', url: 'second' }] } },
+    async downloadMedia(_, item) { return { data: Uint8Array.of(item.url === 'first' ? 1 : 2), mediaType: 'image/png', ext: '.png' } },
+  }
+  const messages = [{ role: 'user', content: 'generate' }]
+  const options = { model: 'gemini-auto', system: 'Current working directory: "/remote/session".', tools: [{ name: 'present' }], messages }
+  const blocks = []
+  for await (const event of adapter.stream(options)) if (event.type === 'block-end') blocks.push(event.block)
+  assert.equal(writes.length, 2)
+  assert.equal(blocks[0].name, 'present')
+  assert.deepEqual(JSON.parse(blocks[0].arguments).files.map(file => file.path), [writes[0]])
+  messages.push({ role: 'assistant', content: blocks }, { role: 'tool', toolCallId: blocks[0].id, content: 'ok' })
+  let note = ''
+  for await (const event of adapter.stream(options)) if (event.type === 'text-delta') note += event.text
+  assert.match(note, /workspace write refused/)
+})
+
+await check('cancelled attachment reads do not open a stream or return a late image', async () => {
+  let streams = 0
+  let image = deferred()
+  const attachments = {
+    async *readFileStream() { streams++; yield Buffer.from('offline') },
+    readImage: () => image.promise,
+  }
+  const { ctx, routes, registered, disposers } = fakeContext({ credentials: fakeCredentials(), attachments, webServer: {} })
+  apply(ctx)
+  const { readFile, readImage } = registered[0].adapter.options
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(readFile({ name: 'test.pdf' }, controller.signal), { name: 'AbortError' })
+  assert.equal(streams, 0)
+  const file = await readFile({ name: 'test.pdf' })
+  assert.equal(file.mediaType, 'application/pdf')
+  assert.equal(Buffer.from(file.data).toString(), 'offline')
+  const stale = readImage({})
+  await callRoute(routes[0], 'POST', { op: 'forget' })
+  image.resolve({ ref: { mediaType: 'image/png' }, data: Uint8Array.of(1) })
+  await assert.rejects(stale, { name: 'AbortError' })
+  image = deferred()
+  const pending = readImage({})
+  for (const effect of disposers.reverse()) effect.dispose()
+  image.resolve({ ref: { mediaType: 'image/png' }, data: Uint8Array.of(1) })
+  await assert.rejects(pending, /plugin disposed/)
+})
+
 await check('the three models are advertised for the selector', async () => {
   const credentials = fakeCredentials()
   const { ctx, registered } = fakeContext({ credentials })
@@ -248,7 +385,153 @@ await check('the settings route is mounted at the documented path', async () => 
   assert.equal(routes[0].path, '/__dsh-gemini-web/api')
 })
 
+await check('teardown withdraws both routes and cancels a queued settings write', async () => {
+  const credentials = fakeCredentials()
+  const started = deferred()
+  const resume = deferred()
+  const modify = credentials.modifyRecord
+  credentials.modifyRecord = async (...args) => {
+    started.resolve()
+    await resume.promise
+    return modify(...args)
+  }
+  const events = []
+  const { ctx, routes, registered, disposers } = fakeContext({ credentials, webServer: {} })
+  ctx.emit = (...args) => events.push(args)
+  apply(ctx)
+  const pending = callRoute(routes[0], 'POST', { op: 'saveLimits', maxTokens: 100 })
+  await started.promise
+  for (const effect of disposers.reverse()) effect.dispose()
+  resume.resolve()
+  const result = await pending
+  assert.equal(routes.length, 0)
+  assert.equal(registered.length, 0)
+  assert.equal(credentials.raw.size, 0)
+  assert.equal(events.length, 0)
+  assert.equal(result.body.ok, false)
+})
+
+await check('teardown settles an unfinished request body, and late data has no effect', async () => {
+  const credentials = fakeCredentials()
+  const { ctx, routes, disposers } = fakeContext({ credentials, webServer: {} })
+  apply(ctx)
+  const request = fakeRequest('POST', { op: 'saveLimits', maxTokens: 100 })
+  const response = fakeResponse()
+  const handling = routes[0].handler(request, response, OWNER_PEER)
+  for (const effect of disposers.reverse()) effect.dispose()
+  await handling
+  assert.equal(response.status, 503)
+  await request.start()
+  assert.equal(credentials.raw.size, 0)
+})
+
+await check('only account saves, clears and disposal reset account state, while tests and rebuilds clear threads', async () => {
+  const credentials = fakeCredentials()
+  const { ctx, routes, registered, disposers } = fakeContext({ credentials, webServer: {}, site: fakeSite() })
+  apply(ctx)
+  const { adapter } = registered[0]
+  const resets = []
+  adapter.clearAccountState = () => resets.push('account')
+  adapter.clearThreads = () => resets.push('threads')
+  const post = async (op, input) => (await callRoute(routes[0], 'POST', { op, ...input })).body
+  assert.equal((await post('save', { base: '' })).ok, false)
+  assert.equal((await post('saveLimits', { maxTokens: 1024 })).ok, true)
+  assert.deepEqual(resets, [])
+  for (const userToken of ['alice', 'bob']) {
+    const saved = await post('save', { base: 'https://example.test', userToken, password: 'offline' })
+    assert.equal(saved.ok, true)
+    assert.equal(saved.session.live, true)
+    assert.equal(saved.userToken, userToken)
+    assert.equal(saved.plan.tier, 'Pro')
+    assert.equal(saved.maxTokens, 1024)
+    assert.equal(resets.shift(), 'account')
+    assert.ok(resets.every((reset) => reset === 'threads'))
+    resets.length = 0
+  }
+  assert.equal((await post('test')).session.live, true)
+  assert.ok(resets.length > 0 && resets.every((reset) => reset === 'threads'))
+  resets.length = 0
+  assert.equal((await post('selectCar', { carId: 'second' })).session.car, 'second')
+  assert.deepEqual(resets, ['threads'])
+  resets.length = 0
+  assert.equal((await post('forget')).configured, false)
+  assert.deepEqual(resets, ['account'])
+  for (const effect of disposers.reverse()) effect.dispose()
+  assert.deepEqual(resets, ['account', 'account'])
+})
+
 console.log('account document')
+
+await check('partial defaults and older records keep output within the window on all models', async () => {
+  for (const payload of [undefined, { contextWindow: '8192', maxTokens: 64000 }]) {
+    const credentials = fakeCredentials(payload)
+    const { ctx, routes, registered } = fakeContext({ credentials, webServer: {} })
+    apply(ctx, { contextWindow: '32000' })
+    const expected = payload ? 8192 : 32000
+    const { body } = await callRoute(routes[0], 'POST', { op: 'read' })
+    assert.equal(body.contextWindow, expected)
+    const reservation = Math.floor(expected * 0.32)
+    assert.equal(body.maxTokens, reservation)
+    const { adapter } = registered[0]
+    for (const { provider, id } of await adapter.listModels('gemini-web')) {
+      assert.equal(provider, 'gemini-web')
+      const model = await adapter.resolveModel(provider, id)
+      assert.equal(model.context.contextWindow, expected)
+      assert.equal(model.defaultMaxTokens, reservation)
+    }
+    const invalid = await callRoute(routes[0], 'POST', { op: 'saveLimits', maxTokens: expected + 1 })
+    assert.equal(invalid.body.error, 'max-tokens-exceeds-window')
+    const equal = await callRoute(routes[0], 'POST', { op: 'saveLimits', maxTokens: expected })
+    assert.equal(equal.body.error, 'max-tokens-exceeds-window')
+    const tiny = await callRoute(routes[0], 'POST', { op: 'saveLimits', contextWindow: 1, maxTokens: 1 })
+    assert.equal(tiny.body.error, 'context-window-invalid')
+    assert.equal(credentials.raw.size, payload ? 1 : 0)
+  }
+})
+
+await check('warm-up and concurrent model lookups share one read and ignore a superseded result', async () => {
+  const credentials = fakeCredentials()
+  const gate = deferred()
+  let reads = 0
+  credentials.readRecord = async () => { reads++; return gate.promise }
+  const { ctx, registered, routes } = fakeContext({ credentials, webServer: {} })
+  apply(ctx)
+  const { adapter } = registered[0]
+  const lookups = (await adapter.listModels('gemini-web')).map(({ provider, id }) => adapter.resolveModel(provider, id))
+  const updated = await callRoute(routes[0], 'POST', { op: 'saveLimits', maxTokens: 1024 })
+  assert.equal(updated.body.ok, true)
+  gate.resolve(undefined)
+  const models = await Promise.all(lookups)
+  assert.equal(reads, 1)
+  assert.deepEqual(models.map((model) => model.defaultMaxTokens), [1024, 1024, 1024])
+})
+
+await check('a rejected startup read can be retried', async () => {
+  const credentials = fakeCredentials()
+  let reads = 0
+  credentials.readRecord = async () => { if (++reads === 1) throw new Error('offline store busy') }
+  const { ctx, routes } = fakeContext({ credentials, webServer: {} })
+  apply(ctx)
+  await new Promise(setImmediate)
+  assert.equal((await callRoute(routes[0], 'POST', { op: 'read' })).body.ok, true)
+  assert.equal(reads, 2)
+})
+
+await check('a delayed startup read cannot repeat a failed manual connection', async () => {
+  const gate = deferred()
+  const credentials = fakeCredentials()
+  credentials.readRecord = () => gate.promise
+  const site = fakeSite()
+  let attempts = 0
+  site.login = async () => { attempts++; throw new Error('offline refusal') }
+  const { ctx, routes } = fakeContext({ credentials, webServer: {}, site })
+  apply(ctx)
+  const saved = await callRoute(routes[0], 'POST', { op: 'save', base: 'https://example.test', userToken: 'alice', password: 'test-only' })
+  assert.equal(saved.body.error, 'login-failed')
+  gate.resolve(undefined)
+  await new Promise(setImmediate)
+  assert.equal(attempts, 1)
+})
 
 await check('an unconfigured machine reads as unconfigured, with no secret', async () => {
   const credentials = fakeCredentials()
@@ -312,16 +595,31 @@ await check('saving stores the account and never returns the password', async ()
   assert.equal(record.payload.base, 'https://gemini.example.test')
 })
 
-await check('a blank password keeps the stored one', async () => {
+await check('a blank password keeps the stored one only for the same normalized origin', async () => {
   const credentials = fakeCredentials()
-  const { ctx, routes } = fakeContext({ credentials, webServer: {} })
+  const site = fakeSite()
+  const origins = []
+  site.login = async base => { origins.push(base); return ['demo=login'] }
+  const { ctx, routes } = fakeContext({ credentials, webServer: {}, site })
   apply(ctx)
-  await callRoute(routes[0], 'POST', { op: 'save', base: 'https://first.test', userToken: 'alice', password: 's3cret' })
-  // Editing only the address must not silently clear the password.
-  const saved = await callRoute(routes[0], 'POST', { op: 'save', base: 'https://example.test' })
-  assert.equal(saved.body.base, 'https://example.test')
-  assert.equal(saved.body.hasPassword, true)
-  assert.equal([...credentials.raw.values()][0].payload.password, 's3cret')
+  const save = fields => callRoute(routes[0], 'POST', { op: 'save', ...fields })
+  await save({ base: 'https://first.test', userToken: 'alice', password: 'original' })
+  const same = await save({ base: 'https://FIRST.test:443/path', password: '' })
+  assert.equal(same.body.base, 'https://first.test')
+  assert.equal(same.body.hasPassword, true)
+  for (const base of ['https://second.test', 'http://first.test', 'https://first.test:8080']) {
+    const change = await save({ base })
+    assert.equal(change.body.error, 'password-required')
+    assert.equal(change.body.field, 'password')
+    const record = [...credentials.raw.values()][0].payload
+    assert.equal(record.base, 'https://first.test')
+    assert.equal(record.password, 'original')
+  }
+  assert.deepEqual(origins, ['https://first.test', 'https://first.test'])
+  const change = await save({ base: 'https://second.test', password: 'replacement' })
+  assert.equal(change.body.ok, true)
+  assert.equal(origins.at(-1), 'https://second.test')
+  assert.equal([...credentials.raw.values()][0].payload.password, 'replacement')
 })
 
 await check('a save with no address is refused rather than stored blank', async () => {
@@ -385,16 +683,12 @@ await check('clearing forgets both secrets', async () => {
 })
 
 await check('testing an account with no address says it is not configured', async () => {
-  const credentials = fakeCredentials()
+  const credentials = fakeCredentials({ userToken: 'alice', password: 'offline' })
   const { ctx, routes } = fakeContext({ credentials, webServer: {} })
   apply(ctx)
-  await callRoute(routes[0], 'POST', { op: 'save', base: 'https://example.test', userToken: 'alice', password: 's3cret' })
-  // Clearing the address is refused, so this is the state an older record could
-  // still hold; `test` must name it rather than attempt a login against "".
   const answer = await callRoute(routes[0], 'POST', { op: 'test' })
   assert.equal(answer.body.ok, false)
-  assert.equal(answer.body.error, 'login-failed')
-  assert.equal(answer.body.configured, true)
+  assert.equal(answer.body.error, 'not-configured')
 })
 
 console.log('route safety')
@@ -421,6 +715,11 @@ await check('an unknown operation is refused', async () => {
   const answer = await callRoute(routes[0], 'POST', { op: 'drop-tables' })
   assert.equal(answer.status, 400)
   assert.equal(answer.body.error, 'unknown-operation')
+  for (const op of [['read'], { toString: 'read' }, null]) {
+    const invalid = await callRoute(routes[0], 'POST', { op })
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.body.error, 'unknown-operation')
+  }
 })
 
 await check('a malformed body is refused', async () => {
@@ -481,6 +780,19 @@ await check('a missing credential store fails closed, not open', async () => {
 
 console.log('redaction')
 
+await check('a synthetic site rejection cannot echo the submitted password to the page', async () => {
+  const site = fakeSite()
+  site.login = async () => { throw new Error('offline refusal for test-value-123') }
+  const { ctx, routes } = fakeContext({ credentials: fakeCredentials(), webServer: {}, site })
+  apply(ctx)
+  const saved = await callRoute(routes[0], 'POST', {
+    op: 'save', base: 'https://example.test', userToken: 'alice', password: 'test-value-123',
+  })
+  assert.equal(saved.body.error, 'login-failed')
+  assert.match(saved.body.message, /offline refusal/)
+  assert.ok(!saved.response.payload.includes('test-value-123'))
+})
+
 await check('the read view carries no password field on a configured machine', async () => {
   const credentials = fakeCredentials()
   const { ctx, routes } = fakeContext({ credentials, webServer: {} })
@@ -504,6 +816,122 @@ await check('account mutations emit llm/models-updated for DSH catalog refresh',
   await callRoute(routes[0], 'POST', { op: 'saveLimits', contextWindow: 300_000, maxTokens: 64_000 })
   await callRoute(routes[0], 'POST', { op: 'forget' })
   assert.equal(emitted.filter((e) => e.event === 'llm/models-updated' && e.payload === 'gemini-web').length, 3)
+})
+
+await check('a failing catalog listener cannot skip account cleanup or turn a committed change into a failure', async () => {
+  const logs = []
+  const { ctx, routes, registered } = fakeContext({ credentials: fakeCredentials(), webServer: {}, site: fakeSite(), logs })
+  apply(ctx)
+  const adapter = registered[0].adapter
+  let resets = 0
+  adapter.clearAccountState = () => { resets++ }
+  let observed
+  ctx.emit = () => { observed = resets; throw new Error('offline listener failed') }
+  const result = await callRoute(routes[0], 'POST', { op: 'save', base: 'https://example.test', userToken: 'alice', password: 'offline' })
+  assert.equal(observed, 1)
+  assert.equal(result.body.ok, true)
+  ctx.emit = async () => { throw new Error('offline listener rejected') }
+  const limits = await callRoute(routes[0], 'POST', { op: 'saveLimits', maxTokens: 100 })
+  assert.equal(limits.body.maxTokens, 100)
+  assert.equal((await callRoute(routes[0], 'POST', { op: 'forget' })).body.configured, false)
+  await new Promise(setImmediate)
+  assert.equal(resets, 2)
+  assert.equal(logs.filter((message) => message.includes('llm/models-updated')).length, 3)
+})
+
+await check('a pending car query never pairs old account details with the cleared session', async () => {
+  const site = fakeSite()
+  const { ctx, routes } = fakeContext({ credentials: fakeCredentials(), webServer: {}, site })
+  apply(ctx)
+  const post = async (op, input) => (await callRoute(routes[0], 'POST', { op, ...input })).body
+  assert.equal((await post('save', { base: 'https://example.test', userToken: 'alice', password: 'offline' })).ok, true)
+  const started = deferred()
+  const gate = deferred()
+  site.listCars = async () => { started.resolve(); return gate.promise }
+  const pending = post('listCars')
+  await started.promise
+  assert.equal((await post('forget')).configured, false)
+  gate.resolve([{ carID: 'old', status: 1 }])
+  const late = await pending
+  assert.equal(late.ok, false)
+  assert.notEqual(late.configured, true)
+  assert.notEqual(late.userToken, 'alice')
+  assert.equal(late.cars, undefined)
+})
+
+await check('disposal unblocks stalled attachment streams and reports the abort to the DSH store', async () => {
+  const source = new Readable({ read() {} })
+  let observed
+  const attachments = { readFileStream(_ref, signal) { observed = signal; return source } }
+  const { ctx, registered, disposers } = fakeContext({ credentials: fakeCredentials(), attachments })
+  apply(ctx)
+  const result = registered[0].adapter.options.readFile({ name: 'doc.pdf' })
+  source.push(Buffer.from([1]))
+  await new Promise(setImmediate)
+  for (const effect of disposers.reverse()) effect.dispose()
+  await assert.rejects(result, /plugin disposed/)
+  assert.ok(observed.aborted)
+  assert.ok(source.destroyed)
+})
+
+await check('disconnected settings queries stop waiting for a shared credential read', async () => {
+  const read = deferred()
+  const credentials = { ...fakeCredentials(), readRecord: () => read.promise }
+  const { ctx, routes, disposers } = fakeContext({ credentials, webServer: {} })
+  apply(ctx)
+  for (const op of ['read', 'plan', 'listCars']) {
+    const request = fakeRequest('POST', { op })
+    const response = fakeResponse()
+    let ended = false
+    const done = routes[0].handler(request, response, OWNER_PEER).finally(() => { ended = true })
+    await request.start()
+    await new Promise(setImmediate)
+    response.destroyed = true
+    response.emit('close')
+    await new Promise(setImmediate)
+    assert.ok(ended, op)
+    assert.equal(response.listenerCount('close'), 0)
+    await done
+  }
+  for (const effect of disposers.reverse()) effect.dispose()
+  read.resolve(undefined)
+})
+
+await check('disconnected pages release only their own car or plan query', async () => {
+  const site = fakeSite()
+  const { ctx, routes } = fakeContext({ credentials: fakeCredentials(), webServer: {}, site })
+  apply(ctx)
+  const route = routes[0]
+  const saved = await callRoute(route, 'POST', { op: 'save', base: 'https://example.test', userToken: 'alice', password: 'offline' })
+  assert.equal(saved.body.ok, true)
+  for (const [op, method] of [['listCars', 'listCars'], ['plan', 'getProfile']]) {
+    const gate = deferred()
+    const signals = []
+    site[method] = async (_base, _jar, signal) => { signals.push(signal); return gate.promise }
+    const query = () => {
+      const request = fakeRequest('POST', { op, force: true })
+      const response = fakeResponse()
+      const done = route.handler(request, response, OWNER_PEER)
+      void request.start()
+      return { done, response, close() { response.destroyed = true; response.emit('close') } }
+    }
+    const first = query()
+    const second = query()
+    await new Promise(setImmediate)
+    assert.equal(signals.length, 1)
+    first.close()
+    await new Promise(setImmediate)
+    assert.equal(signals[0].aborted, false)
+    if (op === 'plan') second.close()
+    await new Promise(setImmediate)
+    const cancelled = signals[0].aborted
+    gate.resolve(op === 'plan' ? null : [])
+    await Promise.all([first.done, second.done])
+    assert.equal(cancelled, op === 'plan')
+    assert.equal(first.response.payload, '')
+    assert.equal(second.response.status, op === 'plan' ? undefined : 200)
+    assert.equal(second.response.listenerCount('close'), 0)
+  }
 })
 
 await check('listCars and selectCar validate inputs and block GET mutations', async () => {
@@ -544,7 +972,5 @@ await check('Content-Type CSRF check requires exact application/json essence', a
   assert.equal(resp.status, 415)
   assert.equal(JSON.parse(resp.payload).error, 'unsupported-media-type')
 })
-
-console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

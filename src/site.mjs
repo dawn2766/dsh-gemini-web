@@ -12,11 +12,15 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 
-import { CODES, GeminiWebError } from './failure.mjs'
+import { CODES, GeminiWebError, raceSignal } from './failure.mjs'
 
-/** Browser user agent. The site refuses requests its own client would not make. */
+// Keep the site's existing compatibility prefix and identify the actual plugin
+// using DSH's public product/version (+url) convention on every provider call.
+const { version } = createRequire(import.meta.url)('../package.json')
 export const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  + ` dsh-gemini-web/${version} (+https://github.com/dawn2766/dsh-gemini-web)`
 
 /** StreamGenerate path; the frontend service name is stable across deployments. */
 const RPC_PATH = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate'
@@ -102,7 +106,18 @@ export function refusedWordsOf(text) {
 export const MAX_REQUEST_BYTES = 10 * 1024 * 1024 - 1024
 
 /** Heuristic for upstream errors indicating the prompt exceeded context/payload limits. */
-const CONTEXT_OVERFLOW_RE = /context.{0,24}(?:length|window|limit|exceed)|prompt.{0,20}too\s+long|payload\s+too\s+large|request\s+entity\s+too\s+large|exceeds?\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:token|length|size|context)|输入过长|上下文超限|超出.{0,12}(?:长度|限制|上限)/i
+const CONTEXT_OVERFLOW_RE = /context.{0,24}(?:length|window|limit|exceed)|prompt.{0,20}too\s+long|(?:payload|POST)\s+too\s+large|request\s+entity\s+too\s+large|exceeds?\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:token|length|size|context)|输入过长|上下文超限|超出.{0,12}(?:长度|限制|上限)/i
+
+/** Some gateways encode HTTP failures as JSON under an HTTP 200 response. */
+function isHttpFailure(code) {
+  return Number.isInteger(code) && code >= 400 && code < 600
+}
+
+/** Accept numeric statuses and decimal strings without coercing null, false or arrays to a verdict. */
+function gatewayCode(body) {
+  const code = body?.code
+  return typeof code === 'string' && /^\d+$/.test(code) ? Number(code) : code
+}
 
 /** Heuristic for JSON/RPC error messages indicating expired or rejected auth. */
 const AUTH_MSG_RE = /login|auth|unauthoriz|token|session|登录|认证|凭证/i
@@ -136,10 +151,27 @@ function classifyHttpError(status, body, what, { checkFilter = false, checkOverf
   return new GeminiWebError(`${what} HTTP ${status}${snippet}`, status >= 500 ? CODES.SERVER : CODES.UNKNOWN, { retryable: status >= 500 })
 }
 
+/** Both generation and history polling use the same two error row shapes. */
+function rpcFault(row) {
+  if (row[0] === 'er') {
+    const code = row[5]
+    if (typeof code === 'number' && code !== 0) {
+      return { code, er: true, message: typeof row[6] === 'string' ? row[6].slice(0, 160) : `batchexecute error ${code}` }
+    }
+    return
+  }
+  if (row[0] !== 'wrb.fr' || typeof row[2] === 'string') return
+  const match = JSON.stringify(row).match(/BardErrorInfo[^[]*\[(\d+)[^"\]]*"([^"]+)"/)
+  if (match) return { code: Number(match[1]), message: match[2] }
+  if (!Array.isArray(row[5]) || typeof row[5][0] !== 'number' || row[5][0] === 0) return
+  const message = typeof row[6] === 'string' ? row[6] : typeof row[5][1] === 'string' ? row[5][1] : 'upstream error'
+  return { code: row[5][0], message: message.slice(0, 160) }
+}
+
 /** Single classifier for batchexecute `er` / `wrb.fr` upstream error frames. */
 function classifyUpstreamError(upstream) {
   const { code, message, er } = upstream
-  if (isContextOverflowText(message)) {
+  if (code === 413 || isContextOverflowText(message)) {
     return new GeminiWebError(`upstream ${code}: ${message}`, CODES.CONTEXT_WINDOW_EXCEEDED, { upstreamCode: code })
   }
   // Ahead of 401/403 so a content refusal is never misreported as a credential failure.
@@ -155,10 +187,12 @@ function classifyUpstreamError(upstream) {
   if (code === CODE_RATE_LIMIT || code === CODE_RESOURCE_EXHAUSTED || code === 429) {
     return new GeminiWebError(`upstream ${code}: ${message}`, CODES.RATE_LIMIT, { retryable: true, upstreamCode: code })
   }
-  if (code === CODE_DEADLINE_EXCEEDED) {
+  if (code === CODE_DEADLINE_EXCEEDED || code === 408) {
     return new GeminiWebError(`upstream ${code}: ${message}`, CODES.TIMEOUT, { retryable: true, upstreamCode: code })
   }
-  if (code === CODE_ACCOUNT_UNAVAILABLE || code === CODE_THREAD_DEAD || code === CODE_INTERNAL || code === CODE_UNAVAILABLE || (code >= 500 && code < 600)) {
+  // Account and thread refusals retain the numeric code for local recovery.
+  // SERVER would restart the entire car budget in DSH on every failure.
+  if (code === CODE_INTERNAL || code === CODE_UNAVAILABLE || (code >= 500 && code < 600)) {
     return new GeminiWebError(`upstream ${code}: ${message}`, CODES.SERVER, { retryable: true, upstreamCode: code })
   }
   if (code === CODE_BAD_REQUEST) {
@@ -177,6 +211,9 @@ const STALL_MS = 90_000
 
 /** Idle read timeout for bounded non-streaming body reads (app shell HTML, media downloads). */
 const BODY_READ_IDLE_MS = 30_000
+
+/** Retain enough error text for gateway classification without downloading a whole error page. */
+const MAX_ERROR_CHARS = 16 * 1024
 
 /** Default polling interval while Gemini finishes rendering a video or audio track (HTTP 206). */
 const MEDIA_POLL_MS = 5_000
@@ -211,39 +248,82 @@ function causeDetail(error) {
   return detail && !msg.includes(String(detail)) ? `${msg} (${detail})` : msg
 }
 
-/** Read a non-streaming response body as UTF-8 text with an idle timeout and abort handling. */
-async function readTextWithTimeout(response, what, signal, timeoutMs = BODY_READ_IDLE_MS) {
-  if (signal?.aborted) throw abortErrorOf(signal)
-  if (response.body === null || typeof response.body?.getReader !== 'function') {
-    return response.text()
+// A discarded stream can be one branch of a tee. Waiting for cancel() would
+// then block retries or early returns until the other branch also finishes.
+async function discard(body) {
+  try { await body?.cancel?.() } catch { /* best effort */ }
+}
+
+// Only failures at the reader boundary can be superseded by a complete RPC
+// error or a confirmed job ID. Never swallow an exception from a consumer.
+class ResponseReadError extends GeminiWebError {}
+
+/** Guard each read, keeping consumer exceptions separate from socket failures. */
+async function readChunks(response, what, signal, consume, timeoutMs = BODY_READ_IDLE_MS) {
+  if (signal?.aborted) {
+    discard(response.body)
+    throw abortErrorOf(signal)
   }
   const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let text = ''
+  let done = false
   let idle = false
-  const onAbort = () => { void reader.cancel().catch(() => {}) }
-  signal?.addEventListener('abort', onAbort, { once: true })
+  const cancel = () => { void discard(reader) }
+  const onIdle = () => { idle = true; cancel() }
+  signal?.addEventListener('abort', cancel, { once: true })
   try {
     for (;;) {
-      const timer = setTimeout(() => { idle = true; void reader.cancel().catch(() => {}) }, timeoutMs)
+      const timer = setTimeout(onIdle, timeoutMs)
       let outcome
-      try { outcome = await reader.read() } finally { clearTimeout(timer) }
+      try {
+        outcome = await reader.read()
+      } catch (error) {
+        if (!idle && !signal?.aborted) {
+          if (error instanceof GeminiWebError) throw error
+          throw new ResponseReadError(`${what} read failed: ${causeDetail(error)}`, CODES.TRANSPORT, { cause: error, retryable: true })
+        }
+      } finally {
+        clearTimeout(timer)
+      }
+      // cancel() can resolve read() as a clean EOF.
       if (signal?.aborted) throw abortErrorOf(signal)
-      if (idle) throw new GeminiWebError(`${what} body read stalled for ${timeoutMs}ms`, CODES.TIMEOUT, { retryable: true })
-      if (outcome.done) break
-      text += decoder.decode(outcome.value, { stream: true })
+      if (idle) throw new ResponseReadError(`${what} read stalled for ${timeoutMs}ms`, CODES.TIMEOUT, { retryable: true })
+      done = outcome.done
+      if (done || consume(outcome.value) === true) break
     }
-    text += decoder.decode()
-    return text
-  } catch (error) {
-    if (error instanceof GeminiWebError) throw error
-    if (signal?.aborted) throw abortErrorOf(signal, error)
-    if (idle) throw new GeminiWebError(`${what} body read stalled for ${timeoutMs}ms`, CODES.TIMEOUT, { retryable: true })
-    throw new GeminiWebError(`${what} body read failed: ${causeDetail(error)}`, CODES.TRANSPORT, { cause: error, retryable: true })
   } finally {
-    signal?.removeEventListener('abort', onAbort)
+    signal?.removeEventListener('abort', cancel)
+    if (!done && !idle && !signal?.aborted) cancel()
     reader.releaseLock?.()
   }
+}
+
+/** Decode across byte boundaries. Returning true from consume discards the unread tail. */
+async function readTextChunks(response, what, signal, consume, timeoutMs) {
+  if (typeof response.body?.getReader !== 'function') {
+    signal?.throwIfAborted()
+    const text = await response.text()
+    signal?.throwIfAborted()
+    consume(text)
+    return
+  }
+  const decoder = new TextDecoder()
+  await readChunks(response, what, signal, bytes => consume(decoder.decode(bytes, { stream: true })), timeoutMs)
+  const tail = decoder.decode()
+  if (tail) consume(tail)
+}
+
+async function readTextWithTimeout(response, what, signal, limit = response.ok ? Infinity : MAX_ERROR_CHARS) {
+  let text = ''
+  try {
+    await readTextChunks(response, what, signal, chunk => {
+      text += chunk.slice(0, limit - text.length)
+      return text.length >= limit
+    })
+  } catch (error) {
+    // A failed diagnostic read does not supersede an HTTP failure.
+    if (response.ok || signal?.aborted) throw error
+  }
+  return text
 }
 
 export function sleep(ms, signal) {
@@ -261,13 +341,13 @@ export function sleep(ms, signal) {
   })
 }
 
-/** Build `request()` options from optional per-call overrides. */
-function requestOptions(options) {
-  if (!options) return {}
-  return {
-    ...options.tries === undefined ? {} : { tries: options.tries },
-    ...options.fetch ? { fetch: options.fetch } : {},
+/** Session calls accept either a signal or the documented { signal, tries } shorthand. */
+function requestOptions(signal, options) {
+  if (signal && typeof signal.addEventListener !== 'function') {
+    options = { ...signal, ...options }
+    signal = options.signal
   }
+  return { signal, tries: options?.tries, fetch: options?.fetch }
 }
 
 /**
@@ -289,9 +369,9 @@ export function isRetryable(error) {
  *
  * @param {string} url - absolute URL.
  * @param {RequestInit} init - fetch options.
- * @param {{ tries?: number, timeoutMs?: number }} [options] - retry budget and per-try deadline.
+ * @param {{ tries?: number, timeoutMs?: number, fetch?: typeof fetch, returnServerError?: boolean }} [options] - transport and retry controls.
  * @returns {Promise<Response>} the first non-retryable response.
- * @throws {GeminiWebError} `TRANSPORT` when every try failed, `SERVER` for a 5xx.
+ * @throws {GeminiWebError} `TRANSPORT`, `TIMEOUT` or `SERVER` after exhausting retries.
  */
 export async function request(url, init = {}, options = {}) {
   const tries = options.tries ?? 4
@@ -303,17 +383,20 @@ export async function request(url, init = {}, options = {}) {
     // The deadline covers the wait for headers only: a StreamGenerate body
     // legitimately runs for minutes and is guarded by its own idle timer.
     const controller = new AbortController()
+    const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal
     const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let pending
     try {
-      const response = await fetchImpl(url, {
-        ...init,
-        signal: init.signal === undefined ? controller.signal : AbortSignal.any([init.signal, controller.signal]),
-      })
+      // An injected transport can ignore abort or resolve concurrently with it.
+      pending = Promise.resolve(fetchImpl(url, { ...init, signal }))
+      const response = await raceSignal(pending, signal)
+      signal.throwIfAborted()
       // A 5xx is the site failing, not answering; a 4xx is an answer.
       if (response.status < 500 || (options.returnServerError === true && attempt === tries - 1)) return response
-      await response.body?.cancel?.().catch(() => {})
+      discard(response.body)
       last = new GeminiWebError(`site returned HTTP ${response.status}`, CODES.SERVER, { retryable: true })
     } catch (error) {
+      if (signal.aborted) void pending?.then(response => discard(response?.body), () => {})
       if (init.signal?.aborted) throw abortErrorOf(init.signal, error)
       const timedOut = controller.signal.aborted
       last = new GeminiWebError(
@@ -352,6 +435,15 @@ export function mergeCookies(base, incoming) {
   return [...jar.values()]
 }
 
+/** Accumulate only the cookies changed by this turn for concurrent commits.
+ * Keep the complete request-local jar for polls and media prefetch. */
+function updateResponseCookies(turn, response) {
+  const incoming = typeof response.headers?.getSetCookie === 'function' ? cookiePairs(response) : []
+  if (!incoming.length) return
+  turn.cookies = mergeCookies(turn.cookies, incoming)
+  turn.cookieUpdates = mergeCookies(turn.cookieUpdates ?? [], incoming)
+}
+
 /** The cookie header value for a jar. */
 const cookieHeader = (cookies) => cookies.join('; ')
 
@@ -364,14 +456,22 @@ const cookieHeader = (cookies) => cookies.join('; ')
 async function jsonOf(response, what, signal) {
   const body = await readTextWithTimeout(response, what, signal)
   if (!response.ok) throw classifyHttpError(response.status, body, what)
+  let parsed
   try {
-    return JSON.parse(body)
+    parsed = JSON.parse(body)
   } catch (error) {
     if (body.trimStart().startsWith('<')) {
       throw new GeminiWebError(`${what} returned HTML instead of JSON (session may have expired)`, CODES.AUTH, { cause: error })
     }
-    throw new GeminiWebError(`${what} returned non-JSON: ${body.slice(0, 200)}`, CODES.SERVER, { cause: error })
+    throw new GeminiWebError(`${what} returned non-JSON: ${body.slice(0, 200)}`, CODES.MALFORMED, { cause: error })
   }
+  const code = gatewayCode(parsed)
+  if (code !== undefined) {
+    if (!Number.isInteger(code)) throw new GeminiWebError(`${what} returned an invalid status code`, CODES.MALFORMED)
+    if (isHttpFailure(code)) throw classifyHttpError(code, String(parsed.msg ?? parsed.message ?? ''), what)
+    parsed.code = code
+  }
+  return parsed
 }
 
 /**
@@ -379,21 +479,23 @@ async function jsonOf(response, what, signal) {
  * is why the caller persists it instead of logging in again.
  * @param {string} base - site origin, no trailing slash.
  * @param {{ userToken: string, password: string }} account - the configured account.
- * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signal] - cancellation or options.
+ * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signalOrOptions] - cancellation or options.
  * @param {{ tries?: number }} [options] - optional request options.
  * @returns {Promise<string[]>} the cookie jar.
  */
-export async function login(base, account, signal, options) {
+export async function login(base, account, signalOrOptions, options) {
+  const { signal, ...reqOpts } = requestOptions(signalOrOptions, options)
   const response = await request(`${base}/frontend-api/login`, {
     method: 'POST',
     signal,
     headers: { 'content-type': 'application/json', 'user-agent': UA },
     body: JSON.stringify({ userToken: account.userToken, password: account.password }),
-  }, requestOptions(options))
+  }, reqOpts)
   const body = await jsonOf(response, 'login', signal)
   // The site answers 200 with a code for a wrong password, so a status check
   // alone would report success and then fail on the first RPC.
-  if (body?.code !== 1) throw new GeminiWebError(`login rejected: ${body?.msg ?? 'no reason given'}`, CODES.AUTH)
+  if (body?.code === undefined) throw new GeminiWebError('login response has no status code', CODES.MALFORMED)
+  if (body.code !== 1) throw new GeminiWebError(`login rejected: ${body.msg ?? 'no reason given'}`, CODES.AUTH)
   const cookies = mergeCookies([], cookiePairs(response))
   if (cookies.length === 0) throw new GeminiWebError('login returned no session cookie', CODES.AUTH)
   return cookies
@@ -432,23 +534,24 @@ export function parseGeminiPlan(data) {
  * Read the authenticated account profile from `/frontend-api/getme`.
  * @param {string} base - site origin.
  * @param {string[]} cookies - the cookie jar.
- * @param {AbortSignal} [signal] - cancellation.
+ * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signalOrOptions] - cancellation or options.
  * @param {{ tries?: number, fetch?: typeof fetch }} [options] - request options.
  * @returns {Promise<ReturnType<typeof parseGeminiPlan>>} parsed Gemini plan summary.
  */
-export async function getProfile(base, cookies, signal, options) {
+export async function getProfile(base, cookies, signalOrOptions, options) {
+  const { signal, ...reqOpts } = requestOptions(signalOrOptions, options)
   const response = await request(`${base}/frontend-api/getme`, {
     method: 'GET',
     signal,
     headers: { 'user-agent': UA, cookie: cookieHeader(cookies) },
-  }, requestOptions(options))
+  }, reqOpts)
   const body = await jsonOf(response, 'profile', signal)
   if (body?.code !== undefined && body.code !== 1 && body.code !== 200) {
     const detail = String(body?.msg ?? body?.message ?? '')
     if (isAuthPayload(body.code, detail)) {
       throw new GeminiWebError(`profile unauthorized: ${detail || `code ${body.code}`}`, CODES.AUTH)
     }
-    throw new GeminiWebError(`profile failed: ${detail || `code ${body.code}`}`, CODES.SERVER)
+    throw new GeminiWebError(`profile failed: ${detail || `code ${body.code}`}`, body.code === 0 ? CODES.UNKNOWN : CODES.SERVER)
   }
   return parseGeminiPlan(body?.data)
 }
@@ -457,12 +560,12 @@ export async function getProfile(base, cookies, signal, options) {
  * List the account's cars (model instances), each with its quota reading.
  * @param {string} base - site origin.
  * @param {string[]} cookies - the cookie jar.
- * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signal] - cancellation or options.
+ * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signalOrOptions] - cancellation or options.
  * @param {{ tries?: number }} [options] - optional request options.
  * @returns {Promise<any[]>} the car entries as the site reports them.
  */
-export async function listCars(base, cookies, signal, options) {
-  const reqOpts = requestOptions(options)
+export async function listCars(base, cookies, signalOrOptions, options) {
+  const { signal, ...reqOpts } = requestOptions(signalOrOptions, options)
   const pageSize = 200
   const maxPages = 10
   const all = []
@@ -474,18 +577,17 @@ export async function listCars(base, cookies, signal, options) {
       body: JSON.stringify({ page, size: pageSize }),
     }, reqOpts)
     const body = await jsonOf(response, 'car list', signal)
-    const list = Array.isArray(body?.data?.list) ? body.data.list : []
-    if (list.length === 0 && body?.code !== undefined && body.code !== 1 && body.code !== 200) {
+    const list = body?.data?.list
+    if (!list?.length && body?.code !== undefined && body.code !== 1 && body.code !== 200) {
       const detail = String(body?.msg ?? body?.message ?? '')
       if (isAuthPayload(body.code, detail)) {
         throw new GeminiWebError(`car list unauthorized: ${detail || `code ${body.code}`}`, CODES.AUTH)
       }
-      throw new GeminiWebError(
-        `car list failed: ${detail || `code ${body.code}`}`,
-        body.code === 429 ? CODES.RATE_LIMIT : CODES.SERVER,
-        { retryable: true },
-      )
+      const refused = body.code === 0
+      throw new GeminiWebError(`car list failed: ${detail || `code ${body.code}`}`,
+        refused ? CODES.UNKNOWN : CODES.SERVER, { retryable: !refused })
     }
+    if (!Array.isArray(list)) throw new GeminiWebError('car list response has no list', CODES.MALFORMED)
     all.push(...list)
     const total = Number(body?.data?.pagination?.total ?? body?.data?.total ?? 0)
     if (list.length === 0 || !(total > all.length)) break
@@ -563,32 +665,30 @@ export function usableCars(cars, tier) {
  * @param {string[]} cookies - the cookie jar from login.
  * @param {string} carId - the car to enter.
  * @param {string} carType - the site's car family (`gemini`).
- * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signal] - cancellation or options.
+ * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signalOrOptions] - cancellation or options.
  * @param {{ tries?: number }} [options] - optional request options.
  * @returns {Promise<string[]>} the jar, now carrying the car binding.
  */
-export async function enterCar(base, cookies, carId, carType, signal, options) {
+export async function enterCar(base, cookies, carId, carType, signalOrOptions, options) {
+  const { signal, ...reqOpts } = requestOptions(signalOrOptions, options)
   const response = await request(
     `${base}/auth/loginSession?carid=${encodeURIComponent(carId)}&carType=${encodeURIComponent(carType)}`,
     { signal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
-    requestOptions(options),
+    reqOpts,
   )
   const body = await jsonOf(response, `enter car ${carId}`, signal)
   // Success answers {"code":1,"data":"/app"}; a refusal answers code 0 with a
   // reason, and that reason is the only thing that says which car to avoid.
-  if (body?.code !== 1) {
+  if (body?.code === undefined) throw new GeminiWebError('car entry response has no status code', CODES.MALFORMED)
+  if (body.code !== 1) {
     const detail = String(body?.msg ?? body?.message ?? '')
-    const numCode = Number(body?.code)
     if (isAuthPayload(body?.code, detail)) {
       throw new GeminiWebError(`enter car ${carId} unauthorized: ${detail || `code ${body?.code}`}`, CODES.AUTH)
     }
-    if (numCode === 429) {
-      throw new GeminiWebError(`enter car ${carId} rate limited: ${detail || 'code 429'}`, CODES.RATE_LIMIT, { retryable: true })
-    }
-    if (numCode >= 500) {
-      throw new GeminiWebError(`enter car ${carId} server error: ${detail || `code ${numCode}`}`, CODES.SERVER, { retryable: true })
-    }
-    throw new GeminiWebError(`car ${carId} unusable: ${detail || 'no reason given'}`, CODES.SERVER, { carScoped: true })
+    // A definite refusal may trigger a different car inside the session
+    // manager. Repeating the entire DSH step cannot fix it on this car.
+    if (body.code === 0) throw new GeminiWebError(`car ${carId} unusable: ${detail || 'no reason given'}`, CODES.UNKNOWN, { carScoped: true })
+    throw new GeminiWebError(`car entry failed: ${detail || `code ${body.code}`}`, CODES.UNKNOWN)
   }
   return mergeCookies(cookies, cookiePairs(response))
 }
@@ -596,23 +696,24 @@ export async function enterCar(base, cookies, carId, carType, signal, options) {
 /**
  * Scrape the three page tokens every RPC needs from the app shell.
  *
- * The shell is about a megabyte and the site ignores `Range`, so this is one
- * full read. The tokens belong to the car session rather than to a request, so
+ * The shell is about a megabyte and the site ignores `Range`, so stop as soon
+ * as the three tokens arrive. The tokens belong to the car session, so
  * they are persisted beside it and a restart does not pay for this again.
  * @param {string} base - site origin.
  * @param {string[]} cookies - the cookie jar, after car entry.
- * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signal] - cancellation or options.
+ * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signalOrOptions] - cancellation or options.
  * @param {{ tries?: number }} [options] - optional request options.
  * @returns {Promise<{ tokens: { at: string, fsid: string, bl: string }, cookies: string[] }>} tokens and the jar.
  */
-export async function pageTokens(base, cookies, signal, options) {
+export async function pageTokens(base, cookies, signalOrOptions, options) {
+  const { signal, ...reqOpts } = requestOptions(signalOrOptions, options)
   const response = await request(
     `${base}/app/`,
     { signal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
-    requestOptions(options),
+    reqOpts,
   )
   if (!response.ok) {
-    await response.body?.cancel?.().catch(() => {})
+    discard(response.body)
     throw classifyHttpError(response.status, '', 'app shell')
   }
   const tokens = { at: undefined, fsid: undefined, bl: undefined }
@@ -622,48 +723,29 @@ export async function pageTokens(base, cookies, signal, options) {
     if (!tokens.bl) tokens.bl = text.match(RE_TOKEN_BL)?.[1]
     return Boolean(tokens.at && tokens.fsid && tokens.bl)
   }
-  if (response.body !== null && typeof response.body?.getReader === 'function') {
-    // Stop reading the ~1 MB app shell as soon as all three tokens land.
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let windowBuf = ''
-    let idle = false
-    const onAbort = () => { void reader.cancel().catch(() => {}) }
-    signal?.addEventListener('abort', onAbort, { once: true })
-    try {
-      for (;;) {
-        const timer = setTimeout(() => { idle = true; void reader.cancel().catch(() => {}) }, BODY_READ_IDLE_MS)
-        let outcome
-        try { outcome = await reader.read() } finally { clearTimeout(timer) }
-        if (signal?.aborted) throw abortErrorOf(signal)
-        if (idle) throw new GeminiWebError(`app shell read stalled for ${BODY_READ_IDLE_MS}ms`, CODES.TIMEOUT, { retryable: true })
-        const { done, value } = outcome
-        if (done) break
-        windowBuf += decoder.decode(value, { stream: true })
-        if (scanTokens(windowBuf)) {
-          await reader.cancel().catch(() => {})
-          break
-        }
-        // Keep a small tail so a token split across two chunks still matches.
-        if (windowBuf.length > 512) windowBuf = windowBuf.slice(-512)
-      }
-      if (!tokens.at || !tokens.fsid || !tokens.bl) scanTokens(windowBuf + decoder.decode())
-    } catch (error) {
-      if (error instanceof GeminiWebError) throw error
-      if (signal?.aborted) throw abortErrorOf(signal, error)
-      if (idle) throw new GeminiWebError(`app shell read stalled for ${BODY_READ_IDLE_MS}ms`, CODES.TIMEOUT, { retryable: true })
-      throw new GeminiWebError(`app shell read failed: ${causeDetail(error)}`, CODES.TRANSPORT, { cause: error, retryable: true })
-    } finally {
-      signal?.removeEventListener('abort', onAbort)
-      reader.releaseLock?.()
-    }
-  } else {
-    scanTokens(await response.text())
-  }
+  // Stop reading the app shell as soon as all three tokens land.
+  let windowBuf = ''
+  let head = ''
+  await readTextChunks(response, 'app shell', signal, chunk => {
+    if (head.length < MAX_ERROR_CHARS) head += chunk.slice(0, MAX_ERROR_CHARS - head.length)
+    windowBuf += chunk
+    if (scanTokens(windowBuf)) return true
+    // Keep a small tail so a token split across two chunks still matches.
+    if (windowBuf.length > 512) windowBuf = windowBuf.slice(-512)
+  })
   if (!tokens.at || !tokens.fsid || !tokens.bl) {
+    if (head.trimStart().startsWith('{')) throw gatewayError(head, 'app shell')
     throw new GeminiWebError('app shell carries no page tokens; the session is not authenticated', CODES.AUTH)
   }
   return { tokens, cookies: mergeCookies(cookies, cookiePairs(response)) }
+}
+
+/** Some gateways wrap an HTTP error code in a successful JSON response. */
+function uploadError(body, phase) {
+  let code
+  try { code = gatewayCode(JSON.parse(body)) } catch { /* unexpected upload response */ }
+  if (isHttpFailure(code)) return classifyHttpError(code, body, phase)
+  return new GeminiWebError(`${phase} failed: ${body.slice(0, 160)}`, code === 0 ? CODES.FILES_API : CODES.MALFORMED)
 }
 
 /**
@@ -685,7 +767,6 @@ export async function uploadImage(base, cookies, image, signal, fetchImpl) {
   const uploadTimeoutMs = Math.max(30_000, Math.min(300_000, 20_000 + Math.ceil(byteLength / (512 * 1024)) * 1_000))
   const shared = {
     'user-agent': UA,
-    cookie: cookieHeader(cookies),
     origin: base,
     referer: `${base}/`,
     'push-id': 'feeds/mcudyrk2a4khkz',
@@ -697,34 +778,43 @@ export async function uploadImage(base, cookies, image, signal, fetchImpl) {
     signal,
     headers: {
       ...shared,
+      cookie: cookieHeader(cookies),
       'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
       'x-goog-upload-command': 'start',
       'x-goog-upload-header-content-length': String(byteLength),
     },
     body: `File name: ${name}`,
   }, reqOpts)
-  const uploadUrl = start.headers.get('x-goog-upload-url')
-  await start.body?.cancel?.().catch(() => {})
-  if (!start.ok) throw classifyHttpError(start.status, '', 'image upload')
-  if (uploadUrl === null) {
-    throw new GeminiWebError(`image upload refused (HTTP ${start.status})`, CODES.SERVER)
+  if (!start.ok) {
+    discard(start.body)
+    throw classifyHttpError(start.status, '', 'image upload start')
   }
-  const done = await request(uploadUrl, {
+  const uploadUrl = start.headers.get('x-goog-upload-url')
+  if (!uploadUrl) {
+    const body = await readTextWithTimeout(start, 'image upload start', signal, MAX_ERROR_CHARS)
+    throw uploadError(body, 'image upload start')
+  }
+  discard(start.body)
+  const target = resolveMediaUrl(uploadUrl, base)
+  const done = await request(target.href, {
     method: 'POST',
     signal,
     headers: {
       ...shared,
+      ...sessionCookieHeaders(target, base, cookies),
       'content-type': 'application/x-www-form-urlencoded;charset=utf-8',
       'x-goog-upload-command': 'upload, finalize',
       'x-goog-upload-offset': '0',
     },
     body: image.data,
   }, { ...reqOpts, tries: 2, timeoutMs: uploadTimeoutMs })
-  const blob = (await readTextWithTimeout(done, 'image upload', signal)).trim()
-  if (!done.ok) throw classifyHttpError(done.status, blob, 'image upload')
-  if (!blob.startsWith('/')) {
-    throw new GeminiWebError(`image upload failed (HTTP ${done.status}): ${blob.slice(0, 160)}`, CODES.SERVER)
+  // A broken error body must not turn a definitive 4xx into a retryable read failure.
+  if (!done.ok) {
+    discard(done.body)
+    throw classifyHttpError(done.status, '', 'image upload finalize')
   }
+  const blob = (await readTextWithTimeout(done, 'image upload finalize', signal)).trim()
+  if (!blob.startsWith('/')) throw uploadError(blob, 'image upload finalize')
   // Exactly the shape the page's own client builds for inner[0][3].
   return [[[blob, 1, null, image.mediaType, randomUUID()], name, null, null, null, null, null, null, [0]]]
 }
@@ -787,92 +877,100 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024
  * The body is `)]}'` then length-prefixed blocks, but the lengths are not
  * reliable, so each block is found by scanning to its balanced closing bracket
  * while preserving parser state across chunks.
- * @param {(frame: unknown[]) => void} onFrame - receives each complete frame.
- * @returns {(chunk: string) => void} push function for decoded chunks.
+ * @param {(frame: unknown[] | undefined) => void} onFrame - undefined marks a dropped frame.
+ * @returns {(chunk: string) => boolean} whether the stream ends between frames.
  */
 function createFrameScanner(onFrame) {
   let parts = []
-  let frameSize = 0
-  let active = false
+  let bytes = 0
   let depth = 0
   let inString = false
   let escaped = false
-  let discarding = false
-  const reset = () => {
-    parts = []
-    frameSize = 0
-    active = false
-    depth = 0
-    inString = false
-    escaped = false
-    discarding = false
-  }
   return (chunk) => {
-    if (!chunk) return
     let i = 0
     while (i < chunk.length) {
-      if (!active) {
-        const found = chunk.indexOf('[', i)
-        if (found < 0) return
-        i = found
-        active = true
-        parts = []
-        frameSize = 0
-        depth = 0
-        inString = false
-        escaped = false
-        discarding = false
+      if (depth === 0) {
+        i = chunk.indexOf('[', i)
+        if (i < 0) break
       }
-      const sliceStart = i
-      let closed = false
-      for (; i < chunk.length; i++) {
-        const character = chunk[i]
+      const start = i
+      while (i < chunk.length) {
+        const character = chunk[i++]
         if (inString) {
           if (escaped) escaped = false
           else if (character === '\\') escaped = true
           else if (character === '"') inString = false
-          continue
-        }
-        if (character === '"') inString = true
+        } else if (character === '"') inString = true
         else if (character === '[') depth++
-        else if (character === ']') {
-          depth--
-          if (depth === 0) {
-            const end = i + 1
-            if (!discarding) {
-              const seg = chunk.slice(sliceStart, end)
-              if (frameSize + seg.length <= MAX_FRAME_BYTES) {
-                parts.push(seg)
-                const raw = parts.length === 1 ? parts[0] : parts.join('')
-                try {
-                  onFrame(JSON.parse(raw))
-                } catch {
-                  // A malformed frame contributes nothing; later frames still carry
-                  // the answer, so it never fails the turn.
-                }
-              }
-            }
-            reset()
-            i = end
-            closed = true
-            break
-          }
-        }
+        else if (character === ']' && --depth === 0) break
       }
-      if (!closed) {
-        if (!discarding) {
-          const seg = chunk.slice(sliceStart)
-          frameSize += seg.length
-          if (frameSize > MAX_FRAME_BYTES) {
-            parts = []
-            discarding = true
-          } else {
-            parts.push(seg)
-          }
-        }
+      // TextDecoder emits whole code points. Count wire bytes, not UTF-16 units.
+      if (bytes <= MAX_FRAME_BYTES) {
+        const part = chunk.slice(start, i)
+        bytes += Buffer.byteLength(part)
+        if (bytes <= MAX_FRAME_BYTES) parts.push(part)
+        else parts = []
       }
+      if (depth !== 0) break
+      let frame
+      if (bytes <= MAX_FRAME_BYTES) {
+        try { frame = JSON.parse(parts.length === 1 ? parts[0] : parts.join('')) } catch { /* skip bad frame */ }
+      }
+      parts = []
+      bytes = 0
+      onFrame(frame)
     }
+    return depth === 0
   }
+}
+
+/** A gateway can return a JSON error object with HTTP 200 instead of RPC frames. */
+function gatewayError(head, what) {
+  let parsed
+  try { parsed = JSON.parse(head) } catch { /* truncated JSON */ }
+  const detail = typeof parsed?.msg === 'string' ? parsed.msg : typeof parsed?.message === 'string' ? parsed.message : head
+  const snippet = detail.slice(0, 200)
+  const code = gatewayCode(parsed)
+  if (code === 413 || isContextOverflowText(detail)) {
+    return new GeminiWebError(`${what} context/payload exceeded: ${snippet}`, CODES.CONTEXT_WINDOW_EXCEEDED)
+  }
+  if (isContentRefusal(detail)) {
+    return new GeminiWebError(`the site's content filter refused this request: ${snippet}`, CODES.CONTENT_REFUSED, { refusedWords: refusedWordsOf(detail) })
+  }
+  if (isHttpFailure(code)) return classifyHttpError(code, snippet, what)
+  const auth = isAuthPayload(code, detail)
+  const classification = auth ? CODES.AUTH : code === 0 ? CODES.UNKNOWN : CODES.SERVER
+  return new GeminiWebError(`${what} returned JSON error: ${snippet}`, classification, { retryable: classification === CODES.SERVER })
+}
+
+/** Stream both RPCs without buffering a second copy of the full conversation. */
+async function readRpcFrames(response, what, signal, onFrame, timeoutMs) {
+  const type = String(response.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase()
+  const htmlError = () => new GeminiWebError(`${what} returned HTML instead of RPC stream (session may have expired)`, CODES.AUTH)
+  if (type === 'text/html' || type === 'application/xhtml+xml') {
+    discard(response.body)
+    throw htmlError()
+  }
+  if (response.body === null) throw new GeminiWebError(`${what} returned no body`, CODES.TRANSPORT, { retryable: true })
+  const scan = createFrameScanner(onFrame)
+  let complete = true
+  let started = false
+  let head = ''
+  await readTextChunks(response, what, signal, chunk => {
+    if (!started) {
+      if (!head) chunk = chunk.trimStart()
+      if (!chunk) return
+      if (!head && chunk.startsWith('<')) throw htmlError()
+      if (head || chunk.startsWith('{')) {
+        head += chunk.slice(0, MAX_ERROR_CHARS - head.length)
+        return head.length === MAX_ERROR_CHARS
+      }
+      started = true
+    }
+    complete = scan(chunk)
+  }, timeoutMs)
+  if (head) throw gatewayError(head, what)
+  return complete
 }
 
 /**
@@ -973,6 +1071,118 @@ export function extractMedia(candidate, ids = {}) {
   return items
 }
 
+/** Maximum consecutive transient poll failures before aborting `hNvQHb` polling early. */
+const MAX_POLL_ERRORS = 3
+
+/** Once the site has assigned a background job, only the status lookup is
+ * repeatable. DSH retries by failure code, even for a non-retryable error. */
+function acceptedJobError(error) {
+  const code = isRetryable(error) || error.code === CODES.CONTEXT_WINDOW_EXCEEDED ? CODES.UNKNOWN : error.code
+  const failure = new GeminiWebError(`Background job accepted, but its result could not be confirmed: ${error.message}`, code,
+    { cause: error, upstreamCode: error.upstreamCode })
+  failure.jobAccepted = true
+  return failure
+}
+
+/** One budget covers sleep, header retries and body reads. Caller aborts always propagate. */
+async function withPollDeadline(signal, timeoutMs, poll) {
+  signal?.throwIfAborted()
+  if (timeoutMs <= 0) return undefined
+  const deadline = new AbortController()
+  const timer = setTimeout(() => deadline.abort(), timeoutMs)
+  try {
+    return await poll(signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal)
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (!deadline.signal.aborted) throw error
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Poll only the two newest turns, carrying refreshed cookies within this turn. */
+async function pollPendingTurn(session, { conv, resp, language, pendingNotice }, signal, options) {
+  const { base, tokens } = session
+  const body = new URLSearchParams({
+    at: tokens.at,
+    'f.req': JSON.stringify([[['hNvQHb', JSON.stringify([conv, 2, null, 1, [1], [4], null, 1]), null, 'generic']]]),
+  }).toString()
+  let consecutiveErrors = 0
+  for (;;) {
+    await sleep(options.pollIntervalMs ?? MEDIA_POLL_MS, signal)
+    const url = `${base}${BATCHEXECUTE_PATH}?rpcids=hNvQHb&bl=${encodeURIComponent(tokens.bl)}&f.sid=${encodeURIComponent(tokens.fsid)}`
+      + `&hl=${encodeURIComponent(language || 'en')}&_reqid=${Math.floor(100000 + Math.random() * 900000)}&rt=c`
+    let parsed, fault
+    try {
+      const response = await request(url, {
+        method: 'POST',
+        signal,
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded;charset=utf-8',
+          'user-agent': UA,
+          cookie: cookieHeader(session.cookies),
+          origin: base,
+          referer: `${base}/app/`,
+          'x-same-domain': '1',
+        },
+        body,
+      }, { tries: 2, timeoutMs: 25_000, fetch: options.fetch })
+      updateResponseCookies(session, response)
+      if (!response.ok) {
+        discard(response.body)
+        const error = classifyHttpError(response.status, '', 'hNvQHb')
+        if (error.code !== CODES.AUTH && !isRetryable(error)) return undefined
+        throw error
+      }
+      const complete = await readRpcFrames(response, 'hNvQHb', signal, frame => {
+        if (!frame) {
+          parsed = undefined
+          return
+        }
+        for (const row of frame) {
+          if (!Array.isArray(row)) continue
+          if (row[0] !== 'er' && !(row[0] === 'wrb.fr' && row[1] === 'hNvQHb')) continue
+          const error = rpcFault(row)
+          if (error) {
+            fault = error
+            parsed = undefined
+          } else if (row[0] === 'wrb.fr' && typeof row[2] === 'string') {
+            try { parsed = JSON.parse(row[2]) } catch { parsed = undefined }
+            if (Array.isArray(parsed?.[0])) fault = undefined
+          }
+        }
+      })
+      if (!complete) parsed = undefined
+    } catch (error) {
+      if (signal.aborted || !isRetryable(error)) throw error
+      parsed = undefined
+    }
+    if (!Array.isArray(parsed?.[0])) {
+      if (fault) {
+        const error = classifyUpstreamError(fault)
+        if (error.code === CODES.AUTH) throw error
+        if (!isRetryable(error)) return undefined
+      }
+      if (++consecutiveErrors >= MAX_POLL_ERRORS) return undefined
+      continue
+    }
+    consecutiveErrors = 0
+    const turns = parsed[0]
+    const turn = resp
+      ? (turns.find(t => t?.[0]?.[1] === resp) ?? (turns[0]?.[0]?.[1] ? undefined : turns[0]))
+      : turns[0]
+    if (turn?.[0]?.[0] && turn[0][0] !== conv) continue
+    const candidate = turn?.[3]?.[0]?.[0]
+    if (!Array.isArray(candidate)) continue
+    const rcid = typeof candidate[0] === 'string' && candidate[0].length > 0 ? candidate[0] : undefined
+    const text = answerOf(candidate)
+    const media = extractMedia(candidate, { cid: conv, rid: resp, rcid })
+    const trimmed = text.trim()
+    if (media.length > 0 || (trimmed && trimmed !== pendingNotice)) return { text, media, rcid }
+  }
+}
+
 /**
  * Call StreamGenerate and decode the turn as it arrives.
  *
@@ -982,126 +1192,14 @@ export function extractMedia(candidate, ids = {}) {
  * idle gap fails it instead of leaving the caller blank.
  * @param {{ base: string, cookies: string[], tokens: { at: string, fsid: string, bl: string } }} session - the live session.
  * @param {{ inner: unknown[], mode: number, level: number, language: string }} payload - the request.
- * @param {(update: { steps: string[], text: string }) => void} [onGrow] - called on every growth.
+ * @param {(update: { steps: string[], text: string, media: ReturnType<typeof extractMedia>, jobAccepted?: boolean }, cookies: string[], cookieUpdates?: string[]) => void} [onGrow] - request-local jar and response delta.
  * @param {AbortSignal} [signal] - cancellation.
- * @returns {Promise<{ text: string, steps: string[], conv?: string, resp?: string, rcid?: string, media: ReturnType<typeof extractMedia> }>} the settled turn.
+ * @param {typeof fetch} [fetchImpl] - injected transport.
+ * @param {{ headerTimeoutMs?: number, pollIntervalMs?: number, pollTimeoutMs?: number }} [options] - deadlines and polling.
+ * @returns {Promise<{ text: string, steps: string[], conv?: string, resp?: string, rcid?: string, media: ReturnType<typeof extractMedia>, cookies?: string[], cookieUpdates?: string[], pending?: boolean, jobAccepted?: boolean }>} the settled turn.
  */
-/** Maximum consecutive transient poll failures before aborting `hNvQHb` polling early. */
-const MAX_POLL_ERRORS = 3
-
-/**
- * Poll `batchexecute` (`hNvQHb`) until an asynchronous generation turn (e.g. Veo
- * video) settles with answer text or generated media.
- */
-async function pollPendingTurn(session, { conv, resp, language }, signal, options = {}) {
-  const { base, cookies, tokens } = session
-  const pollIntervalMs = options.pollIntervalMs ?? MEDIA_POLL_MS
-  const pollTimeoutMs = options.pollTimeoutMs ?? ASYNC_POLL_TIMEOUT_MS
-  const fetchImpl = options.fetch
-  const startedAt = Date.now()
-  let consecutiveErrors = 0
-  for (;;) {
-    await sleep(pollIntervalMs, signal)
-    signal?.throwIfAborted()
-    const url = `${base}${BATCHEXECUTE_PATH}?rpcids=hNvQHb&bl=${encodeURIComponent(tokens.bl)}&f.sid=${encodeURIComponent(tokens.fsid)}`
-      + `&hl=${encodeURIComponent(language || 'en')}&_reqid=${Math.floor(100000 + Math.random() * 900000)}&rt=c`
-    let response
-    try {
-      response = await request(url, {
-        method: 'POST',
-        signal,
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded;charset=utf-8',
-          'user-agent': UA,
-          cookie: cookieHeader(cookies),
-          origin: base,
-          referer: `${base}/app/`,
-          'x-same-domain': '1',
-        },
-        body: new URLSearchParams({
-          at: tokens.at,
-          // Fetch only the 2 newest turns instead of 10 (avoids downloading multi-MB history every 5s).
-          'f.req': JSON.stringify([[['hNvQHb', JSON.stringify([conv, 2, null, 1, [1], [4], null, 1]), null, 'generic']]]),
-        }).toString(),
-      }, { tries: 2, timeoutMs: 25_000, ...fetchImpl ? { fetch: fetchImpl } : {} })
-    } catch (error) {
-      if (signal?.aborted) throw error
-      if (!isRetryable(error)) throw error
-      if (++consecutiveErrors >= MAX_POLL_ERRORS || Date.now() - startedAt >= pollTimeoutMs) return undefined
-      continue
-    }
-    if (response.status === 401 || response.status === 403) {
-      await response.body?.cancel?.().catch(() => {})
-      throw new GeminiWebError(`hNvQHb unauthorized (HTTP ${response.status})`, CODES.AUTH)
-    }
-    if (!response.ok) {
-      await response.body?.cancel?.().catch(() => {})
-      // Non-retryable 4xx (e.g. HTTP 400 er frame / 404) will not recover by polling for 240s.
-      if (response.status !== 408 && response.status !== 429 && response.status < 500) return undefined
-      if (++consecutiveErrors >= MAX_POLL_ERRORS || Date.now() - startedAt >= pollTimeoutMs) return undefined
-      continue
-    }
-    const rawType = String(response.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase()
-    if (rawType === 'text/html' || rawType === 'application/xhtml+xml') {
-      await response.body?.cancel?.().catch(() => {})
-      throw new GeminiWebError('hNvQHb returned HTML instead of RPC response (session may have expired)', CODES.AUTH)
-    }
-    let raw
-    try {
-      raw = await readTextWithTimeout(response, 'hNvQHb', signal)
-    } catch (error) {
-      if (signal?.aborted) throw error
-      if (!isRetryable(error)) throw error
-      if (++consecutiveErrors >= MAX_POLL_ERRORS || Date.now() - startedAt >= pollTimeoutMs) return undefined
-      continue
-    }
-    let parsed
-    let rpcError
-    const scan = createFrameScanner((frame) => {
-      for (const row of frame) {
-        if (!Array.isArray(row)) continue
-        if (row[0] === 'er') {
-          rpcError = { code: typeof row[5] === 'number' ? row[5] : 0, er: true }
-          continue
-        }
-        if (row[0] === 'wrb.fr' && row[1] === 'hNvQHb') {
-          if (typeof row[2] === 'string') {
-            try { parsed = JSON.parse(row[2]) } catch { /* ignore malformed row */ }
-          } else if (Array.isArray(row[5]) && typeof row[5][0] === 'number') {
-            rpcError = { code: row[5][0], er: false }
-          }
-        }
-      }
-    })
-    scan(raw)
-    if (parsed === undefined) {
-      if (rpcError !== undefined) {
-        if (rpcError.code === 401 || rpcError.code === 403 || rpcError.code === CODE_UNAUTHENTICATED) {
-          throw new GeminiWebError(`hNvQHb upstream error ${rpcError.code}`, CODES.AUTH)
-        }
-        const transient = rpcError.code === 429 || rpcError.code === CODE_RATE_LIMIT || rpcError.code === CODE_RESOURCE_EXHAUSTED || rpcError.code === CODE_DEADLINE_EXCEEDED || rpcError.code === CODE_INTERNAL || rpcError.code === CODE_UNAVAILABLE || (rpcError.code >= 500 && rpcError.code < 600)
-        if (!transient) return undefined
-      }
-      if (++consecutiveErrors >= MAX_POLL_ERRORS || Date.now() - startedAt >= pollTimeoutMs) return undefined
-      continue
-    }
-    consecutiveErrors = 0
-    const turns = Array.isArray(parsed?.[0]) ? parsed[0] : []
-    const turn = resp
-      ? (turns.find((t) => t?.[0]?.[1] === resp) ?? (turns[0]?.[0]?.[1] ? undefined : turns[0]))
-      : turns[0]
-    const candidate = turn?.[3]?.[0]?.[0]
-    if (Array.isArray(candidate)) {
-      const rcid = typeof candidate[0] === 'string' && candidate[0].length > 0 ? candidate[0] : undefined
-      const text = answerOf(candidate)
-      const media = extractMedia(candidate, { cid: conv, rid: resp, rcid })
-      if (media.length > 0 || text.length > 0) return { text, media, rcid }
-    }
-    if (Date.now() - startedAt >= pollTimeoutMs) return undefined
-  }
-}
-
 export async function streamTurn(session, payload, onGrow, signal, fetchImpl, options = {}) {
+  signal?.throwIfAborted()
   const { base, cookies, tokens } = session
   const url = `${base}${RPC_PATH}?bl=${encodeURIComponent(tokens.bl)}&f.sid=${encodeURIComponent(tokens.fsid)}`
     + `&hl=${encodeURIComponent(payload.language)}&_reqid=${Math.floor(100000 + Math.random() * 900000)}&rt=c`
@@ -1136,18 +1234,12 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
     body,
   }, { tries: 1, timeoutMs: headerTimeoutMs, returnServerError: true, ...fetchImpl ? { fetch: fetchImpl } : {} })
   if (!response.ok) {
-    const body = await readTextWithTimeout(response, 'StreamGenerate', signal).catch(() => '')
+    const body = await readTextWithTimeout(response, 'StreamGenerate', signal)
     if (signal?.aborted) throw abortErrorOf(signal)
     throw classifyHttpError(response.status, body, 'StreamGenerate', { checkFilter: true, checkOverflow: true })
   }
-  const rawType = String(response.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase()
-  if (rawType === 'text/html' || rawType === 'application/xhtml+xml') {
-    await response.body?.cancel?.().catch(() => {})
-    throw new GeminiWebError('StreamGenerate returned HTML instead of RPC stream (session may have expired)', CODES.AUTH)
-  }
-  if (response.body === null) throw new GeminiWebError('StreamGenerate returned no body', CODES.TRANSPORT, { retryable: true })
-  const incomingCookies = typeof response.headers?.getSetCookie === 'function' ? cookiePairs(response) : []
-  const updatedCookies = incomingCookies.length > 0 ? mergeCookies(session.cookies, incomingCookies) : undefined
+  const turnSession = { base, tokens, cookies }
+  updateResponseCookies(turnSession, response)
 
   let text = ''
   let steps = []
@@ -1156,39 +1248,37 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
   let rcid
   let upstream
   let pendingNotice
-  let rawHead = ''
+  let malformed = false
+  const emit = (media, confirmed = false) => {
+    // Status text between acceptance and a broken trailer is provisional.
+    // Keep streaming step titles and prefetch media while it settles.
+    const update = pendingNotice && conv ? { steps, text: confirmed ? text : '', media, jobAccepted: true } : { steps, text, media }
+    onGrow?.(update, turnSession.cookies, turnSession.cookieUpdates)
+    signal?.throwIfAborted()
+  }
   const mediaByUrl = new Map()
   const handle = (frame) => {
+    if (!frame) {
+      malformed = true
+      return
+    }
     for (const row of frame) {
       if (!Array.isArray(row)) continue
-      if (row[0] === 'er') {
-        const code = typeof row[5] === 'number' ? row[5] : undefined
-        if (code !== undefined) {
-          upstream = {
-            code,
-            message: typeof row[6] === 'string' ? row[6].slice(0, 160) : `batchexecute error ${code}`,
-            er: true,
-          }
-        }
+      const fault = rpcFault(row)
+      if (fault) {
+        // A legacy er 500 trailer can follow a complete candidate. Do not
+        // clear damage, earlier errors or subsequent reader failures.
+        if (fault.er && fault.code === 500 && (text.trim() || mediaByUrl.size)
+          && !isContextOverflowText(fault.message) && !isContentRefusal(fault.message)) continue
+        upstream = fault
         continue
       }
-      if (row[0] !== 'wrb.fr') continue
-      if (typeof row[2] !== 'string') {
-        const match = JSON.stringify(row).match(/BardErrorInfo[^[]*\[(\d+)[^"\]]*"([^"]+)"/)
-        if (match) {
-          upstream = { code: Number(match[1]), message: match[2] }
-        } else if (Array.isArray(row[5]) && typeof row[5][0] === 'number') {
-          const msg = typeof row[6] === 'string'
-            ? row[6]
-            : (typeof row[5][1] === 'string' ? row[5][1] : 'upstream error')
-          upstream = { code: row[5][0], message: msg.slice(0, 160) }
-        }
-        continue
-      }
+      if (row[0] !== 'wrb.fr' || typeof row[2] !== 'string') continue
       let data
       try {
         data = JSON.parse(row[2])
       } catch {
+        malformed = true
         continue
       }
       if (Array.isArray(data?.[1])) {
@@ -1200,7 +1290,7 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
         pendingNotice = asyncInfo[0].trim()
         if (!steps.includes(pendingNotice)) {
           steps = [...steps, pendingNotice]
-          onGrow?.({ steps, text, media: [] })
+          emit([])
         }
       }
       const candidate = data?.[4]?.[0]
@@ -1212,7 +1302,14 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
         mediaByUrl.set(item.url, item)
       }
       const titles = stepsOf(candidate)
-      const answer = answerOf(candidate)
+      const rawAnswer = answerOf(candidate)
+      const answer = pendingNotice && rawAnswer.trim() === pendingNotice ? '' : rawAnswer
+      // A later usable candidate can recover from an earlier bad row. An error
+      // after the last usable candidate must not silently commit partial text.
+      if ((upstream || malformed) && (answer.trim() || newMedia.length > 0)) {
+        upstream = undefined
+        malformed = false
+      }
       const nextSteps = titles.length > steps.length
         || (titles.length === steps.length && titles.length > 0 && titles[titles.length - 1].length > steps[steps.length - 1].length)
         ? titles
@@ -1221,106 +1318,61 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
       if (nextSteps === steps && nextText === text && newMedia.length === 0) continue
       steps = nextSteps
       text = nextText
-      onGrow?.({ steps, text, media: newMedia })
+      emit(newMedia)
     }
   }
 
-  const scan = createFrameScanner(handle)
-  const decoder = new TextDecoder()
-  const reader = response.body.getReader()
-  let idle = false
-  const onAbort = () => { void reader.cancel().catch(() => {}) }
-  signal?.addEventListener('abort', onAbort, { once: true })
+  let complete = false
   try {
-    for (;;) {
-      // One idle deadline per read: a turn that stopped talking is already lost.
-      const timer = setTimeout(() => {
-        idle = true
-        void reader.cancel().catch(() => {})
-      }, STALL_MS)
-      let outcome
-      try {
-        outcome = await reader.read()
-      } finally {
-        clearTimeout(timer)
-      }
-      if (outcome.done) break
-      const decoded = decoder.decode(outcome.value, { stream: true })
-      if (rawHead.length < 512) rawHead += decoded.slice(0, 512 - rawHead.length)
-      scan(decoded)
-    }
-    if (!idle && !signal?.aborted) {
-      const tail = decoder.decode()
-      if (rawHead.length < 512) rawHead += tail.slice(0, 512 - rawHead.length)
-      scan(tail)
-    }
+    complete = await readRpcFrames(response, 'StreamGenerate', signal, handle, STALL_MS)
   } catch (error) {
-    if (signal?.aborted) throw abortErrorOf(signal, error)
-    if (idle) throw new GeminiWebError(`upstream stream stalled for ${STALL_MS}ms`, CODES.TIMEOUT, { retryable: true })
-    // A cancelled reader surfaces whatever the socket did; the turn is unusable
-    // either way, so a reset leaves as a retryable transport failure.
-    throw new GeminiWebError(`stream broke: ${causeDetail(error)}`, CODES.TRANSPORT, { cause: error, retryable: true })
-  } finally {
-    signal?.removeEventListener('abort', onAbort)
-    reader.releaseLock?.()
+    signal?.throwIfAborted()
+    if (!(error instanceof ResponseReadError)) throw error
+    // Never resubmit a known background job after a broken socket. A normal
+    // partial answer still fails, even when it arrived in a complete frame.
+    if (!upstream && !(pendingNotice && conv)) throw error
   }
-  if (signal?.aborted) throw abortErrorOf(signal)
-  if (idle) throw new GeminiWebError(`upstream stream stalled for ${STALL_MS}ms`, CODES.TIMEOUT, { retryable: true })
-  if (upstream !== undefined && text.length === 0 && mediaByUrl.size === 0) {
-    throw classifyUpstreamError(upstream)
+  signal?.throwIfAborted()
+  // An acknowledgement survives an intervening progress candidate or a
+  // repeated notice. Polling eligibility and safe resubmission are distinct.
+  const jobAccepted = Boolean(pendingNotice && conv)
+  const damaged = !complete || malformed
+  const pending = pendingNotice && !mediaByUrl.size && (damaged || !text.trim() || text.trim() === pendingNotice)
+  if (upstream !== undefined) {
+    const error = classifyUpstreamError(upstream)
+    throw jobAccepted ? acceptedJobError(error) : error
   }
-  if (text.length === 0 && mediaByUrl.size === 0 && pendingNotice !== undefined && conv !== undefined) {
-    const settled = await pollPendingTurn(session, { conv, resp, language: payload.language }, signal, {
-      fetch: fetchImpl,
-      pollIntervalMs: options?.pollIntervalMs,
-      pollTimeoutMs: options?.pollTimeoutMs,
-    })
-    if (settled !== undefined) {
+  // A confirmed background job can still be resolved by ID after a broken
+  // trailer. Replaying StreamGenerate here would submit a duplicate job.
+  if (damaged && !jobAccepted) {
+    throw new GeminiWebError('StreamGenerate ended with an incomplete or invalid frame', CODES.TRANSPORT, { retryable: true })
+  }
+  if (pending) {
+    let settled
+    if (conv) {
+      const job = { conv, resp, language: payload.language, pendingNotice }
+      const pollOptions = { fetch: fetchImpl, pollIntervalMs: options?.pollIntervalMs }
+      try {
+        settled = await withPollDeadline(signal, options?.pollTimeoutMs ?? ASYNC_POLL_TIMEOUT_MS,
+          pollSignal => pollPendingTurn(turnSession, job, pollSignal, pollOptions))
+      } catch (error) {
+        signal?.throwIfAborted()
+        throw error instanceof GeminiWebError ? acceptedJobError(error) : error
+      }
+    }
+    signal?.throwIfAborted()
+    if (settled) {
       rcid = settled.rcid || rcid
       text = settled.text
-      const newMedia = []
-      for (const item of settled.media) {
-        if (!mediaByUrl.has(item.url)) newMedia.push(item)
-        mediaByUrl.set(item.url, item)
-      }
-      if (text.length > 0 || newMedia.length > 0) {
-        onGrow?.({ steps, text, media: newMedia })
-      }
+      for (const item of settled.media) mediaByUrl.set(item.url, item)
+      emit(settled.media, true)
     } else {
-      // Timed out waiting for background generation; surface Gemini's status
-      // message instead of failing as empty and re-triggering another job.
       text = pendingNotice
     }
-  }
-  if (text.length === 0 && steps.length === 0 && mediaByUrl.size === 0) {
-    const trimmedHead = rawHead.trimStart()
-    if (trimmedHead.startsWith('<')) {
-      throw new GeminiWebError('StreamGenerate returned HTML instead of RPC stream (session may have expired)', CODES.AUTH)
-    }
-    if (trimmedHead.startsWith('{')) {
-      let parsed
-      try { parsed = JSON.parse(trimmedHead) } catch { /* truncated JSON */ }
-      const detail = typeof parsed?.msg === 'string'
-        ? parsed.msg
-        : typeof parsed?.message === 'string'
-          ? parsed.message
-          : trimmedHead.slice(0, 160)
-      if (parsed?.code === 413 || isContextOverflowText(detail)) {
-        throw new GeminiWebError(`StreamGenerate context/payload exceeded: ${detail}`, CODES.CONTEXT_WINDOW_EXCEEDED)
-      }
-      if (isContentRefusal(detail)) {
-        throw new GeminiWebError(`the site's content filter refused this request: ${detail}`, CODES.CONTENT_REFUSED, { refusedWords: refusedWordsOf(detail) })
-      }
-      if (parsed?.code === 429) {
-        throw new GeminiWebError(`StreamGenerate rate limited: ${detail}`, CODES.RATE_LIMIT, { retryable: true })
-      }
-      const isAuth = isAuthPayload(parsed?.code, detail)
-      throw new GeminiWebError(
-        `StreamGenerate returned JSON error: ${detail}`,
-        isAuth ? CODES.AUTH : CODES.SERVER,
-        { retryable: !isAuth },
-      )
-    }
+  } else if (jobAccepted && text) {
+    // The final candidate arrived on the original stream. Its media was
+    // already announced for prefetch while we waited for a clean trailer.
+    emit([], true)
   }
   return {
     text,
@@ -1329,7 +1381,9 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
     resp,
     rcid,
     media: [...mediaByUrl.values()],
-    ...(updatedCookies === undefined ? {} : { cookies: updatedCookies }),
+    ...(jobAccepted ? { jobAccepted: true } : {}),
+    ...(pending && text === pendingNotice && !mediaByUrl.size ? { pending: true } : {}),
+    ...(turnSession.cookieUpdates ? { cookies: turnSession.cookies, cookieUpdates: turnSession.cookieUpdates } : {}),
   }
 }
 
@@ -1430,9 +1484,9 @@ export function resolveMediaUrl(rawUrl, base) {
  * @returns {string} upgraded URL or the original URL.
  */
 export function fullSizeImageUrl(url) {
+  if (url.includes('?')) return url
   if (url.includes('=s1024-rj')) return url.replace('=s1024-rj', '=s2048-rj')
   if (url.includes('=s2048-rj') || url.includes('=s0') || url.includes('=d')) return url
-  if (url.includes('?')) return url
   try {
     const parsed = new URL(url)
     if (/(?:^|\.)(?:googleusercontent|ggpht)\.com$/i.test(parsed.hostname) || /\/gg(?:-dl)?\//i.test(parsed.pathname)) {
@@ -1444,59 +1498,34 @@ export function fullSizeImageUrl(url) {
   return url
 }
 
-/** Whether session cookies should be sent when downloading from `target`. */
-function shouldAttachCookies(target, base) {
-  try {
-    if (base && target.origin === new URL(base).origin) return true
-  } catch {
-    // ignore invalid base
-  }
-  return /(?:^|\.)(?:google|googleusercontent|gstatic)\.com$/i.test(target.hostname)
+/** The configured site's cookie jar belongs to that origin alone. External
+ * upload and download URLs must work with their own authorization. */
+function sessionCookieHeaders(target, base, cookies) {
+  return cookies.length && base && target.origin === new URL(base).origin ? { cookie: cookieHeader(cookies) } : {}
 }
 
 /** Read a bounded binary response body so a runaway stream cannot exhaust memory. */
 async function readBoundedBytes(response, maxBytes, signal) {
   const lengthHeader = Number(response.headers.get('content-length'))
   if (Number.isFinite(lengthHeader) && lengthHeader > maxBytes) {
-    await response.body?.cancel?.().catch(() => {})
+    discard(response.body)
     throw new GeminiWebError(`media file exceeds ${maxBytes} byte limit`, CODES.SERVER)
   }
   if (response.body === null || typeof response.body?.getReader !== 'function') {
+    signal?.throwIfAborted()
     const buf = new Uint8Array(await response.arrayBuffer())
+    signal?.throwIfAborted()
     if (buf.byteLength > maxBytes) throw new GeminiWebError(`media file exceeds ${maxBytes} byte limit`, CODES.SERVER)
     return buf
   }
-  const reader = response.body.getReader()
   const chunks = []
   let total = 0
-  let idle = false
-  const onAbort = () => { void reader.cancel().catch(() => {}) }
-  signal?.addEventListener('abort', onAbort, { once: true })
-  try {
-    for (;;) {
-      const timer = setTimeout(() => { idle = true; void reader.cancel().catch(() => {}) }, BODY_READ_IDLE_MS)
-      let outcome
-      try { outcome = await reader.read() } finally { clearTimeout(timer) }
-      if (signal?.aborted) throw abortErrorOf(signal)
-      if (idle) throw new GeminiWebError(`media download stalled for ${BODY_READ_IDLE_MS}ms`, CODES.TIMEOUT, { retryable: true })
-      const { done, value } = outcome
-      if (done) break
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {})
-        throw new GeminiWebError(`media file exceeds ${maxBytes} byte limit`, CODES.SERVER)
-      }
-      chunks.push(value)
-    }
-  } catch (error) {
-    if (error instanceof GeminiWebError) throw error
-    if (signal?.aborted) throw abortErrorOf(signal, error)
-    if (idle) throw new GeminiWebError(`media download stalled for ${BODY_READ_IDLE_MS}ms`, CODES.TIMEOUT, { retryable: true })
-    throw new GeminiWebError(`media download failed: ${causeDetail(error)}`, CODES.TRANSPORT, { cause: error, retryable: true })
-  } finally {
-    signal?.removeEventListener('abort', onAbort)
-    reader.releaseLock?.()
-  }
+  await readChunks(response, 'media download', signal, value => {
+    total += value.byteLength
+    if (total > maxBytes) throw new GeminiWebError(`media file exceeds ${maxBytes} byte limit`, CODES.SERVER)
+    chunks.push(value)
+  })
+  if (chunks.length === 1) return chunks[0]
   const out = new Uint8Array(total)
   let offset = 0
   for (const chunk of chunks) {
@@ -1529,14 +1558,14 @@ export async function downloadMedia(session, item, signal, options = {}) {
     ? [...new Set([fullSizeImageUrl(resolved.href), resolved.href])]
     : [resolved.href]
 
-  const fetchOnce = async (href) => {
+  const fetchOnce = async (href, requestSignal) => {
     const target = resolveMediaUrl(href, base)
     const headers = {
       'user-agent': UA,
       ...base ? { referer: `${base}/` } : {},
-      ...cookies.length > 0 && shouldAttachCookies(target, base) ? { cookie: cookieHeader(cookies) } : {},
+      ...sessionCookieHeaders(target, base, cookies),
     }
-    return request(target.href, { method: 'GET', signal, headers }, {
+    return request(target.href, { method: 'GET', signal: requestSignal, headers }, {
       tries: 2,
       timeoutMs: 30_000,
       ...fetchImpl ? { fetch: fetchImpl } : {},
@@ -1548,61 +1577,62 @@ export async function downloadMedia(session, item, signal, options = {}) {
     const href = candidateUrls[i]
     const hasFallback = i + 1 < candidateUrls.length
     const startedAt = Date.now()
-    for (;;) {
-      signal?.throwIfAborted()
-      let response
-      try {
-        response = await fetchOnce(href)
-      } catch (error) {
-        if (signal?.aborted) throw error
-        if (hasFallback) {
-          lastError = error
-          break
-        }
-        throw error
-      }
+    let response
+    try {
+      response = await fetchOnce(href, signal)
       if (response.status === 206 && (item.kind === 'video' || item.kind === 'audio')) {
-        await response.body?.cancel?.().catch(() => {})
-        if (Date.now() - startedAt >= pollTimeoutMs) {
-          throw new GeminiWebError(`media ${item.kind} timed out while still generating (HTTP 206)`, CODES.TIMEOUT, { retryable: true })
-        }
-        await sleep(pollIntervalMs, signal)
-        continue
+        discard(response.body)
+        // Stop the generation deadline at the final headers. Downloading a large
+        // ready file can legitimately take longer and has its own idle timeout.
+        const remaining = pollTimeoutMs - (Date.now() - startedAt)
+        response = await withPollDeadline(signal, remaining, async pollSignal => {
+          for (;;) {
+            await sleep(pollIntervalMs, pollSignal)
+            const next = await fetchOnce(href, pollSignal)
+            if (next.status !== 206) return next
+            discard(next.body)
+          }
+        })
+        if (!response) throw new GeminiWebError(`media ${item.kind} timed out while still generating (HTTP 206)`, CODES.TIMEOUT, { retryable: true })
       }
-      if (!response.ok) {
-        await response.body?.cancel?.().catch(() => {})
-        if (response.status === 401 || response.status === 403 || response.status === 429 || response.status === 408) {
-          throw classifyHttpError(response.status, '', 'media download')
-        }
-        lastError = classifyHttpError(response.status, '', 'media download')
-        // Fall back to the next candidate URL (e.g. raw image URL when =s2048-rj is rejected).
-        break
-      }
-      const rawType = String(response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
-      if (rawType === 'text/html' || rawType === 'application/xhtml+xml') {
-        await response.body?.cancel?.().catch(() => {})
-        throw new GeminiWebError('media download returned HTML instead of binary data (session may have expired)', CODES.AUTH)
-      }
-      let data
-      try {
-        data = await readBoundedBytes(response, maxBytes, signal)
-        if (data.byteLength === 0) {
-          throw new GeminiWebError('media download returned empty body', CODES.EMPTY)
-        }
-      } catch (error) {
-        if (signal?.aborted) throw error
-        if (hasFallback) {
-          lastError = error
-          break
-        }
-        throw error
-      }
-      const fallback = KIND_DEFAULTS[item.kind] ?? KIND_DEFAULTS.image
-      const sniffed = sniffMediaType(data, item.kind)
-      const mediaType = sniffed ?? (rawType && rawType !== 'application/octet-stream' ? rawType : fallback.mediaType)
-      const ext = MIME_EXTENSIONS[mediaType] ?? fallback.ext
-      return { data, mediaType, ext, url: href }
+    } catch (error) {
+      if (signal?.aborted || !hasFallback) throw error
+      lastError = error
+      continue
     }
+    if (!response.ok) {
+      discard(response.body)
+      lastError = classifyHttpError(response.status, '', 'media download')
+      if (response.status === 401 || response.status === 403 || response.status === 429 || response.status === 408) throw lastError
+      continue
+    }
+    const rawType = String(response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
+    if (rawType === 'text/html' || rawType === 'application/xhtml+xml') {
+      discard(response.body)
+      throw new GeminiWebError('media download returned HTML instead of binary data (session may have expired)', CODES.AUTH)
+    }
+    let data, sniffed
+    try {
+      data = await readBoundedBytes(response, maxBytes, signal)
+      if (data.byteLength === 0) throw new GeminiWebError('media download returned empty body', CODES.EMPTY)
+      sniffed = sniffMediaType(data, item.kind)
+      // Some gateways retain the original image MIME type on a JSON error.
+      if (!sniffed) {
+        const head = new TextDecoder().decode(data.subarray(0, 256)).trimStart()
+        if (rawType === 'application/json' || rawType.endsWith('+json') || rawType.startsWith('text/')
+          || /^\{\s*"/.test(head) || /^<(?:!doctype html|html)\b/i.test(head)) {
+          throw new GeminiWebError('media download returned a text response instead of binary data', CODES.MALFORMED)
+        }
+      }
+    } catch (error) {
+      if (signal?.aborted || !hasFallback) throw error
+      lastError = error
+      continue
+    }
+    const fallback = KIND_DEFAULTS[item.kind] ?? KIND_DEFAULTS.image
+    const mediaType = sniffed ?? (rawType && rawType !== 'application/octet-stream' ? rawType : fallback.mediaType)
+    const ext = MIME_EXTENSIONS[mediaType] ?? fallback.ext
+    return { data, mediaType, ext, url: href }
   }
   throw lastError ?? new GeminiWebError('media download failed', CODES.SERVER)
 }

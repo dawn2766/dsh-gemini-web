@@ -1,18 +1,15 @@
-Connect a self-hosted or third-party Gemini Web site directly to DeepSeek Harness as a native model provider (`Gemini-Web`). Requests run in-process over the site's HTTP protocol with no gateway and no local port.
+Connect a compatible Gemini website to DeepSeek Harness as the native `Gemini-Web` provider. DSH contacts the configured site directly with no extra gateway.
 
-### Highlights
+### Get started
 
-- **Native models**: Provides `gemini-auto`, `gemini-helium`, and `gemini-neon`, with Low / Medium / High thinking levels.
-- **Rich sessions**: Streams responses and thinking steps, reuses multi-turn threads, supports image inputs and generated media display, and bridges tool calls.
-- **Local credentials**: Site URL, account credentials, and session cookies stay in this machine's credential store and are reused across restarts.
-- **Resilient recovery**: Heals expired sessions, switches cars with typed cooldowns, respells content-filter hits, and fails fast on persistent canned refusals.
+Enter the site origin, user name and password below, then choose **Save and connect**. Select `gemini-auto`, `gemini-helium` or `gemini-neon` in chat. Helium and Neon offer low, medium and high thinking levels.
 
-### Quick start
+### Conversations and files
 
-Enter your site address, user name, and password in **Settings** below and click **Save and connect**. Once connected, pick a `Gemini-Web` model in the chat model selector.
+- Stream answers and available thinking step titles, use tools, and attach images, PDFs, audio and video. Generated media goes into `gemini-media/` in the workspace.
+- Switch models mid-conversation. On takeover the plugin replays the history DSH retained. Long conversations may require additional summary requests. Matching follow-ups send only new input.
+- The default context window is 400,000 tokens with 128,000 reserved for output. The site supplies no exact count. The plugin stops answer and tool text locally at an estimated four UTF-8 bytes per token.
 
-### Notes
+### Data and account
 
-- This is not the official Gemini API; availability, quotas, and features depend on the connected site.
-- Credentials are stored only on this machine and are never bundled with the plugin.
-- Defaults to a 400K context window (configurable in Settings below); oversized replays surface as context-window errors so the harness can compact.
+Choose a site you trust. Its web protocol, availability and quotas govern this connection. The site receives login details, prompts, selected history and attachments, including material previously handled by other models. DSH keeps the account and login snapshot in this machine’s credential store. Enter the password again after changing the scheme, host or port.

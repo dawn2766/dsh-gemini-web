@@ -11,13 +11,13 @@
  */
 
 import assert from 'node:assert/strict'
+import { test as check } from 'node:test'
 import { readFileSync } from 'node:fs'
 
-let checks = 0
-const check = async (name, run) => {
-  await run()
-  checks++
-  console.log(`  ok  ${name}`)
+function deferred() {
+  let resolve
+  const promise = new Promise((done) => { resolve = done })
+  return { promise, resolve }
 }
 
 /**
@@ -82,7 +82,7 @@ function makeReact() {
     for (const hook of hooks) {
       if (hook?.kind === 'effect' && !hook.done) {
         hook.done = true
-        hook.run()
+        hook.cleanup = hook.run()
       }
     }
     return tree
@@ -96,6 +96,10 @@ function makeReact() {
   }
   /** Render once more, after an async effect's state has landed. */
   api.flush = (component, props) => api.render(component, props)
+  api.unmount = () => {
+    for (const hook of hooks) hook.cleanup?.()
+    hooks = []
+  }
   return api
 }
 
@@ -177,7 +181,7 @@ function collectButtons(node, found = []) {
 }
 
 /** Load the client module the way the shell does, against a given React. */
-function loadClient(react = makeReact()) {
+function loadClient(react = makeReact(), fetchStub) {
   const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
   let loaded
   const window = {
@@ -190,36 +194,34 @@ function loadClient(react = makeReact()) {
       },
     },
   }
-  // The shell defines this global; the module body registers itself through it.
-  globalThis.window = window
-  globalThis.document = {
+  const listeners = new Map()
+  const document = {
     visibilityState: 'visible',
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(name, fn) { listeners.set(name, fn) },
+    removeEventListener(name, fn) { if (listeners.get(name) === fn) listeners.delete(name) },
+    show() { listeners.get('visibilitychange')?.() },
     createElement: () => ({ setAttribute() {}, remove() {}, textContent: '' }),
     head: { appendChild() {} },
     documentElement: { appendChild() {} },
   }
-  // eslint-disable-next-line no-new-func
-  new Function('window', 'document', source)(window, globalThis.document)
-  return { id: loaded.id, module: loaded.module, React: react }
+  new Function('window', 'document', 'fetch', source)(window, document, fetchStub)
+  return { ...loaded, document }
 }
 
-/** A stub Host: each request is answered by `answer`, and every call is recorded. */
-function hostStub(answer, React) {
+/** Mount the page with its own document and fetch stub, isolated from other tests. */
+function mount(answer, React = makeReact(), language = 'zh') {
   const calls = []
-  globalThis.fetch = async (url, init) => {
+  const { module, document } = loadClient(React, async (url, init) => {
+    assert.equal(url, '/__dsh-gemini-web/api')
+    assert.equal(init.method, 'POST')
+    assert.equal(init.credentials, 'same-origin')
+    assert.equal(init.headers['content-type'], 'application/json')
     const body = JSON.parse(init.body)
     calls.push(body)
-    const reply = await answer(body, calls.length)
-    return { ok: reply.status === undefined || reply.status < 400, status: reply.status ?? 200, json: async () => reply.body }
-  }
-  return { calls, loadClient: () => loadClient(React) }
-}
-
-/** Mount the page against a Host stub. */
-function mount(answer, React = makeReact()) {
-  const host = hostStub(answer, React)
+    const reply = await answer(body, calls.length, init.signal)
+    const status = reply.status ?? 200
+    return { ok: status >= 200 && status < 300, status, json: reply.json ?? (async () => reply.body) }
+  })
   const registered = []
   const applied = []
   const ctx = {
@@ -227,9 +229,9 @@ function mount(answer, React = makeReact()) {
       register: (ns, dictionaries) => { applied.push({ ns, dictionaries }) },
       bind: () => (key) => {
         // The page asks its own dictionary by key; a miss is a bug the test sees.
-        const dictionary = applied[0].dictionaries.zh
+        const dictionary = applied[0].dictionaries[language]
         const value = dictionary[key]
-        if (value === undefined) throw new Error(`missing zh key: ${key}`)
+        if (value === undefined) throw new Error(`missing ${language} key: ${key}`)
         return value
       },
     },
@@ -242,9 +244,7 @@ function mount(answer, React = makeReact()) {
     },
     effect: (factory) => { factory(); return () => {} },
   }
-  // The module must be loaded with the same React instance that renders it, or
-  // its hooks land on a different runtime than the tree.
-  host.loadClient().module.apply(ctx)
+  module.apply(ctx)
   const page = registered.find((entry) => entry.name === 'plugins.bundle.config')
   const props = () => ({ t: ctx.locale.bind(), view: 'page' })
   /** The page component inside the registered section wrapper. */
@@ -255,17 +255,19 @@ function mount(answer, React = makeReact()) {
   return {
     page: inner,
     registered,
-    calls: host.calls,
+    calls,
+    show: document.show,
+    unmount: React.unmount,
     /** Render, let the mount read settle, then render what the user sees. */
     mount: async () => {
       React.render(inner, props())
       // The mount effect starts the Host read; its state lands after a turn.
-      await new Promise((resolve) => setTimeout(resolve, 0))
+      await new Promise(setImmediate)
       return React.flush(inner, props())
     },
     /** Run an async interaction, then render what the user sees. */
     settle: async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0))
+      await new Promise(setImmediate)
       return React.flush(inner, props())
     },
     props,
@@ -277,6 +279,12 @@ function inputOf(tree, id) {
   const input = collectInputs(tree).find((element) => element.props.id === id)
   assert.ok(input !== undefined, `the ${id} field is rendered`)
   return input
+}
+
+function click(tree, label) {
+  const button = collectButtons(tree).find((element) => texts(element).join('') === label)
+  assert.ok(button && !button.props.disabled, `enabled button: ${label}`)
+  button.props.onClick()
 }
 
 /** A configured machine's read answer. */
@@ -393,34 +401,11 @@ await check('the first frame shows a loading line, not a blank page', async () =
   const mounted = mount(() => ({ body: configured }), React)
   const tree = React.render(mounted.page, mounted.props())
   assert.ok(texts(tree).join(' ').includes('加载中'))
+  mounted.unmount()
 })
 
 await check('an unreachable Host renders a retry instead of a blank page', async () => {
-  globalThis.fetch = async () => { throw Object.assign(new Error('down'), { name: 'TypeError' }) }
-  const React = makeReact()
-  const registered = []
-  const applied = []
-  const ctx = {
-    locale: {
-      register: (ns, dictionaries) => applied.push({ ns, dictionaries }),
-      bind: () => (key) => applied[0].dictionaries.zh[key] ?? key,
-    },
-    slots: {
-      inject: (name, run) => run(),
-      register: (definition, component) => { registered.push({ name: definition.name, definition, component }) },
-    },
-    effect: (factory) => { factory() },
-  }
-  loadClient(React).module.apply(ctx)
-  const section = registered.find((entry) => entry.name === 'plugins.bundle.config').component
-  const props = { t: ctx.locale.bind(), view: 'page' }
-  // The registered entry is a thin wrapper; the page itself must be the rendered
-  // component, or its mount effect never runs.
-  const page = elements(section(props)).find((element) => typeof element.type === 'function').type
-  React.render(page, props)
-  // The failed read lands after a turn, exactly like a slow Host.
-  await new Promise((resolve) => setTimeout(resolve, 0))
-  const tree = React.flush(page, props)
+  const tree = await mount(() => { throw new TypeError('down') }).mount()
   const shown = texts(tree).join(' ')
   // "Cannot reach the local service", not an empty page.
   assert.ok(shown.includes('无法连接本机服务'))
@@ -429,6 +414,133 @@ await check('an unreachable Host renders a retry instead of a blank page', async
 })
 
 console.log('interaction')
+
+await check('a late car or plan response cannot bring back a cleared account', async () => {
+  for (const op of ['listCars', 'plan']) {
+    const gate = deferred()
+    const mounted = mount((body) => {
+      if (body.op === 'read') return { body: { ...configured, session: { live: op === 'listCars' } } }
+      if (body.op === 'forget') return { body: { ok: true, configured: false, userToken: '', session: { live: false } } }
+      assert.equal(body.op, op)
+      return gate.promise
+    })
+    let tree = await mounted.mount()
+    assert.deepEqual(mounted.calls.map((call) => call.op), ['read', op])
+    click(tree, '清除本机账号')
+    await mounted.settle()
+    // Resolve even after abort, as when fetch has already handed off the body.
+    gate.resolve({ body: { ...configured, cars: [{ carId: 'old' }], plan: { tier: 'Pro' } } })
+    tree = await mounted.settle()
+    assert.equal(inputOf(tree, 'gmw-password').props.placeholder, undefined)
+    assert.equal(inputOf(tree, 'gmw-user').props.value, '')
+    assert.ok(!texts(tree).includes('已连接'))
+    assert.ok(!texts(tree).includes('Pro'))
+  }
+})
+
+await check('successful account change drops previous cars even when the new list fails', async () => {
+  let saved = false
+  const mounted = mount(({ op }) => {
+    if (op === 'save') saved = true
+    if (op === 'listCars') return { body: saved ? { ok: false, error: 'cars-failed' } : { ...configured, cars: [{ carId: 'old' }] } }
+    return { body: { ...configured, userToken: saved ? 'bob' : 'alice' } }
+  })
+  let tree = await mounted.mount()
+  assert.ok(texts(tree).includes('old'))
+  inputOf(tree, 'gmw-user').props.onChange({ target: { value: 'bob' } })
+  tree = await mounted.settle()
+  elements(tree).find((el) => el.type === 'form').props.onSubmit({ preventDefault() {} })
+  tree = await mounted.settle()
+  assert.ok(texts(tree).includes('获取车道失败'))
+  assert.ok(!texts(tree).includes('old'))
+  assert.equal(inputOf(tree, 'gmw-user').props.value, 'bob')
+})
+
+await check('a failed test of the stored account leaves both drafts intact on tab return', async () => {
+  const mounted = mount(({ op }) => {
+    if (op === 'test') return { body: { ...configured, ok: false, error: 'login-failed', session: { live: false } } }
+    return { body: { ...configured, cars: [] } }
+  })
+  let tree = await mounted.mount()
+  const drafts = { 'gmw-password': 'offline-draft', 'gmw-user': 'editing', 'gmw-max-tokens': '12345' }
+  for (const [id, value] of Object.entries(drafts)) inputOf(tree, id).props.onChange({ target: { value } })
+  tree = await mounted.settle()
+  click(tree, '测试连接')
+  tree = await mounted.settle()
+  assert.deepEqual(mounted.calls.at(-1), { op: 'test' })
+  assert.ok(texts(tree).includes('连接失败'))
+  mounted.show()
+  tree = await mounted.settle()
+  for (const [id, value] of Object.entries(drafts)) assert.equal(inputOf(tree, id).props.value, value)
+})
+
+await check('a different account seen on tab return reloads its car list once', async () => {
+  let user = 'alice'
+  const mounted = mount(() => ({ body: { ...configured, userToken: user, plan: { isLongTerm: true }, cars: [{ carId: `car-${user}` }] } }))
+  const before = await mounted.mount()
+  assert.ok(texts(before).includes('car-alice'))
+  user = 'bob'
+  mounted.show()
+  let tree = await mounted.settle()
+  assert.equal(inputOf(tree, 'gmw-user').props.value, 'bob')
+  assert.ok(texts(tree).includes('car-bob'))
+  assert.ok(!texts(tree).includes('car-alice'))
+  mounted.show()
+  tree = await mounted.settle()
+  assert.ok(texts(tree).includes('car-bob'))
+  assert.deepEqual(mounted.calls.map(({ op }) => op), ['read', 'listCars', 'read', 'listCars', 'read'])
+})
+
+await check('a missing plan can be retried on tab return after a transient failure', async () => {
+  let attempts = 0
+  const read = { ...configured, session: { live: false } }
+  const mounted = mount(({ op }) => {
+    if (op === 'read') return { body: read }
+    if (++attempts === 1) return { body: { ok: false, error: 'plan-failed' } }
+    return { body: { ...read, plan: { isLongTerm: true } } }
+  })
+  assert.ok(!texts(await mounted.mount()).includes('套餐到期'))
+  mounted.show()
+  assert.ok(texts(await mounted.settle()).includes('长期有效'))
+  assert.deepEqual(mounted.calls.map(({ op }) => op), ['read', 'plan', 'read', 'plan'])
+})
+
+await check('unmount cancels pending form and switch requests and detaches the visibility listener', async () => {
+  for (const label of ['测试连接', '切换']) {
+    const gate = deferred()
+    let pending
+    const mounted = mount(({ op }, _n, signal) => {
+      if (op === 'test' || op === 'selectCar') { pending = signal; return gate.promise }
+      return { body: { ...configured, cars: [{ carId: 'second' }] } }
+    })
+    click(await mounted.mount(), label)
+    mounted.unmount()
+    const count = mounted.calls.length
+    mounted.show()
+    gate.resolve({ body: configured })
+    await new Promise(setImmediate)
+    assert.equal(pending.aborted, true)
+    assert.equal(mounted.calls.length, count)
+  }
+})
+
+await check('English retry handles failed HTTP responses even if the JSON claims success', async () => {
+  const mounted = mount((_body, count) => count === 1
+    ? { status: 403, body: configured }
+    : { body: { ...configured, cars: [] } }, makeReact(), 'en')
+  const tree = await mounted.mount()
+  assert.ok(texts(tree).includes('The local service refused the request'))
+  click(tree, 'Retry')
+  const retried = await mounted.settle()
+  assert.equal(inputOf(retried, 'gmw-user').props.value, 'alice')
+})
+
+await check('aborting while reading a response body reports a timeout and offers retry', async () => {
+  const mounted = mount(() => ({ json: async () => { throw new DOMException('offline timeout', 'AbortError') } }))
+  const shown = texts(await mounted.mount())
+  assert.ok(shown.includes('操作超时，请稍后重试'))
+  assert.ok(shown.includes('重试'))
+})
 
 await check('an empty address is reported before anything is sent', async () => {
   const mounted = mount(() => ({ body: { ok: true, configured: false, base: '', userToken: '', hasPassword: false, session: { live: false } } }))
@@ -452,6 +564,43 @@ await check('a non-http address is reported without a round trip', async () => {
   const after = await mounted.settle()
   assert.equal(mounted.calls.length, calls)
   assert.ok(texts(after).join(' ').includes('网站地址不正确'))
+})
+
+await check('malformed addresses and unsupported URL components stay local and mark the address field', async () => {
+  const mounted = mount(() => ({ body: { ...configured, cars: [] } }))
+  let tree = await mounted.mount()
+  const initialCalls = mounted.calls.length
+  for (const value of ['https://', 'https://x.test/?a=1', 'https://x.test/#part', 'https://user@x.test']) {
+    inputOf(tree, 'gmw-base').props.onChange({ target: { value } })
+    tree = await mounted.settle()
+    elements(tree).find((el) => el.type === 'form').props.onSubmit({ preventDefault() {} })
+    tree = await mounted.settle()
+    assert.equal(mounted.calls.length, initialCalls)
+    const field = inputOf(tree, 'gmw-base')
+    assert.equal(field.props['aria-invalid'], 'true')
+    assert.match(field.props['aria-describedby'], /gmw-base-error/)
+  }
+})
+
+await check('password reuse and the saved-password hint follow the normalized site origin', async () => {
+  const mounted = mount(() => ({ body: { ...configured, cars: [] } }))
+  let tree = await mounted.mount()
+  const change = async value => {
+    inputOf(tree, 'gmw-base').props.onChange({ target: { value } })
+    tree = await mounted.settle()
+    return inputOf(tree, 'gmw-password').props.placeholder
+  }
+  const submit = async () => {
+    elements(tree).find(el => el.type === 'form').props.onSubmit({ preventDefault() {} })
+    tree = await mounted.settle()
+  }
+  assert.equal(await change('https://second.test'), undefined)
+  await submit()
+  assert.equal(inputOf(tree, 'gmw-password').props['aria-invalid'], 'true')
+  assert.ok(!mounted.calls.some(c => c.op === 'save'))
+  assert.equal(await change('https://GEMINI.example.test:443/path'), '••••••••')
+  await submit()
+  assert.equal(mounted.calls.find(c => c.op === 'save')?.password, '')
 })
 
 await check('a failed save adopts the Host state it comes with', async () => {
@@ -480,7 +629,6 @@ await check('a failed save adopts the Host state it comes with', async () => {
   inputOf(tree, 'gmw-password').props.onChange({ target: { value: 's3cret' } })
   tree = await mounted.settle()
   await elements(tree).find((element) => element.type === 'form').props.onSubmit({ preventDefault() {} })
-  await new Promise((resolve) => setTimeout(resolve, 0))
   tree = await mounted.settle()
   const shown = texts(tree).join(' ')
   // The site's own reason reaches the user, and the new state is on the page.
@@ -495,6 +643,7 @@ await check('a failed save adopts the Host state it comes with', async () => {
 await check('a successful save clears the password field and shows the notice', async () => {
   const mounted = mount((body) => {
     if (body.op === 'save') return { body: configured }
+    if (body.op === 'listCars') return { body: { ...configured, cars: [] } }
     return { body: { ok: true, configured: false, base: '', userToken: '', hasPassword: false, session: { live: false } } }
   })
   let tree = await mounted.mount()
@@ -503,7 +652,6 @@ await check('a successful save clears the password field and shows the notice', 
   inputOf(tree, 'gmw-password').props.onChange({ target: { value: 's3cret' } })
   tree = await mounted.settle()
   await elements(tree).find((element) => element.type === 'form').props.onSubmit({ preventDefault() {} })
-  await new Promise((resolve) => setTimeout(resolve, 0))
   tree = await mounted.settle()
   const shown = texts(tree).join(' ')
   assert.ok(shown.includes('连接正常'))
@@ -511,6 +659,8 @@ await check('a successful save clears the password field and shows the notice', 
   // The wire body carried the password the user typed.
   const save = mounted.calls.find((call) => call.op === 'save')
   assert.equal(save.password, 's3cret')
+  inputOf(tree, 'gmw-user').props.onChange({ target: { value: 'new-draft' } })
+  assert.ok(!texts(await mounted.settle()).join(' ').includes('连接正常'))
 })
 
 await check('the test button reconnects with the stored account', async () => {
@@ -522,7 +672,6 @@ await check('the test button reconnects with the stored account', async () => {
   const test = collectButtons(tree).find((element) => texts(element).join('') === '测试连接')
   assert.ok(test !== undefined)
   await test.props.onClick()
-  await new Promise((resolve) => setTimeout(resolve, 0))
   const after = await mounted.settle()
   assert.ok(mounted.calls.some((call) => call.op === 'test'))
   assert.ok(texts(after).join(' ').includes('连接正常'))
@@ -539,7 +688,6 @@ await check('clearing the account shows the cleared state', async () => {
   const forget = collectButtons(tree).find((element) => texts(element).join('') === '清除本机账号')
   assert.ok(forget !== undefined)
   await forget.props.onClick()
-  await new Promise((resolve) => setTimeout(resolve, 0))
   const after = await mounted.settle()
   // No password is stored any more, so the field is back to its first-time hint.
   assert.equal(inputOf(after, 'gmw-password').props.placeholder, undefined)
@@ -562,16 +710,33 @@ await check('window limits render defaults, validate, and save via saveLimits', 
   elements(tree).filter((element) => element.type === 'form')[1].props.onSubmit({ preventDefault() {} })
   tree = await mounted.settle()
   assert.equal(mounted.calls.length, callsBefore)
-  assert.ok(texts(tree).join(' ').includes('输出窗口不能大于总窗口'))
+  assert.ok(texts(tree).join(' ').includes('输出窗口必须小于总窗口'))
   inputOf(tree, 'gmw-context-window').props.onChange({ target: { value: '500000' } })
   inputOf(tree, 'gmw-max-tokens').props.onChange({ target: { value: '128000' } })
   tree = await mounted.settle()
   await elements(tree).filter((element) => element.type === 'form')[1].props.onSubmit({ preventDefault() {} })
-  await new Promise((resolve) => setTimeout(resolve, 0))
   tree = await mounted.settle()
   const saved = mounted.calls.find((call) => call.op === 'saveLimits')
   assert.deepEqual(saved, { op: 'saveLimits', contextWindow: 500_000, maxTokens: 128_000 })
   assert.ok(texts(tree).join(' ').includes('窗口设置已保存'))
+  inputOf(tree, 'gmw-max-tokens').props.onChange({ target: { value: '2048' } })
+  assert.ok(!texts(await mounted.settle()).join(' ').includes('窗口设置已保存'))
+})
+
+await check('equal windows are invalid and compaction headroom is advisory for custom host policies', async () => {
+  const mounted = mount(body => ({ body: body.op === 'saveLimits' ? { ...configured, ...body } : configured }))
+  let tree = await mounted.mount()
+  const submit = () => elements(tree).filter(e => e.type === 'form')[1].props.onSubmit({ preventDefault() {} })
+  inputOf(tree, 'gmw-context-window').props.onChange({ target: { value: '100000' } })
+  for (const value of ['100000', '21980', '21981']) {
+    inputOf(tree, 'gmw-max-tokens').props.onChange({ target: { value } })
+    tree = await mounted.settle()
+    assert.equal(texts(tree).join(' ').includes('按 DSH 默认压缩策略'), value === '21981')
+    if (value === '21980') continue
+    submit()
+    tree = await mounted.settle()
+    assert.equal(mounted.calls.filter(c => c.op === 'saveLimits').length, value === '100000' ? 0 : 1)
+  }
 })
 
 await check('a second click while a login is in flight starts nothing', async () => {
@@ -594,39 +759,14 @@ await check('a second click while a login is in flight starts nothing', async ()
   const submit = elements(tree).find((element) => element.type === 'form').props.onSubmit
   submit({ preventDefault() {} })
   submit({ preventDefault() {} })
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await new Promise(setImmediate)
   assert.equal(saves, 1)
   release()
   await mounted.settle()
 })
 
 await check('a 401 without a JSON body is reported as refused, not unreachable', async () => {
-  globalThis.fetch = async () => ({
-    ok: false,
-    status: 401,
-    json: async () => { throw new Error('not json') },
-  })
-  const React = makeReact()
-  const registered = []
-  const applied = []
-  const ctx = {
-    locale: {
-      register: (ns, dictionaries) => applied.push({ ns, dictionaries }),
-      bind: () => (key) => applied[0].dictionaries.zh[key] ?? key,
-    },
-    slots: {
-      inject: (name, run) => run(),
-      register: (definition, component) => { registered.push({ name: definition.name, definition, component }) },
-    },
-    effect: (factory) => { factory() },
-  }
-  loadClient(React).module.apply(ctx)
-  const section = registered.find((entry) => entry.name === 'plugins.bundle.config').component
-  const props = { t: ctx.locale.bind(), view: 'page' }
-  const page = elements(section(props)).find((element) => typeof element.type === 'function').type
-  React.render(page, props)
-  await new Promise((resolve) => setTimeout(resolve, 0))
-  const tree = React.flush(page, props)
+  const tree = await mount(() => ({ status: 401, json: async () => { throw new Error('not json') } })).mount()
   // "The local service refused the request" — not "cannot reach the local service".
   assert.ok(texts(tree).join(' ').includes('本机服务拒绝了这个请求'))
 })
@@ -659,7 +799,6 @@ await check('available cars render with quota and manual switch updates active c
   const switchBtn = collectButtons(tree).find((element) => texts(element).join('') === '切换')
   assert.ok(switchBtn !== undefined)
   await switchBtn.props.onClick()
-  await new Promise((resolve) => setTimeout(resolve, 0))
   tree = await mounted.settle()
   const selectCall = mounted.calls.find((call) => call.op === 'selectCar')
   assert.deepEqual(selectCall, { op: 'selectCar', carId: 'pro-2002' })
@@ -684,7 +823,6 @@ await check('failed save clears stale car list so old account cars are not shown
   const saveForm = elements(tree).find((el) => el.type === 'form')
   assert.ok(saveForm !== undefined)
   await saveForm.props.onSubmit({ preventDefault() {} })
-  await new Promise((resolve) => setTimeout(resolve, 0))
   tree = await mounted.settle()
   assert.equal(texts(tree).join(' ').includes('stale-car'), false, 'stale car list cleared after failed save')
 })
@@ -743,15 +881,19 @@ console.log('locales')
 
 await check('both dictionaries carry the same keys', async () => {
   const { module } = loadClient()
+  let dictionaries
   module.apply({
-    locale: { register: (_ns, dictionaries) => { globalThis.__dicts = dictionaries }, bind: () => (key) => key },
+    locale: { register: (_ns, values) => { dictionaries = values }, bind: () => (key) => key },
     slots: { inject: (name, run) => run(), register: () => {} },
     effect: (factory) => { factory() },
   })
-  const { zh, en } = globalThis.__dicts
+  const { zh, en } = dictionaries
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort())
-  for (const [key, value] of Object.entries(zh)) assert.ok(value.length > 0, `empty zh value for ${key}`)
-  for (const [key, value] of Object.entries(en)) assert.ok(value.length > 0, `empty en value for ${key}`)
+  const placeholders = (value) => (value.match(/\{\w+\}/g) ?? []).sort()
+  for (const key of Object.keys(zh)) {
+    assert.ok(zh[key].trim() && en[key].trim(), `empty translation for ${key}`)
+    assert.deepEqual(placeholders(zh[key]), placeholders(en[key]), `placeholders for ${key}`)
+  }
 })
 
 await check('the locale bundle files parse and agree with the dictionaries', async () => {
@@ -766,5 +908,3 @@ await check('the locale bundle files parse and agree with the dictionaries', asy
   assert.ok(readFileSync(new URL(`./${zhFile.meta.detail}`, import.meta.url), 'utf8').trim().length > 0)
   assert.ok(readFileSync(new URL(`./${enFile.meta.detail}`, import.meta.url), 'utf8').trim().length > 0)
 })
-
-console.log(`\n${checks} checks passed`)

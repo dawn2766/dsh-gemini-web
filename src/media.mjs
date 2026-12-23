@@ -11,9 +11,9 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, stat, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, extname, isAbsolute, join, normalize, relative, resolve } from 'node:path'
+import { extname, isAbsolute, join, posix, win32 } from 'node:path'
 
 /** Maximum concurrent media downloads per turn. */
 export const DOWNLOAD_CONCURRENCY = 4
@@ -53,10 +53,30 @@ const UPLOADABLE_MIME_BY_EXT = {
 }
 
 /** Matches DSH's projected `fileHandleText()` for uploaded non-image FileBlocks. */
-const RE_DSH_FILE_HANDLE = /\[File ("(?:\\.|[^"\\])*") \(\d+ bytes, sha256:[a-f0-9]+\): verbatim read-only copy saved at ("(?:\\.|[^"\\])*")\./gi
+const RE_DSH_FILE_HANDLE = /\[File ("(?:\\.|[^"\\])*") \(\d+ bytes, sha256:[a-f0-9]+\): verbatim read-only copy saved at ("(?:\\.|[^"\\])*")\./
 
 /** Matches DSH `@"path with spaces"` and `@path` file mentions (excluding emails). */
-const RE_AT_FILE_MENTION = /(?<![A-Za-z0-9._%+-])@(?:"([^"\r\n]+)"|([^\s"'<>，。！？；：（）【】《》]+))/g
+const RE_AT_FILE_MENTION = /(?<![A-Za-z0-9._%+-])@(?:"([^"\r\n]+)"|([^\s"'<>，。！？；：（）【】《》]+))/
+
+// Consume a projected handle as one token so @ in its filename or path cannot add another upload.
+const RE_FILE_REFERENCE = new RegExp(`${RE_DSH_FILE_HANDLE.source}|${RE_AT_FILE_MENTION.source}`, 'gi')
+
+// A DSH attachment's projected path belongs to the execution filesystem.
+// Preserve its syntax even if the Harness process runs on another platform.
+const windowsPath = path => /^[a-z]:[\\/]|^\\\\/i.test(path)
+
+export function resolveMediaPath(path, cwd) {
+  const absolute = windowsPath(path) || path.startsWith('/')
+  if (!absolute && !cwd) return
+  const paths = windowsPath(absolute ? path : cwd) ? win32 : posix
+  const resolved = absolute ? paths.normalize(path) : paths.resolve(cwd, path)
+  return { path: resolved, name: paths.basename(resolved) }
+}
+
+export function mediaPathKey(path) {
+  if (!path) return
+  return windowsPath(path) ? win32.normalize(path).toLowerCase() : posix.normalize(path)
+}
 
 /**
  * Return the upload MIME type for a filename, or undefined when the file should
@@ -85,51 +105,22 @@ export function isAttachableMediaType(mediaType) {
  */
 export function extractReferencedFiles(text, cwd) {
   if (typeof text !== 'string' || text.length === 0) return []
-  const candidates = []
-
-  RE_DSH_FILE_HANDLE.lastIndex = 0
-  for (let m = RE_DSH_FILE_HANDLE.exec(text); m !== null; m = RE_DSH_FILE_HANDLE.exec(text)) {
-    const name = parseJsonString(m[1])
-    const rawPath = parseJsonString(m[2])
-    if (rawPath !== undefined) {
-      candidates.push({ index: m.index, rawPath, name })
-    }
-  }
-
-  RE_AT_FILE_MENTION.lastIndex = 0
-  for (let m = RE_AT_FILE_MENTION.exec(text); m !== null; m = RE_AT_FILE_MENTION.exec(text)) {
-    const quoted = m[1]
-    const unquoted = m[2]
-    const rawPath = quoted !== undefined
-      ? quoted.trim()
-      : unquoted.replace(/[.,;:!?)\]}]+$/, '')
-    if (rawPath.length > 0 && !rawPath.endsWith('/') && !rawPath.endsWith('\\')) {
-      candidates.push({ index: m.index, rawPath })
-    }
-  }
-
-  candidates.sort((a, b) => a.index - b.index)
-
   const seen = new Set()
   const out = []
-  for (const item of candidates) {
-    const rawPath = item.rawPath
-    const isWinAbs = /^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith('\\\\')
-    let resolved
-    if (isAbsolute(rawPath) || isWinAbs) {
-      resolved = normalize(rawPath)
-    } else if (typeof cwd === 'string' && cwd.length > 0) {
-      resolved = resolve(cwd, rawPath)
-    } else {
-      continue
-    }
-    const name = item.name || basename(resolved)
-    const mediaType = mediaTypeForFilename(name) ?? mediaTypeForFilename(resolved)
+  for (const [, fileName, savedAt, quoted, unquoted] of text.matchAll(RE_FILE_REFERENCE)) {
+    const rawPath = savedAt !== undefined
+      ? parseJsonString(savedAt)
+      : quoted?.trim() ?? unquoted.replace(/[.,;:!?)\]}]+$/, '')
+    if (!rawPath || rawPath.endsWith('/') || rawPath.endsWith('\\')) continue
+    const ref = resolveMediaPath(rawPath, cwd)
+    if (!ref) continue
+    const name = (fileName && parseJsonString(fileName)) || ref.name
+    const mediaType = mediaTypeForFilename(name) ?? mediaTypeForFilename(ref.path)
     if (mediaType === undefined) continue
-    const dedupeKey = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    const dedupeKey = mediaPathKey(ref.path)
     if (seen.has(dedupeKey)) continue
     seen.add(dedupeKey)
-    out.push({ path: resolved, name, mediaType })
+    out.push({ path: ref.path, name, mediaType })
   }
   return out
 }
@@ -138,17 +129,20 @@ export function extractReferencedFiles(text, cwd) {
  * Read a local media/PDF file into an upload payload with a structured reason on failure.
  * @param {{ path: string, name: string, mediaType: string }} entry - file descriptor.
  * @param {AbortSignal | undefined} [signal] - cancellation.
- * @returns {Promise<{ ok: true, file: { data: Uint8Array, mediaType: string, name: string } } | { ok: false, error: string }>}
+ * @returns {Promise<{ ok: true, file: { data: Uint8Array, mediaType: string, name: string, path: string } } | { ok: false, error: string }>}
  */
 export async function readLocalMediaFileDetailed(entry, signal) {
+  signal?.throwIfAborted()
   try {
     const info = await stat(entry.path)
+    signal?.throwIfAborted()
     if (!info.isFile()) return { ok: false, error: 'not a regular file' }
     if (info.size <= 0) return { ok: false, error: 'file is empty' }
     if (info.size > MAX_UPLOAD_FILE_BYTES) {
       return { ok: false, error: `size (${formatBytes(info.size)}) exceeds ${formatBytes(MAX_UPLOAD_FILE_BYTES)} limit` }
     }
-    const buf = await readFile(entry.path, signal === undefined ? undefined : { signal })
+    const buf = await readFile(entry.path, { signal })
+    signal?.throwIfAborted()
     if (buf.byteLength === 0) return { ok: false, error: 'file is empty' }
     if (buf.byteLength > MAX_UPLOAD_FILE_BYTES) {
       return { ok: false, error: `size (${formatBytes(buf.byteLength)}) exceeds ${formatBytes(MAX_UPLOAD_FILE_BYTES)} limit` }
@@ -163,7 +157,7 @@ export async function readLocalMediaFileDetailed(entry, signal) {
       },
     }
   } catch (error) {
-    if (signal?.aborted) throw error
+    signal?.throwIfAborted()
     return { ok: false, error: error?.code === 'ENOENT' ? 'file not found' : (error?.message ?? 'unknown') }
   }
 }
@@ -173,7 +167,7 @@ export async function readLocalMediaFileDetailed(entry, signal) {
  * @param {{ path: string, name: string, mediaType: string }} entry - file descriptor.
  * @param {AbortSignal | undefined} [signal] - cancellation.
  * @param {(message: string) => void} [log] - diagnostic logger.
- * @returns {Promise<{ data: Uint8Array, mediaType: string, name: string } | undefined>}
+ * @returns {Promise<{ data: Uint8Array, mediaType: string, name: string, path: string } | undefined>}
  */
 export async function readLocalMediaFile(entry, signal, log) {
   const outcome = await readLocalMediaFileDetailed(entry, signal)
@@ -198,7 +192,7 @@ function cleanAlt(alt) {
 /** Subdirectory created inside the session working directory for generated media. */
 export const MEDIA_SUBDIR = 'gemini-media'
 
-/** `present` accepts at most 4 files per call. */
+/** DSH recommends at most 4 deliverables per `present` call. */
 const MAX_PRESENT_FILES = 4
 
 /** Prefix for synthetic `present` tool calls emitted for generated media. */
@@ -210,6 +204,9 @@ const RE_SYSTEM_CWD = /Current working directory:\s*("((?:\\.|[^"\\])*)")\./g
 /** Matches DSH's committed working-directory change notices in messages. */
 const RE_CHANGE_CWD = /The working directory (?:changed from "(?:\\.|[^"\\])*" to |is now )("((?:\\.|[^"\\])*)")\./g
 
+// Only a standalone cd notice can change the workspace outside a reminder.
+const RE_BARE_CHANGE_CWD = new RegExp(`^${RE_CHANGE_CWD.source}$`, 'g')
+
 /** Return the last valid absolute working directory matched by `patterns` in `text`, or undefined. */
 function lastCwdIn(text, patterns) {
   if (typeof text !== 'string' || !text.includes('working directory')) return undefined
@@ -220,7 +217,7 @@ function lastCwdIn(text, patterns) {
     for (let m = re.exec(text); m !== null; m = re.exec(text)) {
       if (m.index < bestIndex) continue
       const parsed = parseJsonString(m[1])
-      if (parsed !== undefined && isAbsolute(parsed)) {
+      if (parsed !== undefined && (parsed.startsWith('/') || windowsPath(parsed))) {
         best = parsed
         bestIndex = m.index
       }
@@ -249,39 +246,45 @@ function messageText(message) {
     .join('\n')
 }
 
+/** Only DSH-owned directory notices or legacy standalone reminders can change the workspace. */
+function directoryNotice(message) {
+  const { kind, sections } = message.source ?? {}
+  if (kind === 'runtime-context' && Array.isArray(sections)) {
+    // A snapshot replaces all earlier contributions, even when now empty.
+    return lastCwdIn(sections.find(s => s.name === 'working-directory:current')?.text, [RE_SYSTEM_CWD]) ?? null
+  }
+  if (kind && kind !== 'working-directory' && kind !== 'runtime-context') return
+  const text = messageText(message).trim()
+  if (kind === 'working-directory') return lastCwdIn(text, [RE_CHANGE_CWD])
+  return lastCwdIn(text, text.startsWith('<system-reminder>') ? [RE_CHANGE_CWD, RE_SYSTEM_CWD] : [RE_BARE_CHANGE_CWD])
+}
+
 /**
- * Resolve the session's active working directory from the Harness system prompt
- * and message history, falling back to a configured default or OS temp directory.
- * @param {string | undefined} system - assembled system prompt.
- * @param {readonly object[] | undefined} messages - conversation messages.
- * @param {string | undefined} [fallbackDir] - optional fallback directory.
- * @returns {{ cwd: string, isWorkspace: boolean }} resolved directory and whether it belongs to the workspace.
+ * Track the directory in force when each user message was submitted. A runtime
+ * snapshot may arrive just after user input in the same step. A later `cd`
+ * must never redirect an earlier relative attachment to a different file.
  */
-export function workingDirectoryOf(system, messages, fallbackDir) {
-  // 1. Check newest-to-oldest messages for committed cd notices or `<system-reminder>` cwd lines.
-  // Ignore assistant prose, and restrict `Current working directory:` to `<system-reminder>` user wrappers
-  // so tool file reads or pasted logs cannot hijack the workspace path.
-  if (Array.isArray(messages)) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i]
-      if (message?.role !== 'user') continue
-      const text = messageText(message)
-      const isReminder = text.trimStart().startsWith('<system-reminder>')
-      const patterns = isReminder ? [RE_CHANGE_CWD, RE_SYSTEM_CWD] : [RE_CHANGE_CWD]
-      const found = lastCwdIn(text, patterns)
-      if (found !== undefined) return { cwd: found, isWorkspace: true }
+export function workingDirectoryOf(system, messages, fallbackDir, byMessage) {
+  let cwd = lastCwdIn(system, [RE_CHANGE_CWD, RE_SYSTEM_CWD])
+  if (!cwd && typeof fallbackDir === 'string' && isAbsolute(fallbackDir)) cwd = fallbackDir
+  const step = []
+  for (const message of messages ?? []) {
+    if (message?.role === 'assistant') step.length = 0
+    if (message?.role !== 'user') continue
+    const notice = directoryNotice(message)
+    if (notice !== undefined) {
+      const next = notice ?? undefined
+      if (byMessage && message.source?.kind === 'runtime-context') {
+        for (const input of step) byMessage.set(input, next)
+      }
+      step.length = 0
+      cwd = next
+    } else if (byMessage) {
+      byMessage.set(message, cwd)
+      step.push(message)
     }
   }
-
-  // 2. Check the system prompt's `Current working directory: "...".` line.
-  const fromSystem = lastCwdIn(system, [RE_CHANGE_CWD, RE_SYSTEM_CWD])
-  if (fromSystem !== undefined) return { cwd: fromSystem, isWorkspace: true }
-
-  // 3. Fallback directory or OS temp.
-  if (typeof fallbackDir === 'string' && fallbackDir.length > 0 && isAbsolute(fallbackDir)) {
-    return { cwd: fallbackDir, isWorkspace: true }
-  }
-  return { cwd: join(tmpdir(), 'dsh-gemini-web-media'), isWorkspace: false }
+  return cwd ? { cwd, isWorkspace: true } : { cwd: join(tmpdir(), 'dsh-gemini-web-media'), isWorkspace: false }
 }
 
 /** Turn an alt description into a short filesystem-safe ASCII slug. */
@@ -301,7 +304,7 @@ function stampOf(date = new Date()) {
 }
 
 /**
- * Build a collision-free filename for one downloaded media asset.
+ * Build a filename with a random suffix for one downloaded media asset.
  * @param {{ kind: 'image' | 'video' | 'audio', alt?: string }} item - media metadata.
  * @param {string} ext - file extension including leading dot.
  * @param {number} index - 0-based index within the turn.
@@ -350,11 +353,30 @@ export async function mapLimit(items, limit, fn) {
   const worker = async () => {
     while (next < items.length) {
       const index = next++
-      results[index] = await fn(items[index], index)
+      try {
+        results[index] = await fn(items[index], index)
+      } catch (error) {
+        // A retry may start as soon as Promise.all rejects. Stop dispatching this batch.
+        next = items.length
+        throw error
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
   return results
+}
+
+/** Only remove files we created, and close the handle before unlinking on Windows. */
+async function writeMediaFile(path, data, signal) {
+  signal?.throwIfAborted()
+  const file = await open(path, 'wx')
+  try {
+    await file.writeFile(data, { signal }).finally(() => file.close())
+    signal?.throwIfAborted()
+  } catch (error) {
+    await unlink(path).catch(() => {})
+    throw error
+  }
 }
 
 /**
@@ -367,35 +389,42 @@ export async function mapLimit(items, limit, fn) {
  * @param {{ base: string, cookies: string[] }} options.session - live session.
  * @param {Array<{ kind: 'image' | 'video' | 'audio', url: string, alt?: string }>} options.items - extracted media items.
  * @param {string} options.cwd - base directory.
+ * @param {object} [options.fs] - the execution filesystem that resolves `present` paths.
  * @param {boolean} [options.isWorkspace] - when true, write into `<cwd>/gemini-media`; otherwise write into `<cwd>`.
  * @param {AbortSignal} [options.signal] - cancellation.
+ * @param {Map<string, Promise<{ data: Uint8Array, mediaType: string, ext: string }>>} [options.prefetched] - downloads already started for this attempt, keyed by URL.
  * @param {(message: string) => void} [options.log] - diagnostic logger.
  * @returns {Promise<{ saved: Array<{ kind: string, path: string, displayPath: string, filename: string, mediaType: string, bytes: number, alt: string, url: string }>, failed: Array<{ kind: string, url: string, error: string }> }>} save summary.
  */
-export async function saveGeneratedMedia({ site, session, items, cwd, isWorkspace = true, signal, log, prefetched }) {
+export async function saveGeneratedMedia({ site, session, items, cwd, isWorkspace = true, fs, signal, log, prefetched }) {
   if (!Array.isArray(items) || items.length === 0) return { saved: [], failed: [] }
   const outDir = isWorkspace ? join(cwd, MEDIA_SUBDIR) : cwd
-  let dirReady = false
-  const ensureDir = async () => {
-    if (dirReady) return
-    await mkdir(outDir, { recursive: true })
-    dirReady = true
-  }
-
+  let dirReady
   const now = new Date()
   const outcomes = await mapLimit(items, DOWNLOAD_CONCURRENCY, async (item, index) => {
+    signal?.throwIfAborted()
     try {
       const asset = prefetched?.has(item.url)
         ? await prefetched.get(item.url)
         : await site.downloadMedia(session, item, signal)
       signal?.throwIfAborted()
-      await ensureDir()
       const alt = cleanAlt(item.alt)
       const filename = filenameFor({ ...item, alt }, asset.ext, index, now)
-      const absPath = join(outDir, filename)
-      await writeFile(absPath, asset.data)
-      const rel = isWorkspace ? relative(cwd, absPath) : absPath
-      const displayPath = rel && !rel.startsWith('..') ? rel.replace(/\\/g, '/') : absPath
+      let absPath
+      const rel = `${MEDIA_SUBDIR}/${filename}`
+      if (isWorkspace && fs) {
+        // The execution host may use a different filesystem from the plugin.
+        // Never retry a denied write against a same-named local directory.
+        const target = await fs.resolve(rel, { cwd, signal })
+        signal?.throwIfAborted()
+        absPath = fs.processPath(target)
+        await fs.writeBytes(target, asset.data, { kind: 'createIfAbsent' }, signal)
+      } else {
+        await (dirReady ??= mkdir(outDir, { recursive: true }))
+        absPath = join(outDir, filename)
+        await writeMediaFile(absPath, asset.data, signal)
+      }
+      const displayPath = isWorkspace ? rel : absPath
       return {
         ok: true,
         file: {
@@ -410,7 +439,7 @@ export async function saveGeneratedMedia({ site, session, items, cwd, isWorkspac
         },
       }
     } catch (error) {
-      if (signal?.aborted) throw error
+      signal?.throwIfAborted()
       const message = error?.message ?? 'download failed'
       log?.(`failed to download generated ${item.kind}: ${message}`)
       return { ok: false, failure: { kind: item.kind, url: item.url, error: message } }

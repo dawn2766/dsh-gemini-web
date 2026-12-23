@@ -24,12 +24,20 @@ export const CODES = {
   EMPTY: 'EMPTY_RESPONSE',
   /** The site answered with a broken or truncated tool envelope. */
   MALFORMED: 'MALFORMED_RESPONSE',
+  /** Tool arguments still fail validation after the corrective turn. */
+  INVALID_TOOL_ARGUMENTS: 'INVALID_TOOL_ARGUMENTS',
+  /** A text-only compaction request produced media. */
+  UNSUPPORTED_CONTENT: 'UNSUPPORTED_CONTENT',
   /** The site throttled the request. */
   RATE_LIMIT: 'RATE_LIMIT',
   /** The request timed out waiting for the site. */
   TIMEOUT: 'TIMEOUT',
   /** The site stopped talking mid-answer. */
   TRANSPORT: 'TRANSPORT',
+  /** Part of this answer was already delivered, so DSH must not repeat the step. */
+  STREAM_CLOSED: 'STREAM_CLOSED',
+  /** The file service rejected the upload at the application layer. */
+  FILES_API: 'FILES_API',
   /** The site's own quota stop. */
   QUOTA: 'QUOTA',
   /** The prompt exceeded the upstream context or payload limit. */
@@ -96,5 +104,30 @@ export function asFailure(error, fallback = CODES.UNKNOWN) {
     carScoped: error?.carScoped === true,
     poolExhausted: error?.poolExhausted === true,
     refusedWords: error?.refusedWords,
+  })
+}
+
+/**
+ * Wait on a shared promise while letting an individual caller cancel without
+ * aborting the underlying single-flight build for other waiters.
+ * @template T
+ * @param {Promise<T>} promise - the shared task.
+ * @param {AbortSignal | undefined} signal - caller cancellation signal.
+ * @param {() => void} [cancel] - release this caller's interest.
+ * @returns {Promise<T>}
+ */
+export function raceSignal(promise, signal, cancel) {
+  if (signal === undefined) return promise
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+      cancel?.()
+    }
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      (error) => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
   })
 }

@@ -6,8 +6,8 @@
  *      and the session minted from them — in the Harness credential store;
  *   2. one same-origin `webServer` route the Settings page calls;
  *   3. the site session itself, built once and reused until it expires;
- *   4. the `gemini-web` LLM route, registered natively so a turn never leaves
- *      this process.
+ *   4. the `gemini-web` LLM route, which sends requests directly from the
+ *      DSH process to the configured site.
  *
  * The account is machine state, not plugin state: it is one credential record,
  * so it is never written into this package, the profile, or a shipped file.
@@ -16,7 +16,8 @@
  * @module dsh-gemini-web
  */
 
-import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, GeminiWebAdapter } from './src/adapter.mjs'
+import { GeminiWebAdapter, modelLimits } from './src/adapter.mjs'
+import { raceSignal } from './src/failure.mjs'
 import { isAttachableMediaType, MAX_UPLOAD_FILE_BYTES, mediaTypeForFilename, readLocalMediaFile } from './src/media.mjs'
 import { credHash, SessionManager } from './src/session.mjs'
 import { defaultSiteClient } from './src/site.mjs'
@@ -68,9 +69,10 @@ const DEFAULT_CAR_TYPE = 'gemini'
 /**
  * Read a bounded JSON request body.
  * @param {import('node:http').IncomingMessage} request - the request.
+ * @param {AbortSignal} signal - plugin lifetime.
  * @returns {Promise<Record<string, unknown>>} the parsed object.
  */
-function readJsonBody(request) {
+function readJsonBody(request, signal) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let size = 0
@@ -80,12 +82,16 @@ function readJsonBody(request) {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal.removeEventListener('abort', onDispose)
       chunks.length = 0
       callback(value)
     }
     const fail = (error) => settle(reject, error)
+    const onDispose = () => fail(signal.reason)
+    signal.addEventListener('abort', onDispose, { once: true })
     request.on('data', (chunk) => {
       if (settled) return
+      if (typeof chunk === 'string') chunk = Buffer.from(chunk)
       size += chunk.length
       if (size > BODY_LIMIT) {
         // Drain the rest so an oversized upload cannot hold this connection open.
@@ -182,6 +188,14 @@ function parsePositiveInt(value) {
   return undefined
 }
 
+/** Recover partial defaults and older records. Explicit edits are validated separately. */
+function readLimits(fields, defaults) {
+  return modelLimits({
+    contextWindow: parsePositiveInt(fields?.contextWindow),
+    maxTokens: parsePositiveInt(fields?.maxTokens),
+  }, defaults)
+}
+
 /**
  * Coerce a stored record into the account document, dropping anything unknown.
  *
@@ -191,19 +205,9 @@ function parsePositiveInt(value) {
  * @param {{ contextWindow: number, maxTokens: number }} [defaults] - default window limits.
  * @returns {{ base: string, userToken: string, password: string, carType: string, language: string, contextWindow: number, maxTokens: number, snapshot?: object }} the document.
  */
-function readDocument(record, defaults = { contextWindow: DEFAULT_CONTEXT_WINDOW, maxTokens: DEFAULT_MAX_TOKENS }) {
-  const empty = {
-    base: DEFAULT_BASE,
-    userToken: '',
-    password: '',
-    carType: DEFAULT_CAR_TYPE,
-    language: 'zh-CN',
-    contextWindow: defaults.contextWindow,
-    maxTokens: defaults.maxTokens,
-  }
-  if (record === null || typeof record !== 'object' || record.kind !== 'grant') return empty
-  const payload = record.payload
-  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return empty
+function readDocument(record, defaults) {
+  const value = record?.kind === 'grant' ? record.payload : undefined
+  const payload = value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {}
   const text = (value, fallback) => (typeof value === 'string' && value.length > 0 ? value : fallback)
   return {
     base: typeof payload.base === 'string' ? payload.base.replace(/\/+$/, '') : DEFAULT_BASE,
@@ -211,8 +215,7 @@ function readDocument(record, defaults = { contextWindow: DEFAULT_CONTEXT_WINDOW
     password: typeof payload.password === 'string' ? payload.password : '',
     carType: text(payload.carType, DEFAULT_CAR_TYPE),
     language: text(payload.language, 'zh-CN'),
-    contextWindow: parsePositiveInt(payload.contextWindow) ?? defaults.contextWindow,
-    maxTokens: parsePositiveInt(payload.maxTokens) ?? defaults.maxTokens,
+    ...readLimits(payload, defaults),
     ...isSnapshot(payload.snapshot) ? { snapshot: payload.snapshot } : {},
   }
 }
@@ -283,28 +286,26 @@ function normalizeLimits(input, current) {
   const hasWindow = input?.contextWindow !== undefined
   const hasMax = input?.maxTokens !== undefined
   const contextWindow = hasWindow ? parsePositiveInt(input.contextWindow) : current.contextWindow
-  if (contextWindow === undefined) return { error: 'context-window-invalid', field: 'contextWindow' }
+  if (contextWindow === undefined || contextWindow < 2) return { error: 'context-window-invalid', field: 'contextWindow' }
   const maxTokens = hasMax ? parsePositiveInt(input.maxTokens) : current.maxTokens
   if (maxTokens === undefined) return { error: 'max-tokens-invalid', field: 'maxTokens' }
-  if (maxTokens > contextWindow) return { error: 'max-tokens-exceeds-window', field: 'maxTokens' }
+  if (maxTokens >= contextWindow) return { error: 'max-tokens-exceeds-window', field: 'maxTokens' }
   return { document: { ...current, contextWindow, maxTokens } }
 }
 
 /**
- * Normalize a submitted account document, keeping stored secrets on a blank.
+ * Normalize submitted settings. Only the saved origin can reuse a blank password.
  * @param {Record<string, unknown>} input - submitted fields.
  * @param {ReturnType<typeof readDocument>} current - the stored document.
  * @returns {{ document?: ReturnType<typeof readDocument>, error?: string, field?: string }} the outcome.
  */
 function normalizeAccount(input, current) {
   const userToken = typeof input?.userToken === 'string' ? input.userToken.trim() : current.userToken
-  const password = typeof input?.password === 'string' && input.password.length > 0 ? input.password : current.password
   const base = typeof input?.base === 'string' ? input.base.trim() : current.base
   // The address has no built-in default: this package ships no endpoint, so an
   // account with no address is an account that has not been configured.
   if (base.length === 0) return { error: 'base-required', field: 'base' }
   if (userToken.length === 0) return { error: 'user-token-required', field: 'userToken' }
-  if (password.length === 0) return { error: 'password-required', field: 'password' }
   let url
   try {
     url = new URL(base)
@@ -318,6 +319,9 @@ function normalizeAccount(input, current) {
     return { error: 'base-invalid', field: 'base' }
   }
   const origin = url.origin
+  const password = typeof input?.password === 'string' && input.password.length > 0
+    ? input.password : origin === current.base ? current.password : ''
+  if (!password) return { error: 'password-required', field: 'password' }
   const limits = normalizeLimits(input, current)
   if (limits.error !== undefined) return limits
   // A changed account or origin invalidates the held session: it belongs to the
@@ -343,14 +347,13 @@ function normalizeAccount(input, current) {
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
  */
 export function apply(ctx, config) {
-  const defaults = {
-    contextWindow: parsePositiveInt(config?.contextWindow) ?? DEFAULT_CONTEXT_WINDOW,
-    maxTokens: parsePositiveInt(config?.maxTokens) ?? DEFAULT_MAX_TOKENS,
-  }
+  const defaults = readLimits(config)
   const log = (message) => ctx.logger?.warn?.(`[dsh-gemini-web] ${message}`)
   let warnedNoCredentials = false
   /** Cancels this plugin's in-flight network work when the fibre is disposed. */
   const lifecycle = new AbortController()
+  /** Settings requests and attachment reads belong to one saved account. */
+  let accountCalls = new AbortController()
   /** @type {GeminiWebAdapter | undefined} */
   let adapter
 
@@ -358,28 +361,43 @@ export function apply(ctx, config) {
   let cached
   let cacheVersion = 0
   const readAccount = async () => {
+    if (lifecycle.signal.aborted) return undefined
     if (cached !== undefined) return cached
     const seam = credentialsOf(ctx)
     if (seam === undefined) return undefined
-    const version = cacheVersion
-    const document = readDocument(await seam.readRecord(recordKeyFor(seam, RECORD_ID)), defaults)
-    if (version === cacheVersion) cached = document
-    return document
+    // Share cold reads. If a write or disposal won the race, even callers that
+    // were already waiting must see the replacement, not the old record.
+    const pending = Promise.resolve(seam.readRecord(recordKeyFor(seam, RECORD_ID))).then((record) => {
+      if (cached !== pending) return readAccount()
+      cached = readDocument(record, defaults)
+      return cached
+    })
+    cached = pending
+    try {
+      return await pending
+    } catch (error) {
+      if (cached === pending) cached = undefined
+      throw error
+    }
   }
 
   /** Apply one mutation inside the seam's exclusive write path. */
   const updateAccount = async (mutate) => {
+    lifecycle.signal.throwIfAborted()
     const seam = credentialsOf(ctx)
     if (seam === undefined) throw Object.assign(new Error('no credential store'), { code: 'no-credentials' })
     ++cacheVersion
     cached = undefined
     let appliedVersion = -1
     const next = await seam.modifyRecord(recordKeyFor(seam, RECORD_ID), async (record) => {
+      // The store may have queued this callback behind another writer.
+      if (lifecycle.signal.aborted) return undefined
       appliedVersion = ++cacheVersion
       const document = mutate(readDocument(record, defaults))
       if (document === undefined) return undefined
       return { kind: 'grant', payload: document }
     })
+    lifecycle.signal.throwIfAborted()
     const resolved = next === undefined ? undefined : readDocument(next, defaults)
     if (appliedVersion === cacheVersion) cached = resolved
     return resolved
@@ -400,12 +418,7 @@ export function apply(ctx, config) {
       }
     },
     writeSnapshot: async (snapshot) => {
-      await updateAccount((current) => ({
-        ...current,
-        // Only persist a session that still describes the configured account: a
-        // password changed while the login was in flight must not be overwritten.
-        ...snapshotMatches(snapshot, current) ? { snapshot } : {},
-      }))
+      await updateAccount((current) => sessions.current === snapshot && snapshotMatches(snapshot, current) ? { ...current, snapshot } : undefined)
     },
     onRebuild: () => {
       // A rebuilt session means a new upstream conversation space: every thread
@@ -417,7 +430,8 @@ export function apply(ctx, config) {
   })
 
   /** Resolve an image attachment to bytes the site can be given. */
-  const readImage = async (ref) => {
+  const readImage = async (ref, signal = accountCalls.signal) => {
+    signal.throwIfAborted()
     const attachments = ctx.get('attachments')
     if (attachments === undefined || typeof attachments.readImage !== 'function') {
       // A silent skip here used to surface as "the model cannot see images",
@@ -426,7 +440,8 @@ export function apply(ctx, config) {
       return undefined
     }
     try {
-      const stored = await attachments.readImage(ref)
+      const stored = await raceSignal(attachments.readImage(ref, signal), signal)
+      signal.throwIfAborted()
       // The store answers `{ ref, data }`; the media type lives on the nested ref.
       // Reading it off the top level yielded undefined, which the upload then sent
       // as the MIME type, so the site refused the image and the model saw nothing.
@@ -437,47 +452,32 @@ export function apply(ctx, config) {
       }
       return { data: stored.data, mediaType }
     } catch (error) {
+      signal.throwIfAborted()
       log(`could not read image attachment: ${error?.message ?? 'unknown'}`)
       return undefined
     }
   }
 
-  /** Resolve a stored image reference to its local host path for omitted-replay hints. */
-  const imageHostPath = (ref) => {
-    const attachments = ctx.get('attachments')
-    if (typeof attachments?.imageHostPath !== 'function') return undefined
+  /** Host paths support local deduplication. Model-visible hints need the tool filesystem's mapping. */
+  const attachmentHostPath = (method) => (ref) => {
     try {
-      const hostPath = attachments.imageHostPath(ref)
+      const hostPath = ctx.get('attachments')?.[method]?.(ref)
       return typeof hostPath === 'string' && hostPath.length > 0 ? hostPath : undefined
     } catch {
       return undefined
     }
   }
-
-  /** Resolve a stored file reference to its local host path for omitted-replay hints. */
-  const fileHostPath = (ref) => {
-    const attachments = ctx.get('attachments')
-    if (typeof attachments?.fileHostPath !== 'function') return undefined
+  const mapHostPath = (path) => {
     try {
-      const hostPath = attachments.fileHostPath(ref)
-      return typeof hostPath === 'string' && hostPath.length > 0 ? hostPath : undefined
+      return ctx.get('fs')?.processPathFromHostPath?.(path)
     } catch {
       return undefined
     }
   }
 
-  // The LLM route: one registration, disposed with this plugin's fibre.
-  //
-  // Deliberately *not* paired with `registerConfigurableProviders`. That directory
-  // feeds 设置 → 模型, whose rows are edited through a generic provider form — one
-  // that only has a curated layout for the two adapter families DSH ships with, so
-  // a third-party route appears there as an uneditable card. This provider's
-  // account lives in the credential store and is edited on the plugin's own page,
-  // so listing it in that page would offer a row that cannot be configured and
-  // imply this plugin is set up the way the others are. The composer's model
-  // selector reads the live route directly, so nothing else is affected.
   /** Resolve a verbatim file attachment to bytes when it is an uploadable media/PDF type. */
-  const readFile = async (ref, signal) => {
+  const readFile = async (ref, signal = accountCalls.signal) => {
+    signal.throwIfAborted()
     const attachments = ctx.get('attachments')
     if (attachments === undefined) return undefined
     const refType = typeof ref?.mediaType === 'string' ? ref.mediaType : undefined
@@ -495,24 +495,47 @@ export function apply(ctx, config) {
         }
         const chunks = []
         let total = 0
-        for await (const chunk of attachments.readFileStream(ref)) {
-          signal?.throwIfAborted()
-          total += chunk.byteLength
-          if (total > MAX_UPLOAD_FILE_BYTES) {
-            log(`skipping upload of ${ref.name}: exceeds ${MAX_UPLOAD_FILE_BYTES}-byte limit`)
-            return undefined
+        const source = attachments.readFileStream(ref, signal)
+        // DSH accepts a signal. Also stop a legacy Node stream blocked on its
+        // next chunk, where checking only inside the loop would be too late.
+        const stop = () => source.destroy?.()
+        signal.addEventListener('abort', stop, { once: true })
+        try {
+          for await (const chunk of source) {
+            signal.throwIfAborted()
+            total += chunk.byteLength
+            if (total > MAX_UPLOAD_FILE_BYTES) {
+              log(`skipping upload of ${ref.name}: exceeds ${MAX_UPLOAD_FILE_BYTES}-byte limit`)
+              return undefined
+            }
+            chunks.push(chunk)
           }
-          chunks.push(chunk)
+        } finally {
+          signal.removeEventListener('abort', stop)
         }
+        signal.throwIfAborted()
         if (total === 0) return undefined
         const buf = Buffer.concat(chunks, total)
         return { data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), mediaType, name: ref.name }
       }
     } catch (error) {
-      if (signal?.aborted) throw error
+      signal.throwIfAborted()
       log(`could not read file attachment: ${error?.message ?? 'unknown'}`)
     }
     return undefined
+  }
+
+  // DSH projects file blocks to paths in its execution environment. A file
+  // with the same name on the Harness host might have different contents.
+  const readWorkspaceFile = async (ref, signal) => {
+    const fs = ctx.get('fs')
+    if (!fs?.resolve || !fs.readBytes) return readLocalMediaFile(ref, signal, log)
+    const target = await fs.resolve(ref.path, { signal })
+    signal.throwIfAborted()
+    const data = await fs.readBytes(target, signal, MAX_UPLOAD_FILE_BYTES)
+    signal.throwIfAborted()
+    if (!data.byteLength) throw new Error('file is empty')
+    return { ...ref, data }
   }
 
   adapter = new GeminiWebAdapter({
@@ -521,10 +544,15 @@ export function apply(ctx, config) {
     readAccount,
     readImage,
     readFile,
-    imageHostPath,
-    fileHostPath,
+    readLocalFile: readWorkspaceFile,
+    workspaceFs: () => ctx.get('fs'),
+    imageHostPath: attachmentHostPath('imageHostPath'),
+    fileHostPath: attachmentHostPath('fileHostPath'),
+    mapHostPath,
     log,
   })
+  // The selector reads this route directly. The generic Settings → Models form
+  // cannot edit this account, so it needs no registerConfigurableProviders entry.
   ctx.effect(
     () => ctx.llm.registerAdapter([PROVIDER], /** @type {GeminiWebAdapter} */ (adapter)),
     'dsh-gemini-web: llm route',
@@ -534,97 +562,98 @@ export function apply(ctx, config) {
     // otherwise write a snapshot for an unloaded plugin, and a held session would
     // keep its cookies in memory.
     lifecycle.abort(new Error('plugin disposed'))
+    accountCalls.abort(lifecycle.signal.reason)
     sessions.dispose()
-    adapter?.clearThreads()
+    adapter?.clearAccountState()
     cacheVersion++
     cached = undefined
   }, 'dsh-gemini-web: lifecycle')
 
-  /**
-   * Rebuild the site session within one page request's deadline.
-   * @returns {Promise<void>} resolves once a session is held.
-   */
-  const opSignal = () => AbortSignal.any([lifecycle.signal, AbortSignal.timeout(LOGIN_DEADLINE_MS)])
+  const view = (document) => publicState(document, sessions.status(), sessions.planStatus())
 
-  const reconnect = (signal = opSignal()) => sessions.rebuild({
-    force: true,
-    signal,
-  })
-
-  /** Best-effort plan refresh: a mirror without `/frontend-api/getme` must not break account operations. */
-  const refreshPlan = async (signal, force = false) => {
+  // A catalog listener failure cannot undo a committed settings change.
+  const notifyModels = async () => {
     try {
-      await sessions.getPlanInfo(signal, { force })
+      await ctx.emit?.('llm/models-updated', PROVIDER)
     } catch {
-      // Ignore plan lookup failures here; the page simply omits the plan row.
+      log('llm/models-updated notification failed')
     }
   }
 
-  /** Ensure an account document is loaded and has base/userToken/password configured. */
-  const requireConfigured = async () => {
-    const current = await readAccount()
-    if (current === undefined) return { error: { ok: false, error: 'no-credentials' } }
-    if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
-      return { error: { ok: false, error: 'not-configured' } }
-    }
-    return { current }
+  const resetAccount = (reason) => {
+    accountCalls.abort()
+    accountCalls = new AbortController()
+    sessions.resetAccount(reason)
+    adapter?.clearAccountState()
+    void notifyModels()
   }
 
-  /**
-   * The page's operations. `read` is a mount read; `save` writes the account;
-   * `forget` clears it; `test` proves the credentials work.
-   */
+  /** Never combine one account's async result with another account's live status. */
+  const withSession = async (failure, run, disconnected) => {
+    const account = accountCalls.signal
+    const signals = [account, AbortSignal.timeout(LOGIN_DEADLINE_MS)]
+    if (disconnected) signals.push(disconnected)
+    const signal = AbortSignal.any(signals)
+    let current, result
+    try {
+      current = await raceSignal(readAccount(), signal)
+      signal.throwIfAborted()
+      if (current === undefined) return { ok: false, error: 'no-credentials' }
+      if (!current.base || !current.userToken || !current.password) return { ok: false, error: 'not-configured' }
+      const fields = await run(signal)
+      if (fields?.ok === false) return fields
+      result = { ok: true, ...fields }
+    } catch (error) {
+      if (!current) return { ok: false, error: signal.aborted ? failure : 'internal' }
+      // A site may echo submitted text in its rejection message.
+      const message = typeof error?.message === 'string' ? error.message.replaceAll(current.password, '••••') : 'unknown'
+      result = { ok: false, error: failure, message }
+    }
+    if (account.aborted) return { ok: false, error: failure }
+    return { ...result, ...view(current) }
+  }
+
+  const reconnect = async (signal) => {
+    await sessions.rebuild({ force: true, signal })
+    try {
+      await sessions.getPlanInfo(signal)
+    } catch {
+      // Plan data is optional on some sites. A successful login is still useful.
+    }
+  }
+
   const operations = {
-    async read() {
-      const document = await readAccount()
+    async read(_input, disconnected) {
+      const signal = AbortSignal.any([lifecycle.signal, disconnected, AbortSignal.timeout(LOGIN_DEADLINE_MS)])
+      const document = await raceSignal(readAccount(), signal)
       if (document === undefined) return { ok: false, error: 'no-credentials' }
-      return { ok: true, ...publicState(document, sessions.status(), sessions.planStatus()) }
+      return { ok: true, ...view(document) }
     },
-    async plan(input) {
-      const { current, error: configError } = await requireConfigured()
-      if (configError !== undefined) return configError
-      try {
-        await sessions.getPlanInfo(opSignal(), { force: input?.force === true || input?.force === 'true' })
-        return { ok: true, ...publicState(current, sessions.status(), sessions.planStatus()) }
-      } catch (error) {
-        return { ok: false, error: 'plan-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }
-      }
+    plan(input, disconnected) {
+      return withSession('plan-failed', async (signal) => {
+        await sessions.getPlanInfo(signal, { force: input.force === true || input.force === 'true' })
+      }, disconnected)
     },
     async save(input) {
-      // Normalizing inside the write path keeps the read and the write atomic: a
-      // snapshot written between them would otherwise be dropped or resurrected.
+      // Validate inside the store's exclusive write so concurrent snapshot updates survive.
       let outcome
-      const written = await updateAccount((current) => {
+      await updateAccount((current) => {
         outcome = normalizeAccount(input, current)
-        return outcome.error === undefined ? outcome.document : undefined
+        return outcome.document
       })
-      if (outcome?.error !== undefined) return { ok: false, error: outcome.error, field: outcome.field }
-      const doc = written ?? (await readAccount()) ?? readDocument(undefined, defaults)
-      ctx.emit?.('llm/models-updated', PROVIDER)
-      // A saved account is proven by using it: the page learns immediately
-      // whether the address or the password is wrong.
-      sessions.clearRejectedCars()
-      sessions.invalidate('account saved', undefined, { dropAuth: true })
-      adapter?.clearThreads()
-      try {
-        const signal = opSignal()
-        await reconnect(signal)
-        await refreshPlan(signal, false)
-        return { ok: true, ...publicState(doc, sessions.status(), sessions.planStatus()) }
-      } catch (error) {
-        return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(doc, sessions.status(), sessions.planStatus()) }
-      }
+      if (outcome.error !== undefined) return { ok: false, ...outcome }
+      resetAccount('account saved')
+      return withSession('login-failed', reconnect)
     },
     async saveLimits(input) {
       let outcome
       const written = await updateAccount((current) => {
         outcome = normalizeLimits(input, current)
-        return outcome.error === undefined ? outcome.document : undefined
+        return outcome.document
       })
-      if (outcome?.error !== undefined) return { ok: false, error: outcome.error, field: outcome.field }
-      const doc = written ?? (await readAccount()) ?? readDocument(undefined, defaults)
-      ctx.emit?.('llm/models-updated', PROVIDER)
-      return { ok: true, ...publicState(doc, sessions.status(), sessions.planStatus()) }
+      if (outcome.error !== undefined) return { ok: false, ...outcome }
+      void notifyModels()
+      return { ok: true, ...view(written ?? outcome.document) }
     },
     async forget() {
       const written = await updateAccount((current) => ({
@@ -636,50 +665,26 @@ export function apply(ctx, config) {
         contextWindow: current.contextWindow,
         maxTokens: current.maxTokens,
       }))
-      const doc = written ?? (await readAccount()) ?? readDocument(undefined, defaults)
-      sessions.clearRejectedCars()
-      sessions.invalidate('account cleared', undefined, { dropAuth: true })
-      adapter?.clearThreads()
-      ctx.emit?.('llm/models-updated', PROVIDER)
-      return { ok: true, ...publicState(doc, sessions.status(), sessions.planStatus()) }
+      resetAccount('account cleared')
+      return { ok: true, ...view(written ?? await readAccount() ?? readDocument(undefined, defaults)) }
     },
-    async test() {
-      const { current, error: configError } = await requireConfigured()
-      if (configError !== undefined) return configError
-      sessions.clearRejectedCars()
-      sessions.invalidate('connection test', undefined, { dropAuth: true })
-      adapter?.clearThreads()
-      try {
-        const signal = opSignal()
-        await reconnect(signal)
-        await refreshPlan(signal, false)
-        return { ok: true, ...publicState(current, sessions.status(), sessions.planStatus()) }
-      } catch (error) {
-        return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }
-      }
+    test() {
+      return withSession('login-failed', (signal) => {
+        sessions.clearRejectedCars()
+        sessions.invalidate('connection test', undefined, { dropAuth: true })
+        adapter?.clearThreads()
+        return reconnect(signal)
+      })
     },
-    async listCars() {
-      const { current, error: configError } = await requireConfigured()
-      if (configError !== undefined) return configError
-      const signal = opSignal()
-      try {
-        const cars = await sessions.listAvailableCars(signal)
-        return { ok: true, cars, ...publicState(current, sessions.status(), sessions.planStatus()) }
-      } catch (error) {
-        return { ok: false, error: 'cars-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }
-      }
+    listCars(_input, disconnected) {
+      return withSession('cars-failed', async (signal) => ({ cars: await sessions.listAvailableCars(signal) }), disconnected)
     },
-    async selectCar(input) {
-      const { current, error: configError } = await requireConfigured()
-      if (configError !== undefined) return configError
-      const carId = typeof input?.carId === 'string' ? input.carId.trim() : ''
-      if (carId.length === 0) return { ok: false, error: 'car-required' }
-      try {
-        await sessions.selectCar(carId, opSignal())
-        return { ok: true, ...publicState(current, sessions.status(), sessions.planStatus()) }
-      } catch (error) {
-        return { ok: false, error: 'car-switch-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }
-      }
+    selectCar(input) {
+      return withSession('car-switch-failed', async (signal) => {
+        const carId = typeof input.carId === 'string' ? input.carId.trim() : ''
+        if (!carId) return { ok: false, error: 'car-required' }
+        await sessions.selectCar(carId, signal)
+      })
     },
   }
 
@@ -687,6 +692,8 @@ export function apply(ctx, config) {
   const MUTATING = new Set(['save', 'saveLimits', 'forget', 'test', 'selectCar'])
 
   const handle = async (request, response, peer) => {
+    const unavailable = () => respond(response, 503, { ok: false, error: 'internal' })
+    if (lifecycle.signal.aborted) return unavailable()
     if (peer?.principal?.kind !== 'owner') {
       respond(response, 403, { ok: false, error: 'forbidden' })
       return
@@ -715,8 +722,9 @@ export function apply(ctx, config) {
         return
       }
       try {
-        input = await readJsonBody(request)
+        input = await readJsonBody(request, lifecycle.signal)
       } catch (error) {
+        if (lifecycle.signal.aborted) return unavailable()
         const tooLarge = error?.code === 'body-too-large'
         const timedOut = error?.code === 'body-timeout'
         respond(response, tooLarge ? 413 : timedOut ? 408 : 400, {
@@ -735,7 +743,7 @@ export function apply(ctx, config) {
       }
       input = Object.fromEntries(url.searchParams.entries())
     }
-    const operation = String(input?.op ?? '')
+    const operation = typeof input.op === 'string' ? input.op : ''
     const run = Object.hasOwn(operations, operation) ? operations[operation] : undefined
     if (run === undefined) {
       respond(response, 400, { ok: false, error: 'unknown-operation' })
@@ -746,12 +754,26 @@ export function apply(ctx, config) {
       respond(response, 405, { ok: false, error: 'method-not-allowed' })
       return
     }
+    // A closed page no longer needs its lookups. Committed writes must still
+    // complete their account cleanup and catalog notification.
+    const query = MUTATING.has(operation) ? undefined : new AbortController()
+    const onClose = () => query.abort()
+    if (query) {
+      if (response.destroyed || response.writableEnded) return
+      response.once?.('close', onClose)
+    }
     try {
-      respond(response, 200, await run(input))
+      if (lifecycle.signal.aborted) return unavailable()
+      const result = await run(input, query?.signal)
+      if (lifecycle.signal.aborted) return unavailable()
+      respond(response, 200, result)
     } catch (error) {
+      if (lifecycle.signal.aborted) return unavailable()
       const code = error?.code === 'no-credentials' ? 'no-credentials' : 'internal'
       log(`${operation} failed: ${error?.message ?? 'unknown error'}`)
       respond(response, code === 'no-credentials' ? 503 : 500, { ok: false, error: code })
+    } finally {
+      if (query) response.off?.('close', onClose)
     }
   }
 
@@ -765,18 +787,19 @@ export function apply(ctx, config) {
   // Warm the session at startup so the first turn does not pay for it. A machine
   // with no account configured simply has nothing to warm.
   void (async () => {
+    const signal = accountCalls.signal
     try {
       const document = await readAccount()
-      if (lifecycle.signal.aborted) return
+      if (signal.aborted) return
       if (document === undefined
         || document.base.length === 0
         || document.userToken.length === 0
         || document.password.length === 0) return
-      await sessions.rebuild({ signal: lifecycle.signal })
-      if (lifecycle.signal.aborted) return
+      await sessions.ensure(signal)
+      if (signal.aborted) return
       log(`ready on car ${sessions.status().car ?? 'unknown'}`)
     } catch (error) {
-      if (lifecycle.signal.aborted) return
+      if (signal.aborted) return
       log(`warm-up skipped: ${error?.message ?? 'unknown'}`)
     }
   })()

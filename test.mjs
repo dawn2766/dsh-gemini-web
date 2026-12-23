@@ -5,11 +5,16 @@
  */
 
 import assert from 'node:assert/strict'
+import { test as check } from 'node:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_CHUNKS, MAX_REPLAY_ESCAPED_BYTES, MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, ROLLING_SUMMARY_MAX_BYTES, ROLLING_SUMMARY_MAX_ESCAPED_BYTES, doubleEscapedBytes, restoreLocalLinks, splitReplayChunks, splitReplayEntriesTail, splitReplayTail, truncateToLimits } from './src/adapter.mjs'
+import {
+  GeminiWebAdapter, LARGE_REPLAY_APOLOGY_BYTES, MAX_AUX_REPLAY_CHUNKS, MAX_REPLAY_CHUNKS,
+  MAX_REPLAY_PROMPT_BYTES, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_ESCAPED_BYTES, ROLLING_SUMMARY_MAX_BYTES,
+  doubleEscapedBytes, restoreLocalLinks, splitReplayChunks, splitReplayEntriesTail, splitReplayTail, truncateToLimits,
+} from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -48,13 +53,6 @@ import {
 
 /** The real fetch, restored when the suite ends so a later tool sees no stub. */
 const realFetch = globalThis.fetch
-
-let checks = 0
-const check = async (name, run) => {
-  await run()
-  checks++
-  console.log(`  ok  ${name}`)
-}
 
 /**
  * Drive one turn's chunks through the adapter.
@@ -511,7 +509,6 @@ await check('a car reported unavailable is switched, not surfaced', async () => 
     calls++
     return calls === 1 ? upstreamResponse([errorFrame(1061, 'this car is unavailable')]) : upstreamResponse([frameWith('the answer from the other car, long enough')])
   }
-  const cars = ['car-a', 'car-b']
   let held = 'car-a'
   const adapter = new GeminiWebAdapter({
     sessions: {
@@ -651,7 +648,7 @@ await check('warm() forces a fresh login instead of re-adopting the old snapshot
   assert.equal(seen.length, 0, 'the snapshot was adopted first')
   manager.warm(true)
   // The refresh runs in the background; give it a turn of the loop.
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await new Promise(setImmediate)
   assert.ok(seen.some((entry) => entry.url.includes('/frontend-api/login')), 'the refresh logged in')
   assert.ok(state.written.length > 0, 'the refreshed session was persisted')
   assert.ok(manager.status().since > snapshot.at, 'the held session is the new one')
@@ -702,7 +699,7 @@ await check('a dropped car is skipped by the next build, even when it ranks firs
     { carID: 'car-2', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 50 } } },
   ]
   const entered = []
-  globalThis.fetch = async (url, init) => {
+  globalThis.fetch = async (url) => {
     const address = String(url)
     if (address.includes('/frontend-api/login')) {
       return { ok: true, status: 200, headers: new Headers({ 'set-cookie': 'SID=x; Path=/' }), text: async () => '{"code":1}', body: null }
@@ -888,7 +885,8 @@ await check('the retry policy is flat, the shape the retry loop reads', async ()
     readImage: async () => undefined,
   }).providerRetryPolicy('gemini-web')
   assert.equal(policy.mode, 'normal')
-  assert.equal(policy.maxRetries, 20)
+  assert.equal(policy.maxRetries, 5)
+  assert.deepEqual(policy.retryableCodes, [CODES.RATE_LIMIT, CODES.SERVER, CODES.TIMEOUT, CODES.TRANSPORT])
   assert.equal(policy.initialDelayMs, 500)
   assert.equal(policy.maxDelayMs, 10_000)
   assert.equal(policy.jitterRatio, 0.2)
@@ -958,8 +956,8 @@ await check('the adapter answers every method the registry calls', async () => {
   for (const method of ['providerInfo', 'providerRetryPolicy', 'imageRequestPricing', 'imageRequestTarget', 'listModels', 'resolveModel', 'prepareCall']) {
     assert.equal(typeof subject[method], 'function', `${method} is implemented`)
   }
-  // No route-owned pricing, and the image is sent as stored.
-  assert.equal(subject.imageRequestPricing('gemini-web', 'gemini-neon'), undefined)
+  // Synchronous per-occurrence estimates, and the image is sent as stored.
+  assert.deepEqual(subject.imageRequestPricing('gemini-web', 'gemini-neon').priceImages([]), [])
   assert.deepEqual(
     subject.imageRequestTarget('gemini-web', 'gemini-neon', { width: 4, height: 3, bytes: 99 }),
     { width: 4, height: 3, maxImageBytes: 99, imageTargetBytes: 99 },
@@ -1281,8 +1279,8 @@ await check('unescaped inner quotes inside JSON string values are repaired into 
   assert.ok(JSON.parse(call2.block.arguments).new_string.includes('请发起新的对话'))
 })
 
-await check('unbalanced leading brace does not abort scanning for a later tool envelope', async () => {
-  const answer = 'Note: {unclosed\n```json\n{"tool_calls":[{"name":"read","arguments":{"file_path":"a.js"}}]}\n```'
+await check('an unbalanced brace in prose does not hide a dedicated tool block', async () => {
+  const answer = 'Note: {unclosed\n```tool_calls\n{"tool_calls":[{"name":"read","arguments":{"file_path":"a.js"}}]}\n```'
   const chunks = await framesOf([[frameWith(answer)]], { tools: [{ name: 'read' }] })
   const call = chunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
   assert.ok(call !== undefined)
@@ -1688,6 +1686,7 @@ await check('streamTurn polls hNvQHb for async video_generation turns and falls 
     { pollIntervalMs: 5, pollTimeoutMs: 12 },
   )
   assert.equal(timedOut.text, '正在生成视频，请稍候。')
+  assert.equal(timedOut.pending, true)
   assert.equal(timedOut.media.length, 0)
 })
 
@@ -1816,8 +1815,9 @@ await check('downloadMedia upgrades image URL, falls back on 404, and scopes coo
   const res = await downloadMedia(session, { kind: 'image', url: GUC + '/gg/fallback-img' }, undefined, { fetch: mockFetch })
   assert.equal(seen.length, 2)
   assert.equal(seen[0].url, GUC + '/gg/fallback-img=s2048-rj')
-  assert.equal(seen[0].cookie, 'SID=secret')
+  assert.equal(seen[0].cookie, undefined)
   assert.equal(seen[1].url, GUC + '/gg/fallback-img')
+  assert.equal(seen[1].cookie, undefined)
   assert.equal(res.ext, '.png')
   assert.equal(res.mediaType, 'image/png')
   assert.deepEqual(res['data'], pngBytes)
@@ -3255,12 +3255,12 @@ await check('non-JSON code fence streams immediately instead of holding until st
   assert.ok(deltaCount >= 2, `expected incremental deltas, got ${deltaCount}`)
 })
 
-await check('usage includes totalTokens and explicit cacheReadTokens, and unknown model throws UNKNOWN_MODEL', async () => {
+await check('estimated usage omits authoritative totalTokens and unknown model throws UNKNOWN_MODEL', async () => {
   const chunks = await framesOf([[frameWith('hello world answer')]])
   const usage = chunks.find((c) => c.type === 'usage')?.usage
   assert.ok(usage !== undefined)
   assert.equal(usage.cacheReadTokens, 0)
-  assert.equal(usage.totalTokens, usage.inputTokens + usage.cacheReadTokens + usage.outputTokens)
+  assert.equal(Object.hasOwn(usage, 'totalTokens'), false)
   const adapter = new GeminiWebAdapter({
     sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
     readAccount: async () => ({}),
@@ -3476,7 +3476,7 @@ await check('compaction call stays isolated from main thread and post-compaction
     readImage: async () => undefined,
   })
   const tools = [{ name: 'read', description: 'read file', parameters: { type: 'object', properties: {} } }]
-  // 1) Compaction auxiliary call honours caller-supplied tools without touching main session threads.
+  // 1) Compaction requests are text-only and isolated from the main session.
   for await (const _ of adapter.generate({
     model: 'gemini-neon',
     purpose: 'compaction',
@@ -3488,7 +3488,7 @@ await check('compaction call stays isolated from main thread and post-compaction
     ],
   })) {}
   assert.equal(adapter.threads.size, 0, 'auxiliary compaction call did not create or pollute main thread')
-  assert.ok(bodies[0].includes('You can call these tools:'), 'compaction prompt honours caller tools consistently')
+  assert.ok(!bodies[0].includes('You can call these tools:'), 'a checkpoint asks for text only, with no tool bridge')
   assert.ok(bodies[0].includes('OLD-TASK'))
   // 2) After compaction replaces history with a checkpoint, main session drops stale thread.
   const m1 = [{ role: 'user', content: [{ type: 'text', text: 'BEFORE-COMPACT' }] }]
@@ -3508,7 +3508,7 @@ await check('listAvailableCars reuses cookies, reports quotas/cooldown, and sele
   let logins = 0
   let rebuilds = 0
   let persisted
-  let failCar = undefined
+  let failCar
   let expireOnce = false
   const account = { base: 'https://x.test', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }
   const site = {
@@ -4601,7 +4601,7 @@ await check('host environment and markdown link notes inject on non-auxiliary he
   ]
   for await (const _ of adapter.generate({ model: 'gemini-neon', system, messages: m2, tools })) {}
   for await (const _ of adapter.generate({ model: 'gemini-neon', system, messages: [{ role: 'user', content: [{ type: 'text', text: 'no-tools' }] }] })) {}
-  for await (const _ of adapter.generate({ model: 'gemini-neon', system, purpose: 'compaction', tools, messages: [{ role: 'user', content: [{ type: 'text', text: 'compact' }] }] })) {}
+  for await (const _ of adapter.generate({ model: 'gemini-neon', system, purpose: 'auxiliary', tools, messages: [{ role: 'user', content: [{ type: 'text', text: 'inspect' }] }] })) {}
   assert.equal(prompts.length, 4)
   assert.ok(prompts[0].includes('The user cannot see Gemini\'s web UI or Canvas, so do not refer to them.'), 'turn 1 head includes portable host environment note')
   assert.ok(prompts[0].includes('runs those calls locally under session permissions'), 'turn 1 head clarifies local machine tool execution')
@@ -4903,7 +4903,7 @@ await check('late failure on an already-replaced session does not discardCar', a
   })
   await assert.rejects(async () => {
     for await (const _ of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {}
-  }, (error) => error.code === CODES.RATE_LIMIT)
+  }, (error) => error.code === CODES.STREAM_CLOSED && error.cause?.code === CODES.RATE_LIMIT)
   assert.deepEqual(discarded, [])
 })
 
@@ -5278,7 +5278,7 @@ await check('sustained TRANSPORT errors surface error.cause and do not poison he
     },
     (err) => err.code === CODES.TRANSPORT && isRetryable(err) && err.message.includes('ECONNRESET'),
   )
-  assert.equal(calls, 2, '1 initial try + 1 same-car retry before deferring to outer maxRetries=20')
+  assert.equal(calls, 2, '1 initial try + 1 same-car retry before deferring to outer backoff')
   assert.deepEqual(discarded, [])
   assert.deepEqual(invalidated, [])
 })
@@ -5319,7 +5319,7 @@ await check('adapter still retries [invalid URL] and /search?q= tool corruption 
         }
       }
       return {
-        text: '{"tool_calls":[{"name":"edit","arguments":{"file_path":"app/backend/app.py","old_string":"@app\\u002eget(\"/\\u003cpath\\u003apath\\u003e\")\\n    if target\\u002eis_file():","new_string":"ok"}}]}',
+        text: '{"tool_calls":[{"name":"edit","arguments":{"file_path":"app/backend/app.py","old_string":"@app\\u002eget("/\\u003cpath\\u003apath\\u003e")\\n    if target\\u002eis_file():","new_string":"ok"}}]}',
         steps: [], conv: 'c-edit', resp: 'r-edit-2', media: [],
       }
     },
@@ -5368,7 +5368,7 @@ await check('adapter still retries [invalid URL] and /search?q= tool corruption 
         }
       }
       return {
-        text: '{"tool_calls":[{"name":"edit","arguments":{"file_path":"app.py","old_string":"@app.get(\"/\\u003cpath\\u003apath\\u003e\")","new_string":"ok"}}]}',
+        text: '{"tool_calls":[{"name":"edit","arguments":{"file_path":"app.py","old_string":"@app.get("/\\u003cpath\\u003apath\\u003e")","new_string":"ok"}}]}',
         steps: [], conv: 'c-sq', resp: 'r-sq-2', media: [],
       }
     },
@@ -5763,6 +5763,10 @@ await check('rolling compaction resumes completed chunks after transient failure
   assert.equal(chunk1Calls.length, 1, 'chunk 1 is not re-summarized on retry after chunk 2 canned error')
 })
 
+function deferredPdf(path) {
+  return { call: { name: 'attach_media', id: 'private', arguments: JSON.stringify({ paths: [path] }) }, cwd: tmpdir() }
+}
+
 await check('clearThreads preserves pendingAttachments', async () => {
   const adapter = new GeminiWebAdapter({
     site: { uploadImage: async () => ({}), streamTurn: async () => ({ text: 'ok', steps: [], conv: 'c', resp: 'r', media: [] }) },
@@ -5770,7 +5774,7 @@ await check('clearThreads preserves pendingAttachments', async () => {
     readAccount: async () => ({}),
     readImage: async () => undefined,
   })
-  adapter.pendingAttachments.set('k', [{ path: 'a.pdf', mediaType: 'application/pdf', bytes: Buffer.from('x'), name: 'a.pdf' }])
+  adapter.pendingAttachments.set('k', { callIds: ['a'], exchanges: [deferredPdf('a.pdf')] })
   adapter.clearThreads()
   assert.equal(adapter.pendingAttachments.size, 1, 'clearThreads does not drop local pendingAttachments')
 })
@@ -5853,11 +5857,11 @@ await check('protocol & session hardening: streamTurn options, BardErrorInfo bou
     (err) => err.code === CODES.RATE_LIMIT,
   )
 
-  // 3. listCars classifies HTML login wall as AUTH and non-HTML non-JSON as SERVER.
+  // 3. listCars distinguishes an HTML login wall from malformed data.
   const htmlSite = createSiteClient(async () => new Response('<html><body>Login</body></html>', { status: 200 }))
   await assert.rejects(() => htmlSite.listCars(BASE, ['a=1']), (err) => err.code === CODES.AUTH)
   const brokenJsonSite = createSiteClient(async () => new Response('not-json-gateway-error', { status: 200 }))
-  await assert.rejects(() => brokenJsonSite.listCars(BASE, ['a=1']), (err) => err.code === CODES.SERVER)
+  await assert.rejects(() => brokenJsonSite.listCars(BASE, ['a=1']), (err) => err.code === CODES.MALFORMED)
 
   // 4. SessionManager._login isolates stale login across dropAuth/account change and updateCookies updates held session.
   let loginCalls = 0
@@ -5878,7 +5882,7 @@ await check('protocol & session hardening: streamTurn options, BardErrorInfo bou
     },
   })
   const first = sm.ensure()
-  await new Promise((r) => setTimeout(r, 10))
+  await new Promise((r) => { setTimeout(r, 10) })
   sm.invalidate('force dropAuth', undefined, { dropAuth: true })
   const second = await sm.ensure()
   assert.equal(loginCalls, 2, 'dropAuth starts a fresh login instead of joining stale loginPending')
@@ -5953,6 +5957,7 @@ await check('context orchestration hardening: chunk minEnd, file lookback, prese
     sessions: makeSessions(),
     readAccount: async () => ({}),
     readImage: async () => undefined,
+    readLocalFile: async ref => ({ ...ref, data: Buffer.from('%PDF') }),
     site: {
       uploadImage: async () => { uploadedCount++; return '/contrib/u1' },
       streamTurn: async () => {
@@ -5964,20 +5969,19 @@ await check('context orchestration hardening: chunk minEnd, file lookback, prese
       },
     },
   })
-  const retryMsgs = [{ role: 'user', content: [{ type: 'text', text: 'read it' }] }]
+  const retryMsgs = [{ role: 'user', content: [{ type: 'text', text: 'read it' }] }, { role: 'tool', toolCallId: 'fixture-batch-retry', content: 'ok' }]
   const retryKey = adapterRetry.threadKey(retryMsgs, 's-retry')
-  adapterRetry.pendingAttachments.set(retryKey, [{ path: 'clip.pdf', mediaType: 'application/pdf', bytes: Buffer.from('%PDF-1.4'), name: 'clip.pdf' }])
+  adapterRetry.pendingAttachments.set(retryKey, { callIds: ['fixture-batch-retry'], exchanges: [deferredPdf('clip.pdf')] })
   await assert.rejects(async () => {
     for await (const _ of adapterRetry.generate({ provider: 'gemini-web', model: 'gemini-auto', sessionId: 's-retry', messages: retryMsgs })) {}
   })
-  assert.equal(adapterRetry.pendingAttachments.get(retryKey)?.length, 1, 'queued attachment restored after failed turn')
+  assert.equal(adapterRetry.pendingAttachments.get(retryKey)?.exchanges.length, 1, 'queued attachment restored after failed turn')
   for await (const _ of adapterRetry.generate({ provider: 'gemini-web', model: 'gemini-auto', sessionId: 's-retry', messages: retryMsgs })) {}
   assert.equal(uploadedCount, 2, 'retry uploads restored queued attachment')
   assert.equal(adapterRetry.pendingAttachments.has(retryKey), false, 'queued attachment consumed after success')
 
   // 5. Rolling compaction updates cookies and treats high-escape compacted replay refusal as CONTEXT_WINDOW_EXCEEDED.
   let cookieUpdated = null
-  let callIdx = 0
   const adapterComp = new GeminiWebAdapter({
     sessions: makeSessions({ updateCookies: (carId, cookies) => { cookieUpdated = { carId, cookies } } }),
     readAccount: async () => ({}),
@@ -5985,7 +5989,6 @@ await check('context orchestration hardening: chunk minEnd, file lookback, prese
     site: {
       uploadImage: async () => ({}),
       streamTurn: async (_session, payload) => {
-        callIdx++
         if (payload.inner[0][0].includes('<conversation_excerpt')) {
           return { text: 'compact summary', steps: [], cookies: ['SID=from-sum'], media: [] }
         }
@@ -6200,9 +6203,9 @@ await check('v2.5 hardening: enterCar 429/5xx, rolling current_turn, in-turn too
       streamTurn: async () => ({ text: '{"tool_calls":[{"name":"read","arguments":{', steps: [], conv: '', resp: '', media: [] }),
     },
   })
-  const malMsgs = [{ role: 'user', content: [{ type: 'text', text: 'run' }] }]
+  const malMsgs = [{ role: 'user', content: [{ type: 'text', text: 'run' }] }, { role: 'tool', toolCallId: 'fixture-batch-mal', content: 'ok' }]
   const malKey = malAdapter.threadKey(malMsgs, 's-mal')
-  malAdapter.pendingAttachments.set(malKey, [{ path: 'a.pdf', mediaType: 'application/pdf', data: new Uint8Array([1]), name: 'a.pdf' }])
+  malAdapter.pendingAttachments.set(malKey, { callIds: ['fixture-batch-mal'], exchanges: [deferredPdf('a.pdf')] })
   await assert.rejects(
     async () => {
       for await (const _ of malAdapter.generate({
@@ -6215,7 +6218,7 @@ await check('v2.5 hardening: enterCar 429/5xx, rolling current_turn, in-turn too
     },
     (err) => err.code === CODES.MALFORMED,
   )
-  assert.equal(malAdapter.pendingAttachments.get(malKey)?.length, 1, 'MALFORMED_RESPONSE restores queued pendingAttachments')
+  assert.equal(malAdapter.pendingAttachments.get(malKey)?.exchanges.length, 1, 'MALFORMED_RESPONSE restores queued pendingAttachments')
 })
 
 await check('v2.5.2 audit fixes: epoch invalidate after updateCookies, dispose/restore guards, non-tool JSON streaming, unknown tool fail-fast, attachment dedup & tool-output slimming', async () => {
@@ -6252,7 +6255,7 @@ await check('v2.5.2 audit fixes: epoch invalidate after updateCookies, dispose/r
     site: {
       streamTurn: async (_s, _p, onGrow) => {
         onGrow?.({ steps: [], text: '{"version": 1, "items": ["alpha", "beta", "gamma", "delta"]}', media: [] })
-        await new Promise((r) => setTimeout(r, 0))
+        await new Promise(setImmediate)
         assert.ok(streamDeltas.length > 0, 'normal JSON object streams before streamTurn finishes')
         return { text: '{"version": 1, "items": ["alpha", "beta", "gamma", "delta"]}', steps: [], conv: 'c1', resp: 'r1', media: [] }
       },
@@ -6880,7 +6883,5 @@ await check('prose with malformed or missing-args ```tool_calls retries once wit
   assert.equal(brokenTool?.block?.arguments, '{"path":"ok.txt"}')
   assert.equal(brokenChunks.find((c) => c.type === 'finish')?.reason?.kind, 'tool-calls')
 })
-
-console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch
